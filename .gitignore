@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+output/
+samples/*.jpg
+samples/*.png
+!samples/.gitkeep
+.env
