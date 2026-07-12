@@ -25,34 +25,85 @@ import cv2
 
 from . import segment, ocr
 from .env import load_env
-from .prompts import load_field_schema
+from .prompts import build_cell_layout, load_field_schema
 
 
-def run(image_path: Path, out_csv: Path, columns_dir: Path | None = None) -> None:
+def run(
+    image_path: Path,
+    out_csv: Path,
+    columns_dir: Path | None = None,
+    page: str = "single",
+    header_band: tuple[float, float] = (0.09, 0.15),
+    mode: str = "cells",
+    skip_columns: set[int] | None = None,
+) -> None:
     load_env()
+    skip_columns = skip_columns or set()
     page_bgr = cv2.imread(str(image_path))
     if page_bgr is None:
         raise FileNotFoundError(f"画像を読み込めませんでした: {image_path}")
 
-    columns = segment.segment_page(page_bgr)
+    if page in ("right", "left"):
+        right, left = segment.split_spread(page_bgr)
+        page_bgr = right if page == "right" else left
+        print(f"[split] 見開きから{('右' if page == 'right' else '左')}ページを切り出しました")
+
+    columns = segment.segment_page(page_bgr, header_band_frac=header_band)
     print(f"[segment] {len(columns)} 列を検出しました")
+
+    cell_grid = None
+    if mode == "cells":
+        n_cells = len(build_cell_layout())
+        cell_grid = segment.build_row_grid(columns, n_cells)
+        print(f"[grid] 罫線 {n_cells + 1} 本 × {len(columns)} 列の行グリッドを構築しました")
 
     if columns_dir:
         columns_dir.mkdir(parents=True, exist_ok=True)
         for i, col_img in enumerate(columns):
             cv2.imwrite(str(columns_dir / f"col_{i:02d}.png"), col_img)
+            if cell_grid:
+                layout = build_cell_layout()
+                for j, cell in enumerate(segment.crop_cells(col_img, cell_grid[i])):
+                    cv2.imwrite(str(columns_dir / f"col_{i:02d}_cell_{j:02d}.png"), cell)
+                    lines = segment.split_cell_lines(
+                        cell, max_lines=layout[j]["max_lines"]
+                    )
+                    for k, line in enumerate(lines):
+                        cv2.imwrite(
+                            str(columns_dir / f"col_{i:02d}_cell_{j:02d}_line_{k}.png"),
+                            line,
+                        )
 
     client = anthropic.Anthropic()  # .env または ANTHROPIC_API_KEY 環境変数
     field_keys = [f["key"] for f in load_field_schema()]
 
     rows = []
+    total_in, total_out = 0, 0
     for i, col_img in enumerate(columns):
+        if i in skip_columns:
+            print(f"[ocr] 列 {i} はスキップ指定のため飛ばします")
+            continue
         print(f"[ocr] 列 {i} を処理中...")
-        result = ocr.transcribe_column(client, col_img, column_index=i)
+        if mode == "cells":
+            cells = segment.crop_cells(col_img, cell_grid[i])
+            layout = build_cell_layout()
+            cell_lines = [
+                segment.split_cell_lines(c, max_lines=cl["max_lines"])
+                for c, cl in zip(cells, layout)
+            ]
+            result = ocr.transcribe_column_cells(client, cell_lines, column_index=i)
+        else:
+            result = ocr.transcribe_column(client, col_img, column_index=i)
         if result.error:
             print(f"  ! 列 {i} でエラー: {result.error}")
             rows.append({"column_index": i, "error": result.error})
             continue
+        total_in += result.input_tokens
+        total_out += result.output_tokens
+        print(
+            f"  列 {i}: {result.latency_sec:.1f}s, "
+            f"in={result.input_tokens} out={result.output_tokens} tokens"
+        )
 
         row = {"column_index": i, **{k: result.data.get(k, "") for k in field_keys}}
         low_conf = [k for k, v in row.items() if isinstance(v, str) and v.endswith("?")]
@@ -66,6 +117,9 @@ def run(image_path: Path, out_csv: Path, columns_dir: Path | None = None) -> Non
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+    # claude-sonnet-4-6: input $3/MTok, output $15/MTok
+    cost_usd = total_in * 3 / 1e6 + total_out * 15 / 1e6
+    print(f"[usage] input={total_in} output={total_out} tokens, 約 ${cost_usd:.4f}")
     print(f"[done] {out_csv} に書き出しました")
 
 
@@ -77,8 +131,29 @@ def main():
         "--save-columns", type=Path, default=None,
         help="切り出した列画像を保存するディレクトリ（デバッグ用、省略可）",
     )
+    parser.add_argument(
+        "--page", choices=["single", "right", "left"], default="single",
+        help="single=片ページ画像をそのまま処理 / right・left=見開き画像から該当ページを切り出して処理",
+    )
+    parser.add_argument(
+        "--header-band", type=str, default="0.09,0.15",
+        help="見出し行（馬名）の帯の位置（ページ高さに対する割合、例: 0.14,0.22）",
+    )
+    parser.add_argument(
+        "--mode", choices=["cells", "column"], default="cells",
+        help="cells=罫線でセルに機械分割してから読む（推奨） / column=列画像1枚を渡す旧方式",
+    )
+    parser.add_argument(
+        "--skip-columns", type=str, default="",
+        help="APIに送らない列番号（カンマ区切り。例: 凡例列を飛ばすなら 0）",
+    )
     args = parser.parse_args()
-    run(args.image, args.out, args.save_columns)
+    band = tuple(float(v) for v in args.header_band.split(","))
+    skips = {int(v) for v in args.skip_columns.split(",") if v.strip() != ""}
+    run(
+        args.image, args.out, args.save_columns,
+        page=args.page, header_band=band, mode=args.mode, skip_columns=skips,
+    )
 
 
 if __name__ == "__main__":

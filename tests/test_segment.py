@@ -104,3 +104,111 @@ def test_smooth_drifts_fills_none():
     smoothed = segment._smooth_drifts(raw)
     assert smoothed[2] is not None
     assert 12.0 < smoothed[2] < 16.0
+
+
+def make_synthetic_column(rule_ys: list[int], height: int = 1200,
+                           width: int = 100, thickness: int = 3) -> np.ndarray:
+    """指定位置に水平罫線を引き、セル内に文字の代わりの小矩形を置いた列画像。"""
+    img = np.full((height, width, 3), 255, dtype=np.uint8)
+    for y in rule_ys:
+        cv2.rectangle(img, (0, y), (width, y + thickness), (0, 0, 0), -1)
+    # 文字ノイズ: 各セル中央に小さい矩形（罫線と誤検出されないこと）
+    for y0, y1 in zip(rule_ys[:-1], rule_ys[1:]):
+        cy = (y0 + y1) // 2
+        cv2.rectangle(img, (35, cy - 12), (65, cy + 12), (0, 0, 0), -1)
+    return img
+
+
+def test_find_row_rules_synthetic():
+    rule_ys = [100, 300, 500, 700, 1100]
+    img = make_synthetic_column(rule_ys)
+    found = segment.find_row_rules(img)
+    assert len(found) == len(rule_ys)
+    for expected, actual in zip(rule_ys, found):
+        assert abs(actual - expected) <= 3
+
+
+def test_build_row_grid_fills_missing_and_drops_extra():
+    """
+    罫線が1本欠けた列・ノイズで1本多い列があっても、
+    他の列とのロバストフィットでグリッドが復元されること。
+    """
+    rule_ys = [100, 300, 500, 700, 1100]
+    n_cells = len(rule_ys) - 1
+
+    cols = []
+    for i in range(6):
+        shifted = [y + i for y in rule_ys]  # 列ごとに1pxずつ線形シフト
+        if i == 2:
+            shifted = shifted[:3] + shifted[4:]  # 1本欠け
+        img = make_synthetic_column(shifted)
+        if i == 4:
+            # セル中央にノイズの太い水平線（過剰検出のシミュレーション）
+            cv2.rectangle(img, (0, 900), (100, 903), (0, 0, 0), -1)
+        cols.append(img)
+
+    grid = segment.build_row_grid(cols, n_cells)
+    assert len(grid) == 6
+    for i, rules in enumerate(grid):
+        assert len(rules) == n_cells + 1
+        for expected, actual in zip(rule_ys, rules):
+            assert abs(actual - (expected + i)) <= 5, (i, rules)
+
+
+def test_crop_cells():
+    rule_ys = [100, 300, 500]
+    img = make_synthetic_column(rule_ys)
+    cells = segment.crop_cells(img, rule_ys)
+    assert len(cells) == 2
+    # padの分だけ罫線を含んで広めに切れている
+    assert cells[0].shape[0] >= 200
+    assert cells[1].shape[0] >= 200
+
+
+def make_synthetic_cell(line_xs: list[tuple[int, int]], height: int = 150,
+                         width: int = 104, with_rules: bool = True) -> np.ndarray:
+    """
+    縦書きの行を指定x範囲に描いたセル画像。
+    ベタ塗りの大きな矩形は適応的二値化で輪郭しかインク化されないため、
+    実際の文字に近い「小さいグリフの縦積み」で行を表現する。
+    """
+    img = np.full((height, width, 3), 255, dtype=np.uint8)
+    if with_rules:
+        # セル上下の水平罫線と左右の縦罫線（実際のセル切り出しを模す）
+        cv2.rectangle(img, (0, 0), (width, 3), (0, 0, 0), -1)
+        cv2.rectangle(img, (0, height - 4), (width, height), (0, 0, 0), -1)
+        cv2.rectangle(img, (0, 0), (2, height), (0, 0, 0), -1)
+        cv2.rectangle(img, (width - 3, 0), (width, height), (0, 0, 0), -1)
+    for x0, x1 in line_xs:
+        for y in range(20, height - 20 - 10, 18):
+            cv2.rectangle(img, (x0, y), (x1, y + 10), (0, 0, 0), -1)
+    return img
+
+
+def test_split_cell_lines_order_right_to_left():
+    """2行のセルが右→左の順で切り出されること。罫線は行と誤認しないこと。
+
+    行間ギャップは実データ同様に狭く（数px）する。大きく離れた帯は
+    「隣列のはみ込み」とみなして除去される仕様のため。
+    """
+    # 右の行(x=40-70)は幅30、左の行(x=15-35)は幅20にして順序を判別できるようにする
+    cell = make_synthetic_cell([(15, 35), (40, 70)])
+    lines = segment.split_cell_lines(cell)
+    assert len(lines) == 2
+    right_line, left_line = lines
+    # 右の行（幅30+pad）が先、左の行（幅20+pad）が後
+    assert right_line.shape[1] > left_line.shape[1]
+
+
+def test_split_cell_lines_drops_far_neighbor_band():
+    """本文から大きく離れた帯（隣列の写り込み）は除去されること。"""
+    cell = make_synthetic_cell([(10, 40), (75, 95)], width=104)
+    lines = segment.split_cell_lines(cell)
+    assert len(lines) == 1  # インク量の多い幅30の帯だけが残る
+
+
+def test_split_cell_lines_single_and_empty():
+    single = make_synthetic_cell([(35, 70)])
+    assert len(segment.split_cell_lines(single)) == 1
+    empty = make_synthetic_cell([])
+    assert segment.split_cell_lines(empty) == []

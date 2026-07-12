@@ -64,3 +64,134 @@ def build_user_text() -> str:
         "添付した画像は登録馬名簿の1列分です。"
         "指示に従い、この列の内容だけをJSONで書き起こしてください。"
     )
+
+
+# ---------------------------------------------------------------------------
+# セル方式（行=罫線検出で機械分割済み）のプロンプト
+#
+# 列画像を項目ごとのセルに機械的に切り分けてから渡すため、LLMは
+# 「どの範囲がどの項目か」の判断を一切しなくてよい。行またぎの混同を
+# 構造的に排除するための方式（正解データとの比較で、支配的なエラーが
+# 項目境界の誤りだったことが判明した経緯による）。
+# ---------------------------------------------------------------------------
+
+def build_cell_layout() -> list[dict]:
+    """
+    セル（=原本の罫線で区切られた欄）のリストを返す。fields.yaml の項目と
+    1対1（「母ノ父母」も凡例どおり1項目として扱う。折り返しがあるため
+    OCR段階で父/母に分割せず、行区切りを「／」で保持する設計）。
+
+    Returns:
+        [{"label": セルの見出し, "keys": [対応する出力キー...], "notes": str}]
+    """
+    return [
+        {
+            "label": f["label"],
+            "keys": [f["key"]],
+            "notes": f.get("notes", "") or "",
+            "max_lines": f.get("max_lines"),
+        }
+        for f in load_field_schema()
+    ]
+
+
+def build_cell_system_prompt() -> str:
+    cells = build_cell_layout()
+    fields = load_field_schema()
+
+    cell_lines = []
+    for i, c in enumerate(cells):
+        keys = " / ".join(f'"{k}"' for k in c["keys"])
+        line = f"  {i + 1}. {c['label']} (key: {keys})"
+        notes = c["notes"].strip().replace("\n", "")
+        if notes:
+            line += f" — {notes}"
+        cell_lines.append(line)
+    keys_json_example = ", ".join(f'"{f["key"]}": "..."' for f in fields)
+
+    return f"""あなたは戦前期の日本語競馬名簿（縦書き・文語体・旧字体を含む）を
+書き起こす専門家です。これから、名簿の1列（=1頭分）を原本の罫線と行間で
+機械的に切り分けた画像を、項目名のラベル付きで順番に渡します。
+
+- 項目が縦書き1行だけの場合: 「N. 項目名:」のラベルの後に画像が1枚。
+- 項目が縦書き複数行の場合: 「N. 項目名 — 行1:」「N. 項目名 — 行2:」…の
+  ラベル付きで、**読み順（原本の右の行が行1）に並べ替え済み**の行画像を
+  1行ずつ渡します。
+
+## 項目の一覧（渡す順）
+{chr(10).join(cell_lines)}
+
+## 絶対に守ること
+1. **各画像に写っている文字だけを、その項目として書き起こしてください。**
+   他の項目の内容や、一般的な馬名・地名の知識から推測して埋めては
+   いけません。読めない文字は絶対に創作せず "[不明]" と書いてください。
+   何も書かれていない項目は空文字列 "" にしてください。
+2. 各行画像は縦書き1行です。**上から下**に読んでください。
+3. 複数行の項目は、行1、行2、…の読み取り結果を**この順で「／」で区切って
+   連結**した文字列を値にしてください。
+   例: 行1「日高」行2「静内村」→ "日高／静内村"。
+   （長い記載は行の途中で折り返されていることがありますが、折り返しか
+   どうかの判断はせず、行画像1枚 = 「／」区切り1区間としてください。）
+4. 書かれている内容が「馬名らしくない」「地名として不自然」といった
+   内容面の"それらしさ"を理由に、読み取った文字を変えたり、別の項目に
+   移したりしないでください。戦前の馬名・繁殖牝馬名には地名や意外な
+   単語がそのまま使われることが多くあります。
+5. 「牡」「牝」は字形が非常に似ています。自信が持てない場合は、
+   値の末尾に "?" を付けてください（例: "牡?"）。
+   勝利度数・年齢の欄に見える横棒1本は漢数字の "一" です（ダッシュ "―"
+   ではありません）。體高の欄だけは、横長のダッシュ（―）のみの場合
+   「記載なし」を意味するので空文字列にしてください。
+6. 読点は原本どおり "、" を使ってください（中黒 "・" にしない）。
+   馬名の上部に付く "※" などの注記記号は値に含めないでください。
+   画像の端に写り込んだ罫線（黒い直線）は文字ではないので無視して
+   ください。
+7. 出力は必ず以下のキーを持つ1つのJSONオブジェクトのみとしてください。
+   説明文・前置き・Markdownのコードフェンスは一切不要です。
+
+## 出力フォーマット
+{{{keys_json_example}}}
+"""
+
+
+def build_cell_user_content(
+    cell_lines_b64: list[list[str]], media_type: str
+) -> list[dict]:
+    """
+    セルごとの行画像（base64のリストのリスト、外側は build_cell_layout() と
+    同順、内側は読み順=右→左）から、ラベルと画像を交互に並べた
+    user content ブロックのリストを作る。
+
+    行が検出できなかったセル（空欄）は画像を送らず、ラベルに「空欄」と
+    明記する（モデルに空文字列を返させるため）。
+    """
+    cells = build_cell_layout()
+    if len(cell_lines_b64) != len(cells):
+        raise ValueError(
+            f"セル数 {len(cell_lines_b64)} がセル定義数 {len(cells)} と一致しません"
+        )
+    content: list[dict] = [{
+        "type": "text",
+        "text": "登録馬名簿の1列分を、項目ごと・行ごとに切り分けた画像です。"
+                "指示に従い、1つのJSONで書き起こしてください。",
+    }]
+    for i, (cell, lines) in enumerate(zip(cells, cell_lines_b64)):
+        label = f"{i + 1}. {cell['label']}"
+        if not lines:
+            content.append({"type": "text", "text": f"{label}: （空欄）"})
+            continue
+        if len(lines) == 1:
+            content.append({"type": "text", "text": f"{label}:"})
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type,
+                           "data": lines[0]},
+            })
+            continue
+        for j, b64 in enumerate(lines):
+            content.append({"type": "text", "text": f"{label} — 行{j + 1}:"})
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type,
+                           "data": b64},
+            })
+    return content

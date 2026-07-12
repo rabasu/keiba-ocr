@@ -20,7 +20,13 @@ import anthropic
 import cv2
 import numpy as np
 
-from .prompts import build_system_prompt, build_user_text, load_field_schema
+from .prompts import (
+    build_cell_system_prompt,
+    build_cell_user_content,
+    build_system_prompt,
+    build_user_text,
+    load_field_schema,
+)
 
 MODEL = "claude-sonnet-4-6"
 MAX_RETRIES = 3
@@ -32,6 +38,9 @@ class ColumnOcrResult:
     data: dict
     raw_response: str
     error: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    latency_sec: float = 0.0
 
 
 def encode_image_b64(img_bgr: np.ndarray, ext: str = ".png") -> str:
@@ -62,8 +71,10 @@ def transcribe_column(
     user_text = build_user_text()
 
     last_error = None
+    raw_text = ""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
+            t0 = time.monotonic()
             response = client.messages.create(
                 model=MODEL,
                 max_tokens=1024,
@@ -85,15 +96,91 @@ def transcribe_column(
                     }
                 ],
             )
+            latency = time.monotonic() - t0
             raw_text = "".join(
                 block.text for block in response.content if block.type == "text"
             )
             data = _parse_json_response(raw_text)
             return ColumnOcrResult(
-                column_index=column_index, data=data, raw_response=raw_text
+                column_index=column_index,
+                data=data,
+                raw_response=raw_text,
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+                latency_sec=latency,
             )
         except (json.JSONDecodeError, ValueError) as e:
+            last_error = f"{e} | raw: {raw_text[:120]}"
+            time.sleep(1.5 * attempt)
+        except anthropic.APIError as e:
             last_error = str(e)
+            time.sleep(2.0 * attempt)
+
+    return ColumnOcrResult(
+        column_index=column_index, data={}, raw_response="", error=last_error
+    )
+
+
+CELL_UPSCALE = 2  # セル・行画像は小さいので拡大して判読性を上げる
+
+
+def _upscale(img: np.ndarray) -> np.ndarray:
+    # ぶら下げ注記などの細い行画像（幅30px未満）はさらに拡大する
+    factor = 3 if img.shape[1] < 30 else CELL_UPSCALE
+    return cv2.resize(
+        img, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC
+    )
+
+
+def transcribe_column_cells(
+    client: "anthropic.Anthropic",
+    cell_line_images: list[list[np.ndarray]],
+    column_index: int,
+    ext: str = ".png",
+) -> ColumnOcrResult:
+    """
+    機械分割済みのセル・行画像群（1列分）を1回のAPI呼び出しで書き起こす。
+
+    cell_line_images: セルごとの行画像リスト（外側は build_cell_layout() と
+    同順、内側は読み順=右→左。segment.split_cell_lines() の出力）。
+    空セルは空リスト。
+
+    列ごとに独立した単発リクエストである点は transcribe_column と同じ
+    （他の列の情報は一切含めない。CLAUDE.md §3.3）。
+    """
+    cell_b64 = [
+        [encode_image_b64(_upscale(img), ext) for img in lines]
+        for lines in cell_line_images
+    ]
+    system_prompt = build_cell_system_prompt()
+    content = build_cell_user_content(cell_b64, _media_type(ext))
+
+    last_error = None
+    raw_text = ""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            t0 = time.monotonic()
+            response = client.messages.create(
+                model=MODEL,
+                max_tokens=1024,
+                system=system_prompt,
+                messages=[{"role": "user", "content": content}],
+            )
+            latency = time.monotonic() - t0
+            raw_text = "".join(
+                block.text for block in response.content if block.type == "text"
+            )
+            data = _parse_json_response(raw_text)
+            return ColumnOcrResult(
+                column_index=column_index,
+                data=data,
+                raw_response=raw_text,
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+                latency_sec=latency,
+            )
+        except (json.JSONDecodeError, ValueError) as e:
+            last_error = f"{e} | raw: {raw_text[:120]}"
             time.sleep(1.5 * attempt)
         except anthropic.APIError as e:
             last_error = str(e)
@@ -105,13 +192,23 @@ def transcribe_column(
 
 
 def _parse_json_response(text: str) -> dict:
-    """モデルが誤ってコードフェンス等を付けてきた場合の簡易サニタイズ込みでパースする。"""
+    """
+    モデルが誤ってコードフェンスや前置き・後置きテキストを付けてきた場合の
+    サニタイズ込みでパースする（実レスポンスで両パターンとも観測済み）。
+    """
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.strip("`")
         if cleaned.lower().startswith("json"):
             cleaned = cleaned[4:]
-    data = json.loads(cleaned)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        # 前置き・後置きが付いた場合: 最初の '{' から最後の '}' までを試す
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        data = json.loads(cleaned[start:end + 1])
 
     expected_keys = {f["key"] for f in load_field_schema()}
     missing = expected_keys - set(data.keys())
