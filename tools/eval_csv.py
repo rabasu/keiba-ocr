@@ -31,7 +31,7 @@ LOW_PRIORITY = {"taikou", "tokuchou"}
 # 正解CSV（人手作成）の列順。母ノ父母は父/母に分けて記入されている
 # （現行スキーマでは1項目 haha_no_fubo に統合されているため、比較時に連結する）。
 MANUAL_COLUMNS = [
-    "uma_mei", "shori_kaisuu", "shurui", "kegairo", "sei", "nenrei",
+    "uma_mei", "shori_dosuu", "shurui", "keiro", "sei", "nenrei",
     "taikou", "sanchi", "tokuchou", "kubun_touroku", "chichi_uma",
     "haha_uma", "haha_no_chichi", "haha_no_haha", "shutsuba_club_mei",
 ]
