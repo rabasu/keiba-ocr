@@ -24,10 +24,12 @@ import anthropic
 import cv2
 
 from . import segment, ocr
+from .env import load_env
 from .prompts import load_field_schema
 
 
 def run(image_path: Path, out_csv: Path, columns_dir: Path | None = None) -> None:
+    load_env()
     page_bgr = cv2.imread(str(image_path))
     if page_bgr is None:
         raise FileNotFoundError(f"画像を読み込めませんでした: {image_path}")
@@ -40,7 +42,7 @@ def run(image_path: Path, out_csv: Path, columns_dir: Path | None = None) -> Non
         for i, col_img in enumerate(columns):
             cv2.imwrite(str(columns_dir / f"col_{i:02d}.png"), col_img)
 
-    client = anthropic.Anthropic()  # ANTHROPIC_API_KEY 環境変数を使用
+    client = anthropic.Anthropic()  # .env または ANTHROPIC_API_KEY 環境変数
     field_keys = [f["key"] for f in load_field_schema()]
 
     rows = []
