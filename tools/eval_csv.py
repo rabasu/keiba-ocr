@@ -69,7 +69,28 @@ def load_ocr_csv(path: Path) -> dict[int, dict[str, str]]:
 
 
 def load_manual_csv(path: Path, field_keys: list[str]) -> dict[int, dict[str, str]]:
+    """
+    正解CSVを読む。2形式に対応する:
+    - 旧形式（ヘッダなし・15列・母ノ父母が父/母の2列）: 手作業で最初に
+      作成された samples/page02_right_manual.csv の形式。
+    - 新形式（ヘッダ付き・OCR出力と同スキーマ）: レビューUI
+      （tools/make_review_html.py）の「修正版CSVをダウンロード」出力を
+      そのまま正解データとして保存できるようにするため。
+    """
+    with open(path, encoding="utf-8-sig") as f:
+        has_header = f.readline().split(",")[0].strip() == "column_index"
+
     rows = {}
+    if has_header:
+        with open(path, encoding="utf-8-sig") as f:
+            for raw in csv.DictReader(f):
+                if not (raw.get("column_index") or "").strip():
+                    continue
+                rows[int(raw["column_index"])] = {
+                    key: raw.get(key, "") or "" for key in field_keys
+                }
+        return rows
+
     with open(path, encoding="utf-8-sig") as f:
         for raw in csv.reader(f):
             if not raw or not raw[0].strip():

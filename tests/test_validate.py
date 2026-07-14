@@ -1,0 +1,293 @@
+"""
+tools/validate_csv.py の単体テスト。
+
+pytest なしでも実行できる関数スタイル（tests/test_segment.py と同じ流儀）:
+    python -c "import sys; sys.path.insert(0,'.'); from tests import test_validate as t; [getattr(t,n)() or print(n,'OK') for n in dir(t) if n.startswith('test_')]"
+
+各テストの値は output/page02_right_cells.csv・page03_left_cells.csv の
+実データ（既知の誤読を含む）と samples/page02_right_manual.csv（人手正解）
+から取っている。「正解データ側の値を誤ってフラグしない（過剰検出しない）」
+ことが最重要の検証項目なので、正解データ全件に対する回帰テストを含む。
+"""
+
+import csv
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from tools import validate_csv as v  # noqa: E402
+
+RULES = v.load_rules()
+
+
+def _reasons(field: str, value: str) -> list[str]:
+    """1セルだけの行を検証して理由リストを返すヘルパ。"""
+    flags = v.validate_rows([{"column_index": 0, field: value}], RULES)
+    reasons = []
+    for fl in flags:
+        reasons.extend(fl["reasons"])
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# 正規化（照合用コピーの整形。値そのものは書き換えない）
+# ---------------------------------------------------------------------------
+
+def test_normalize_strips_layout_marks():
+    # 「／」は物理行の区切り（付加情報）なので照合前に除去
+    assert v.normalize_for_match("六春／札呼", RULES) == "六春札呼"
+    # 正解データに含まれる空白も除去
+    assert v.normalize_for_match("ピーター ゼ、ハーミツト", RULES) == "ピーターゼ、ハーミツト"
+
+
+def test_normalize_strips_convention_tokens():
+    # "?"（低信頼）と "[不明]"（判読不能）はOCRの規約トークンで値ではない
+    assert v.normalize_for_match("牡?", RULES) == "牡"
+    assert v.normalize_for_match("初[不明][不明]棚", RULES) == "初棚"
+
+
+def test_normalize_folds_old_glyphs():
+    # 旧字体は新字体にfoldして閉語彙（新字体）と照合できるようにする
+    assert v.normalize_for_match("サラ／雜", RULES) == "サラ雑"
+
+
+# ---------------------------------------------------------------------------
+# グローバルルール（全フィールド共通）
+# ---------------------------------------------------------------------------
+
+def test_global_flags_latin_and_digits():
+    # 実データの誤読: 「第十一ルｌ」の全角ラテン ｌ、「日１」の全角数字 １
+    assert any("字種" in r for r in _reasons("haha_no_fubo", "内サラ、第十一ルｌ／チゲーア"))
+    assert any("字種" in r for r in _reasons("haha_no_fubo", "サラ、キキ日１／雜、風林"))
+    # 半角の数字・ラテン文字も同様
+    assert any("字種" in r for r in _reasons("sanchi", "日高3村"))
+    # 正常なカタカナ・漢字は引っかからない
+    assert _reasons("uma_mei", "イボル") == []
+
+
+def test_global_flags_unreadable_token():
+    assert any("判読不能" in r for r in _reasons("sanchi", "日高／[不明]村"))
+
+
+def test_global_flags_low_confidence():
+    # "牡?" は低信頼としてフラグされるが、性の書式違反にはならない
+    # （? は照合前に除去されるため。二重フラグの回避）
+    reasons = _reasons("sei", "牡?")
+    assert any("低信頼" in r for r in reasons)
+    assert len(reasons) == 1
+
+
+# ---------------------------------------------------------------------------
+# フィールド別ルール
+# ---------------------------------------------------------------------------
+
+def test_keiro_vocab():
+    assert _reasons("keiro", "鹿") == []
+    assert _reasons("keiro", "黒鹿") == []
+    # 「鹿児島→鹿見島」型の誤読が毛色欄に出た場合の保険
+    assert _reasons("keiro", "鹿見島") != []
+    assert _reasons("keiro", "") != []  # 毛色は必須
+
+
+def test_sei():
+    assert _reasons("sei", "牡") == []
+    assert _reasons("sei", "牝") == []
+    assert _reasons("sei", "騸") == []
+    assert _reasons("sei", "化") != []
+    assert _reasons("sei", "") != []
+
+
+def test_nenrei():
+    assert _reasons("nenrei", "四") == []
+    assert _reasons("nenrei", "一〇") == []
+    assert _reasons("nenrei", "十歳") != []
+
+
+def test_taikou():
+    assert _reasons("taikou", "一、五三") == []
+    assert _reasons("taikou", "") == []  # 原本が「―」なら空欄で正当
+    # 実データの誤読: 余分な読点の混入（page03 col8 / col10）
+    assert _reasons("taikou", "一、三五、三七") != []
+    assert _reasons("taikou", "一、三五、七") != []
+    assert _reasons("taikou", "一五三") != []
+
+
+def test_shori_dosuu():
+    assert _reasons("shori_dosuu", "") == []  # 未出走
+    assert _reasons("shori_dosuu", "三") == []
+    # 「平地／障障害」型。一・二・三が連続しなければフラグなし
+    assert _reasons("shori_dosuu", "二／障一五") == []
+    assert _reasons("shori_dosuu", "一／障五") == []
+    # 一・二・三の連続は「区切り不確実」（書式としては正当でも
+    # 必ずレビューへ。実例: 正解「二障三」→OCR「一一障二一」）
+    assert _reasons("shori_dosuu", "一一／障二一") != []
+    assert _reasons("shori_dosuu", "一三 障一五") != []
+    # 「一」と「―」の混同（既知の弱点）はここで引っかかる
+    assert _reasons("shori_dosuu", "―") != []
+
+
+def test_kubun_touroku():
+    assert _reasons("kubun_touroku", "三春／函抽") == []
+    assert _reasons("kubun_touroku", "十五秋／京呼") == []
+    # 過剰な行分割（page02 col5）も／除去で正しく照合される
+    assert _reasons("kubun_touroku", "六／春／札／呼") == []
+    # 実データの誤読: 幽（page03 col12）。廐（page03 col8）は正しい可能性も
+    # あるが「未知トークン」としてフラグだけする
+    assert _reasons("kubun_touroku", "六秋／幽呼") != []
+    assert _reasons("kubun_touroku", "六秋／廐抽") != []
+
+
+def test_shurui_vocab():
+    assert _reasons("shurui", "内洋") == []
+    assert _reasons("shurui", "内／サラ") == []   # ／は照合前に除去
+    assert _reasons("shurui", "サラ／雜") == []   # 旧字体 雜 → 雑 にfold
+    assert _reasons("shurui", "アア／雑") == []
+    assert _reasons("shurui", "米サラ") == []
+    assert _reasons("shurui", "洋内") != []
+    # 「来サラ」は初期OCRの誤読（正しくは米サラ）を語彙に取り込んで
+    # しまっていたもの。正解データ2ページに存在しないため語彙から削除した
+    # （経緯は validation.yaml の shurui コメント参照）
+    assert _reasons("shurui", "来サラ") != []
+
+
+def test_chichi_haha_require_touten():
+    assert _reasons("chichi_uma", "サラ、イボア") == []
+    # 読点なし + 漢字あり → 「種類、名前」の読点落ちの疑い
+    assert _reasons("haha_uma", "内洋香取") != []
+    # 純カナ名は種類なしで正当に存在する（正解データ col9
+    # 「アンフオーチユネート」）ので免除 — 過剰検出しないこと
+    assert _reasons("haha_uma", "アンフォー／チュネート") == []
+    assert _reasons("chichi_uma", "") == []  # 空欄は許容
+
+
+def test_haha_no_fubo():
+    assert _reasons("haha_no_fubo", "") == []  # 両方無記載はありうる
+    assert _reasons("haha_no_fubo", "サラ、ダルゲチー／内洋、函館") == []
+    # 種類なしの名前（正解データ col2「キキヨー」）があるため読点1個は許容
+    assert _reasons("haha_no_fubo", "キキヨー／雑、風林") == []
+    # 読点0個 = 名前が1つも取れていない疑い
+    assert _reasons("haha_no_fubo", "ダルゲチー函館") != []
+
+
+def test_breed_prefix_vocab_flags_known_misreads():
+    """
+    血統3欄の種類トークン（「、」前の血統区分）が語彙外ならフラグ。
+    正解データ2ページとの突き合わせで確定した誤読（正解→OCR）:
+    濠洋→漢洋・澄祥・濱祥、米サラ→来サラ。
+    """
+    # page03 col9: 濠洋→漢洋
+    r = _reasons("haha_no_fubo", "内サラ、第二十一イ／ンタグリオー／漢洋、サラシンチ")
+    assert any("漢洋" in x for x in r), r
+    # page03 col6: 濠洋→澄祥
+    assert any("澄祥" in x for x in _reasons("haha_no_fubo", "内トロ、藍疾／澄祥、英駒"))
+    # page03 col12（旧OCRでは page02 col3 も）: 濠洋→濱祥
+    # （濱→浜 のfold後も語彙外。フラグ表示は原文の字体のまま）
+    assert any("濱祥" in x for x in _reasons("haha_no_fubo", "サラ、セントフオス／濱祥、富士川"))
+    # page03 col0 / col13: 米サラ→来サラ
+    assert any("来サラ" in x for x in _reasons("haha_no_fubo", "来サラ、クリスナ／雑、不詳"))
+    # chichi_uma / haha_uma にも同じルールが効くこと
+    assert any("漢洋" in x for x in _reasons("chichi_uma", "漢洋、サラシンチ"))
+    assert any("漢洋" in x for x in _reasons("haha_uma", "漢洋、サラシンチ"))
+
+
+def test_breed_prefix_vocab_no_overdetection():
+    """正当な値をフラグしないこと（正解データの実例で確認）。"""
+    # 純カナ接頭辞は免除: 輸入馬名は名前自体に読点を含む
+    # （正解 page02 col9「ピーター／ゼ、ハーミツト」の「ゼ」）
+    assert _reasons("chichi_uma", "ピーター／ゼ、ハーミット") == []
+    # 「濠」単独は正当（正解 page03 col1「…第三アルビ／オン／濠、ツル」。
+    # 「、」を含まない折り返し断片「オン」は照合されないこと）
+    assert _reasons("haha_no_fubo", "内アア、第三アルビ／オン／濠、ツル") == []
+    # 折り返しの断片（「、」なしセグメント）はスキップ
+    assert _reasons("haha_no_fubo", "内サラ、第八インタ／グリオー／内洋、チャーチス") == []
+    # 旧字体の接頭辞はfoldしてから照合（雜→雑）
+    assert _reasons("haha_no_fubo", "内サラ、第十一ルー／ヂゲーア／雜、ワカバ") == []
+    # 正当な語彙: 米サラ
+    assert _reasons("haha_no_fubo", "米サラ、クリスナ／雑、不詳") == []
+
+
+def test_name_fields_reject_hiragana():
+    assert _reasons("uma_mei", "いちばん") != []
+    assert _reasons("uma_mei", "イチバン") == []
+    # 漢字・読点・小書きカナ・長音は許容
+    assert _reasons("haha_no_fubo", "ギド、ギドラン四〇／トロ雑、第二初花") == []
+
+
+def test_content_plausibility_is_not_flagged():
+    # CLAUDE.md §3.4: 地名がそのまま馬名に使われる（例: 内洋、鹿児島）。
+    # 「馬名らしくない」という内容面の判断でフラグしないこと。
+    assert _reasons("haha_no_fubo", "内洋、鹿児島／内洋、シリー") == []
+
+
+# ---------------------------------------------------------------------------
+# CSV読み込み（旧キー名の読み替え）
+# ---------------------------------------------------------------------------
+
+def test_load_ocr_csv_maps_legacy_keys():
+    # 既存のOCR出力CSVは旧キー（shori_kaisuu / kegairo）のままなので、
+    # 読み込み時に現行キーへ読み替えられること
+    content = "column_index,uma_mei,shori_kaisuu,kegairo,error\n1,イボル,三,鹿,\n"
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "legacy.csv"
+        p.write_text(content, encoding="utf-8")
+        rows = v.load_ocr_csv(p)
+    assert rows[0]["shori_dosuu"] == "三"
+    assert rows[0]["keiro"] == "鹿"
+    assert "shori_kaisuu" not in rows[0]
+    assert "kegairo" not in rows[0]
+
+
+# ---------------------------------------------------------------------------
+# 過剰検出の回帰テスト: 人手正解データ全件でフラグが0件であること
+#
+# 正解データはすべてレビューUIエクスポートの新形式（ヘッダ付き・
+# 現行スキーマ）に統一された（page02 も 2026-07-14 に置き換え済み）ため、
+# load_ocr_csv でそのまま読める。
+# ---------------------------------------------------------------------------
+
+def _non_review_flags(flags: list[dict]) -> list[dict]:
+    """「誤りの疑い」のフラグだけを残す。
+
+    flag_pattern 系のルール（勝利度数の「一・二・三の連続」等）は
+    正当な値でも意図的にレビューへ回す「区切り不確実」マーカーなので、
+    正解データに立っても過剰検出ではない。ここでは除外して数える。
+    """
+    return [
+        fl for fl in flags
+        if any("区切り不確実" not in r for r in fl["reasons"])
+    ]
+
+
+def test_all_manual_pages_yield_no_flags():
+    """
+    人手正解データ（=すべて正しい値）全ページに対して「誤りの疑い」
+    フラグが1件も立たないこと。正当な値がルールに引っかかるように
+    なったら、ルール側（validation.yaml）を緩めるのが正しい対処
+    （値を疑うのではなく）。正解データが増えるたび自動で対象になる。
+    ※「区切り不確実」（flag_pattern）は正当な値も意図的に拾う設計なので
+    対象外（実際、page02 col9 の正解「一三障一五」は拾われる）。
+    """
+    paths = sorted(
+        (Path(__file__).parent.parent / "samples").glob("*_manual.csv")
+    )
+    assert len(paths) >= 4, paths  # page02/03/04/05 分は必ずあるはず
+    for path in paths:
+        rows = v.load_ocr_csv(path)
+        assert rows, path
+        flags = _non_review_flags(v.validate_rows(rows, RULES))
+        assert flags == [], (path.name, flags)
+
+
+def test_shori_dosuu_stroke_ambiguity_is_flagged():
+    """一・二・三が連続する勝利度数は（正当でも）区切り不確実として
+    フラグされること。実例: 正解「二障三」をOCRが「一一障二一」と
+    区切り直す系統誤差（書式は正当なので pattern では検出できない）。"""
+    rows = [{"column_index": "4", "shori_dosuu": "一一／障二一"},
+            {"column_index": "9", "shori_dosuu": "一三／障一五"},
+            {"column_index": "10", "shori_dosuu": "一／障五"}]
+    flags = v.validate_rows(rows, RULES)
+    flagged_cols = {fl["column_index"] for fl in flags
+                    if any("区切り不確実" in r for r in fl["reasons"])}
+    assert flagged_cols == {"4", "9"}, flags

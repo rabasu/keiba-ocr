@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from .prompts import (
+    build_cell_layout,
     build_cell_system_prompt,
     build_cell_user_content,
     build_system_prompt,
@@ -41,6 +42,9 @@ class ColumnOcrResult:
     input_tokens: int = 0
     output_tokens: int = 0
     latency_sec: float = 0.0
+    # 要素数不一致を寛容パースで救済した場合の注記（該当項目は「／」の
+    # 位置・数が保証されない。CSVの error 列に残して検証・レビューに回す）
+    warnings: list[str] | None = None
 
 
 def encode_image_b64(img_bgr: np.ndarray, ext: str = ".png") -> str:
@@ -155,6 +159,16 @@ def transcribe_column_cells(
     system_prompt = build_cell_system_prompt()
     content = build_cell_user_content(cell_b64, _media_type(ext))
 
+    # 「／」区切りをモデルに任せると行の途中に余計な／を挿す・末尾に付ける
+    # 誤りが実データで頻発した（例: 「石狩」→「石／狩」）。そこで値を
+    # 行画像1枚=1要素の配列で返させ、要素数が送った行画像の枚数と一致する
+    # ことを機械検証した上で、結合はコード側で行う。
+    layout = build_cell_layout()
+    expected_counts = {
+        c["keys"][0]: len(lines)
+        for c, lines in zip(layout, cell_line_images)
+    }
+
     last_error = None
     raw_text = ""
     for attempt in range(1, MAX_RETRIES + 1):
@@ -170,7 +184,11 @@ def transcribe_column_cells(
             raw_text = "".join(
                 block.text for block in response.content if block.type == "text"
             )
-            data = _parse_json_response(raw_text)
+            # 最終試行だけ要素数不一致を寛容に受理する（列全体を捨てるより
+            # 「値あり＋警告」でレビューに回す方が良い。docstring 参照）
+            data, warnings = _parse_cell_json_response(
+                raw_text, expected_counts, lenient=(attempt == MAX_RETRIES)
+            )
             return ColumnOcrResult(
                 column_index=column_index,
                 data=data,
@@ -178,6 +196,7 @@ def transcribe_column_cells(
                 input_tokens=response.usage.input_tokens,
                 output_tokens=response.usage.output_tokens,
                 latency_sec=latency,
+                warnings=warnings or None,
             )
         except (json.JSONDecodeError, ValueError) as e:
             last_error = f"{e} | raw: {raw_text[:120]}"
@@ -189,6 +208,42 @@ def transcribe_column_cells(
     return ColumnOcrResult(
         column_index=column_index, data={}, raw_response="", error=last_error
     )
+
+
+def _parse_cell_json_response(
+    text: str, expected_counts: dict[str, int], lenient: bool = False
+) -> tuple[dict, list[str]]:
+    """
+    セル方式のレスポンス（値=行ごとの文字列配列）を検証し、
+    「／」で機械結合した dict[str, str] と警告のリストを返す。
+
+    - 要素数が送った行画像の枚数と一致しない項目があれば ValueError
+      （リトライさせる）。行の統合・分割をモデルがした兆候なので受理しない。
+    - lenient=True では要素数不一致を「そのまま結合＋警告」で受理する。
+      リトライを使い切っても不一致が直らないケース（モデルが1枚の画像を
+      一貫して複数要素に割る等、実データで観測済み）で列全体を捨てないため
+      の最終フォールバック。該当項目は「／」の位置・数が保証されないが、
+      書式が壊れていれば検証層（validate_csv）が拾う。
+      JSON壊れ・キー不足は lenient でも救済しない（データにならないため）。
+    - 読める文字が無い行（""）は結合時に落とす（値としては存在しない行）。
+    - 文字列で返してきた場合は1要素の配列とみなす（空欄セルの "" は空配列）。
+    """
+    data = _parse_json_response(text)
+    joined = {}
+    warnings: list[str] = []
+    for key, expected in expected_counts.items():
+        v = data[key]
+        if isinstance(v, str):
+            v = [] if (expected == 0 and v == "") else [v]
+        if not isinstance(v, list) or any(not isinstance(e, str) for e in v):
+            raise ValueError(f"{key}: 値が文字列配列ではありません: {v!r}")
+        if len(v) != expected:
+            msg = f"{key}: 行画像 {expected} 枚に対し {len(v)} 要素が返されました"
+            if not lenient:
+                raise ValueError(msg)
+            warnings.append(msg + "（そのまま結合）")
+        joined[key] = "／".join(e.strip() for e in v if e.strip())
+    return joined, warnings
 
 
 def _parse_json_response(text: str) -> dict:

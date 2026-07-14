@@ -26,6 +26,12 @@ class ColumnBounds:
     center_x: float      # 列の中心x座標（画像全体に対する座標）
     half_width: float
     drift_px: float      # 上端 - 下端 の中心xのずれ（正=上が右にずれている）
+    # ページ湾曲は非線形（下に向かってズレが加速する）なので、
+    # 上・中・下3帯で測った「center_x からの本文中心のずれ」を保持し、
+    # 切り出し時に2次曲線で行ごとに補正する（crop_column_dewarped）。
+    # None のときは従来の線形（台形）補正にフォールバックする。
+    path_band_y: tuple[float, ...] | None = None   # 各帯の中心y（高さ比）
+    path_offset: tuple[float, ...] | None = None   # 各帯のずれ(px)
 
 
 def binarize(gray: np.ndarray, block_size: int = 25, c: int = 10) -> np.ndarray:
@@ -71,6 +77,35 @@ def estimate_pitch(centers: list[float]) -> float:
     """列中心のリストから均等ピッチを推定する（等差数列の平均公差）。"""
     diffs = np.diff(centers)
     return float(np.median(diffs))
+
+
+# 湾曲測定に使う縦帯（高さ比）。下端の帯を 0.9 より下に置かないこと:
+# 表の本文は高さ ~0.88 で終わり、それより下の帯は水平罫線やノイズの
+# 重心（≒帯の中央）を拾って湾曲を大きく過小評価する（実測でこの
+# 過小評価が原因の、下部セルの文字が枠外に切れる問題が起きた）。
+PATH_BANDS = ((0.18, 0.30), (0.45, 0.60), (0.72, 0.88))
+
+
+def measure_center_path(
+    binary_img: np.ndarray, x0: int, x1: int,
+    bands=PATH_BANDS, min_ink: float = 300.0,
+) -> list[float | None]:
+    """
+    指定した列範囲(x0, x1)の本文インク重心xを、複数の縦帯で測る。
+    帯のインク量が min_ink 未満なら None（測定不能。呼び出し側で
+    列間トレンドから補完する）。
+    """
+    h = binary_img.shape[0]
+    result: list[float | None] = []
+    for y0f, y1f in bands:
+        strip = binary_img[int(h * y0f):int(h * y1f), x0:x1]
+        density = strip.sum(axis=0) / 255.0
+        if density.sum() < min_ink:
+            result.append(None)
+            continue
+        xs = np.arange(len(density))
+        result.append(float((xs * density).sum() / density.sum()) + x0)
+    return result
 
 
 def measure_drift(binary_img: np.ndarray, x0: int, x1: int,
@@ -165,40 +200,75 @@ def build_column_bounds(page_bgr: np.ndarray,
     # （ピッチ推定は昇順のまま行う必要があるため、この位置で反転する）
     centers = centers[::-1]
 
-    raw_drifts = []
+    # 各列 × 各縦帯の本文重心を測り、「center_x からのずれ」を帯ごとに
+    # 列間ロバストフィットで補完・平滑化する（湾曲はページ全体で滑らかに
+    # 変わるため。従来の drift と同じ考え方を帯ごとに適用）。
+    raw_paths = []
     for cx in centers:
         x0, x1 = int(cx - half_width), int(cx + half_width)
-        raw_drifts.append(measure_drift(binary, x0, x1))
+        cents = measure_center_path(binary, x0, x1)
+        raw_paths.append([None if c is None else c - cx for c in cents])
 
-    smoothed_drifts = _smooth_drifts(raw_drifts)
+    n_bands = len(PATH_BANDS)
+    smoothed_per_band = [
+        _smooth_drifts([p[j] for p in raw_paths]) for j in range(n_bands)
+    ]
+    band_y = tuple((y0 + y1) / 2 for y0, y1 in PATH_BANDS)
 
     bounds = []
-    for i, (cx, drift) in enumerate(zip(centers, smoothed_drifts)):
-        bounds.append(ColumnBounds(index=i, center_x=cx, half_width=half_width, drift_px=drift))
+    for i, cx in enumerate(centers):
+        offsets = tuple(smoothed_per_band[j][i] for j in range(n_bands))
+        # 互換のため drift_px（上端-下端の線形ずれ相当）も埋めておく
+        drift = (offsets[0] - offsets[-1]) / (band_y[-1] - band_y[0])
+        bounds.append(ColumnBounds(
+            index=i, center_x=cx, half_width=half_width, drift_px=drift,
+            path_band_y=band_y, path_offset=offsets,
+        ))
     return bounds
 
 
 def crop_column_dewarped(page_bgr: np.ndarray, bounds: ColumnBounds) -> np.ndarray:
     """
-    傾き（ページ湾曲によるドリフト）を補正しつつ、1列分を長方形として切り出す。
-    上端・下端で中心位置が異なる台形領域を透視変換で長方形に伸ばす。
+    ページ湾曲を補正しつつ、1列分を長方形として切り出す。
+
+    湾曲によるズレは非線形（下に向かって加速する。実測で 上0/中-6/下-15px
+    程度）なので、3帯の本文重心ずれ（path_offset）に2次多項式を当て、
+    行(y)ごとの水平シフトとして cv2.remap で補正する。線形の台形補正では
+    中間と下端を同時に合わせられず、下部セルの文字が枠外に切れて
+    "[不明]" になる実害があった（例: 母ノ父母の「函館」）。
+
+    path_offset が無い ColumnBounds（旧来の使い方）に対しては、従来どおり
+    drift_px による線形の台形（透視変換）補正にフォールバックする。
     """
     h, w = page_bgr.shape[:2]
-    cx, half_w, drift = bounds.center_x, bounds.half_width, bounds.drift_px
-
-    top_cx = cx + drift / 2
-    bot_cx = cx - drift / 2
-
-    src = np.float32([
-        [top_cx - half_w, 0], [top_cx + half_w, 0],
-        [bot_cx + half_w, h], [bot_cx - half_w, h],
-    ])
+    cx, half_w = bounds.center_x, bounds.half_width
     out_w = int(half_w * 2)
-    out_h = h
-    dst = np.float32([[0, 0], [out_w, 0], [out_w, out_h], [0, out_h]])
 
-    m = cv2.getPerspectiveTransform(src, dst)
-    return cv2.warpPerspective(page_bgr, m, (out_w, out_h))
+    if bounds.path_offset is None:
+        drift = bounds.drift_px
+        top_cx = cx + drift / 2
+        bot_cx = cx - drift / 2
+        src = np.float32([
+            [top_cx - half_w, 0], [top_cx + half_w, 0],
+            [bot_cx + half_w, h], [bot_cx - half_w, h],
+        ])
+        dst = np.float32([[0, 0], [out_w, 0], [out_w, h], [0, h]])
+        m = cv2.getPerspectiveTransform(src, dst)
+        return cv2.warpPerspective(page_bgr, m, (out_w, h))
+
+    ys = np.array(bounds.path_band_y, dtype=np.float64) * h
+    offs = np.array(bounds.path_offset, dtype=np.float64)
+    deg = min(2, len(offs) - 1)
+    coeffs = np.polyfit(ys, offs, deg)
+    shift = np.polyval(coeffs, np.arange(h, dtype=np.float64))
+
+    # 行yごとに「列中心 cx + shift(y)」を中心とする幅 2*half_w を切り出す
+    map_x = (np.float32(shift)[:, None]
+             + np.float32(cx - half_w)
+             + np.arange(out_w, dtype=np.float32)[None, :])
+    map_y = np.repeat(np.arange(h, dtype=np.float32)[:, None], out_w, axis=1)
+    return cv2.remap(page_bgr, map_x, map_y, cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
 
 
 def find_row_rules(
@@ -306,24 +376,19 @@ def crop_cells(
     return cells
 
 
-def split_cell_lines(
+def detect_cell_line_bands(
     cell_bgr: np.ndarray,
     min_ink: float = 2.0,
     min_width: int = 8,
     merge_gap: int = 2,
-    pad: int = 3,
     rule_margin: int = 8,
-    max_line_width: int = 40,
     group_gap: int = 15,
-    max_lines: int | None = None,
-) -> list[np.ndarray]:
+    edge_clip_width: int = 20,
+    min_narrow_ink: float = 60.0,
+) -> tuple[list[tuple[int, int]], np.ndarray]:
     """
-    セル画像内の縦書きの「行」（縦のテキストライン）を検出し、
-    **右から左の順**（=読み順）で切り出して返す。空セルなら空リスト。
-
-    セル方式の実測で、複数行セルの読み順（右→左）をプロンプトで指示しても
-    守られない・横書きとして読んで行間で文字が混ざる、という誤りが支配的
-    だったため、行の分離と順序も機械側で確定させる。
+    セル画像から縦書き行の帯（x0, x1）のリスト（左→右の昇順）と
+    列方向インク射影を返す。切り出しは行わない（split_cell_lines が行う）。
 
     実装: 列方向インク射影の連続領域を行とみなす。実データ由来の対策:
     - セル上下端の水平罫線（crop_cells が罫線込みで切るため必ず端にある）は
@@ -335,12 +400,21 @@ def split_cell_lines(
       「本文グループから group_gap 以上離れた帯」として除去する
       （行間ギャップは最大でも数pxなので、大きな空白を挟んだ帯は本文では
       ない）。
-    - 行同士が接触して1つの帯になることがあるため、max_line_width を
-      超える帯は密度の谷で再帰的に分割する（1行の幅は実測で24〜33px）。
-    - 漢字1文字の欄（性・毛色等）では偏と旁の間の縦隙間が行間ギャップと
-      区別できない（例:「牝」が牛と匕に割れる）。行数の上限が既知の欄は
-      max_lines で指定し、max_lines=1 の欄は分割せず本文全体を1行として
-      返す。
+    - さらに、空欄セルでは隣列のはみ込みだけが唯一の帯として残り、
+      グループ選別では除去できない（比較対象の本文が無い）。はみ込みは
+      セル境界で切られた「セル端に接する幅の狭い断片」として現れるため、
+      端に接し幅 < edge_clip_width の帯は除去する（本物の行の幅は実測
+      24〜37px。空欄セルをここで空と判定できないと、OCRがはみ込み片を
+      読もうとして "[不明]" や創作的な値を返す温床になる）。
+    - 長音「ー」1文字だけのぶら下げ折り返し（例: 「キングスター」の ー が
+      行の左に細い縦画として組まれる）は幅 3〜7px しかなく min_width で
+      シミと一緒に捨てられてしまう＝文字の機械的な取りこぼしになる。
+      実測でインク量に明確な段差がある（ー・―は90px²超、シミ・句読点の
+      断片は30px²以下）ため、幅 3px 以上かつインク量 min_narrow_ink 以上の
+      細帯は救済する。ただし**通常幅の本文帯が1つも無いセルでは救済しない**:
+      その場合の細い縦画は體高欄の「―」（記載なし＝空欄が正しい）であり、
+      送ると「一」と誤読されるリスクだけがある（ぶら下げは必ず本文行に
+      付随する、という資料の性質を利用した区別）。
     """
     gray = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2GRAY)
     binary = binarize(gray)
@@ -352,7 +426,7 @@ def split_cell_lines(
     else:
         text_rows = binary
     if text_rows.size == 0:
-        return []
+        return [], np.zeros(w)
     interior_h = text_rows.shape[0]
 
     col_density = text_rows.sum(axis=0) / 255.0
@@ -385,9 +459,25 @@ def split_cell_lines(
             continue
         bands.append((x0, x1))
 
-    bands = [(x0, x1) for x0, x1 in bands if x1 - x0 >= min_width]
+    # 幅による選別。細帯（ぶら下げの ー 等）はインク量と
+    # 「通常幅の本文帯が存在するか」で救済する（docstring 参照）
+    wide = [(x0, x1) for x0, x1 in bands if x1 - x0 >= min_width]
+    if wide:
+        bands = [
+            (x0, x1) for x0, x1 in bands
+            if x1 - x0 >= min_width
+            or (x1 - x0 >= 3 and col_density[x0:x1].sum() >= min_narrow_ink)
+        ]
+    else:
+        bands = wide
+
+    # セル端で切られた隣列のはみ込み片を除去（docstring 参照）
+    bands = [
+        (x0, x1) for x0, x1 in bands
+        if not ((x0 <= 1 or x1 >= w - 1) and x1 - x0 < edge_clip_width)
+    ]
     if not bands:
-        return []
+        return [], col_density
 
     # 大きな空白を挟んだ帯グループに分け、インク量最大のグループ＝本文とする
     groups: list[list[tuple[int, int]]] = [[bands[0]]]
@@ -399,10 +489,72 @@ def split_cell_lines(
     bands = max(
         groups, key=lambda g: sum(col_density[x0:x1].sum() for x0, x1 in g)
     )
+    return list(bands), col_density
+
+
+def split_cell_lines(
+    cell_bgr: np.ndarray,
+    min_ink: float = 2.0,
+    min_width: int = 8,
+    merge_gap: int = 2,
+    pad: int = 3,
+    rule_margin: int = 8,
+    max_line_width: int = 40,
+    group_gap: int = 15,
+    max_lines: int | None = None,
+) -> list[np.ndarray]:
+    """
+    セル画像内の縦書きの「行」（縦のテキストライン）を検出し、
+    **右から左の順**（=読み順）で切り出して返す。空セルなら空リスト。
+
+    セル方式の実測で、複数行セルの読み順（右→左）をプロンプトで指示しても
+    守られない・横書きとして読んで行間で文字が混ざる、という誤りが支配的
+    だったため、行の分離と順序も機械側で確定させる。
+
+    帯の検出は detect_cell_line_bands を参照。ここではその結果に対して:
+    - 行同士が接触して1つの帯になることがあるため、max_line_width を
+      超える帯は密度の谷で再帰的に分割する（1行の幅は実測で24〜33px）。
+    - 漢字1文字の欄（性・毛色等）では偏と旁の間の縦隙間が行間ギャップと
+      区別できない（例:「牝」が牛と匕に割れる）。行数の上限が既知の欄は
+      max_lines で指定し、max_lines=1 の欄は分割せず本文全体を1行として
+      返す。
+    """
+    spans = split_cell_line_spans(
+        cell_bgr, min_ink=min_ink, min_width=min_width, merge_gap=merge_gap,
+        rule_margin=rule_margin, max_line_width=max_line_width,
+        group_gap=group_gap, max_lines=max_lines,
+    )
+    w = cell_bgr.shape[1]
+    return [
+        cell_bgr[:, max(0, x0 - pad):min(w, x1 + pad)] for x0, x1 in spans
+    ]
+
+
+def split_cell_line_spans(
+    cell_bgr: np.ndarray,
+    min_ink: float = 2.0,
+    min_width: int = 8,
+    merge_gap: int = 2,
+    rule_margin: int = 8,
+    max_line_width: int = 40,
+    group_gap: int = 15,
+    max_lines: int | None = None,
+) -> list[tuple[int, int]]:
+    """
+    split_cell_lines が切り出す行の x 範囲 (x0, x1) を読み順（右→左）で返す。
+    切り出し画像ではなく座標が要る用途（レビューUIでの行枠の可視化等）向け。
+    分割ロジックの実体はこちら（split_cell_lines はこの座標で切るだけ）。
+    """
+    bands, col_density = detect_cell_line_bands(
+        cell_bgr, min_ink=min_ink, min_width=min_width,
+        merge_gap=merge_gap, rule_margin=rule_margin, group_gap=group_gap,
+    )
+    if not bands:
+        return []
 
     # 1行と分かっている欄は分割せず、本文全体のバウンディングボックスを返す
     if max_lines == 1:
-        return [cell_bgr[:, max(0, bands[0][0] - pad):min(w, bands[-1][1] + pad)]]
+        return [(bands[0][0], bands[-1][1])]
 
     # 接触した行（幅が広すぎる帯）を密度の谷で分割
     def split_wide(x0: int, x1: int) -> list[tuple[int, int]]:
@@ -419,9 +571,7 @@ def split_cell_lines(
 
     # 右から左の順（読み順）
     lines.sort(key=lambda r: -r[0])
-    return [
-        cell_bgr[:, max(0, x0 - pad):min(w, x1 + pad)] for x0, x1 in lines
-    ]
+    return lines
 
 
 def split_spread(spread_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

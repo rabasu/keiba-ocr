@@ -109,6 +109,11 @@ def run(
         low_conf = [k for k, v in row.items() if isinstance(v, str) and v.endswith("?")]
         if low_conf:
             print(f"  ! 列 {i}: 信頼度が低い項目 -> {low_conf}")
+        if result.warnings:
+            # 寛容パースの注記（該当項目は「／」の位置・数が保証されない）。
+            # error 列に残してレビュー・検証に引き継ぐ。
+            print(f"  ! 列 {i}: 警告 -> {result.warnings}")
+            row["error"] = "warning: " + "; ".join(result.warnings)
         rows.append(row)
 
     out_csv.parent.mkdir(parents=True, exist_ok=True)

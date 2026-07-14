@@ -27,21 +27,19 @@ def make_synthetic_page(n_cols: int = 8, pitch: int = 94, height: int = 1200,
     img = np.full((height, width, 3), 255, dtype=np.uint8)
 
     header_y0, header_y1 = int(height * 0.10), int(height * 0.14)
-    # measure_drift() のデフォルト帯 (top_band=0.20-0.28, bottom_band=0.90-0.97)
-    # に合わせて、実際にインクを置く場所を揃える。
-    top_y0, top_y1 = int(height * 0.20), int(height * 0.28)
-    bottom_y0, bottom_y1 = int(height * 0.90), int(height * 0.97)
 
     for i in range(n_cols):
         cx = 60 + i * pitch
         x0, x1 = int(cx - glyph_width / 2), int(cx + glyph_width / 2)
         cv2.rectangle(img, (x0, header_y0), (x1, header_y1), (0, 0, 0), -1)
 
-        # 上部（drift適用前の位置）
-        cv2.rectangle(img, (x0, top_y0), (x1, top_y1), (0, 0, 0), -1)
-        # 下部（drift分だけ左にずらした位置＝ページ湾曲のシミュレーション）
-        bx0, bx1 = x0 - drift, x1 - drift
-        cv2.rectangle(img, (bx0, bottom_y0), (bx1, bottom_y1), (0, 0, 0), -1)
+        # measure_center_path() の測定帯（segment.PATH_BANDS）にインクを
+        # 置く。湾曲は非線形（下ほど加速）なので、上=0 / 中=drift の1/3 /
+        # 下=drift の左ずれを与える。
+        shifts = (0, drift // 3, drift)
+        for (y0f, y1f), s in zip(segment.PATH_BANDS, shifts):
+            cv2.rectangle(img, (x0 - s, int(height * y0f)),
+                          (x1 - s, int(height * y1f)), (0, 0, 0), -1)
 
     return img
 
@@ -80,6 +78,30 @@ def test_crop_column_dewarped_handles_drift():
     cropped = segment.crop_column_dewarped(img, bounds[0])
     assert cropped.shape[0] == img.shape[0]
     assert cropped.shape[1] == int(bounds[0].half_width * 2)
+
+    # 非線形（2次リマップ）補正後、各測定帯の本文が枠の中心に来ていること
+    # （線形の台形補正では下帯が合わない。実データで下部セルの文字が
+    # 枠外に切れた問題の回帰テスト）
+    g = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
+    b = segment.binarize(g)
+    h, w = b.shape
+    for y0f, y1f in segment.PATH_BANDS:
+        strip = b[int(h * y0f):int(h * y1f), :]
+        dens = strip.sum(axis=0) / 255.0
+        if dens.sum() < 100:
+            continue
+        xs = np.arange(len(dens))
+        centroid = (xs * dens).sum() / dens.sum()
+        assert abs(centroid - w / 2) < 4, (y0f, centroid, w / 2)
+
+
+def test_crop_column_dewarped_linear_fallback():
+    """path_offset の無い ColumnBounds は従来の台形補正で動くこと。"""
+    img = make_synthetic_page(n_cols=6, pitch=94)
+    b = segment.ColumnBounds(index=0, center_x=60.0, half_width=53.0,
+                             drift_px=10.0)
+    cropped = segment.crop_column_dewarped(img, b)
+    assert cropped.shape == (img.shape[0], 106, 3)
 
 
 def test_smooth_drifts_corrects_outlier():
@@ -212,3 +234,38 @@ def test_split_cell_lines_single_and_empty():
     assert len(segment.split_cell_lines(single)) == 1
     empty = make_synthetic_cell([])
     assert segment.split_cell_lines(empty) == []
+
+
+def test_split_cell_lines_rescues_hanging_narrow_line():
+    """ぶら下げの「ー」（幅3〜7pxの縦画）は、本文行があるセルでは
+    独立した行として救済されること。実例: 「内洋、キングスター」の ー が
+    min_width で捨てられ「キングスタ」と機械的に欠落していた。"""
+    cell = make_synthetic_cell([(40, 70)])
+    cv2.rectangle(cell, (24, 60), (27, 90), (0, 0, 0), -1)  # 幅4の縦画（ー）
+    lines = segment.split_cell_lines(cell)
+    assert len(lines) == 2  # 本文行 + ー
+    assert lines[0].shape[1] > lines[1].shape[1]  # 読み順: 右の本文が先
+
+
+def test_split_cell_lines_lone_narrow_stroke_stays_empty():
+    """細い縦画しかないセル（體高の「―」=記載なし）は空のままであること。
+    救済してしまうと「一」と誤読されるリスクだけがある。"""
+    cell = make_synthetic_cell([])
+    cv2.rectangle(cell, (50, 60), (53, 90), (0, 0, 0), -1)
+    assert segment.split_cell_lines(cell) == []
+
+
+def test_split_cell_lines_drops_edge_clipped_fragment():
+    """セル端で切られた隣列のはみ込み片（端に接する狭い帯）は除去されること。
+
+    空欄セルには本文が無いため、グループ選別（インク量最大のグループを
+    残す方式）でははみ込みを落とせない。はみ込みだけのセルが空と判定
+    されないと、OCRが "[不明]" や創作値を返す温床になる
+    （実データ 右ページ col2 出馬倶楽部欄で確認）。
+    """
+    # 空欄セル + 右端に接する幅16の断片（縦罫線フィルタに掛からない幅）→ 空
+    bleed_only = make_synthetic_cell([(88, 104)], width=104)
+    assert segment.split_cell_lines(bleed_only) == []
+    # 端に接していない本文行（幅30）は残る
+    genuine = make_synthetic_cell([(35, 65)], width=104)
+    assert len(segment.split_cell_lines(genuine)) == 1
