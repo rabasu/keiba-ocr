@@ -129,6 +129,112 @@ def test_build_flag_index():
 
 
 # ---------------------------------------------------------------------------
+# Layer 3（血統名辞書）の提案の解決・統合
+# ---------------------------------------------------------------------------
+
+def test_resolve_raw_span_plain_suffix():
+    """種別トークンの2字サフィックス（漢洋）が生値上の実部分文字列に解決される。"""
+    raw = "内サラ、インタグリオー漢洋"
+    assert m.resolve_raw_span(raw, "漢洋") == "漢洋"
+
+
+def test_resolve_raw_span_ignores_slash():
+    """
+    「／」（物理行区切り）をまたいで折り返した名前でも、正規化該当部分
+    （／を除いた形）が生値上の該当範囲（／込み）に解決されること。
+    """
+    raw = "第三アルビ／濠、ツル"
+    # 正規化後 "第三アルビ" は、生値では折り返しの "／" を含まない先頭部分
+    assert m.resolve_raw_span(raw, "第三アルビ") == "第三アルビ"
+
+
+def test_resolve_raw_span_unknown_wildcard():
+    """"[不明]" は 〓 として照合され、解決範囲に "[不明]" リテラルが入る
+    （候補で置換すれば判読不能字の復元になる）。"""
+    raw = "函[不明]"
+    # 〓は name_dict の WILDCARD。target は正規化済み（"[不明]"→〓）で来る
+    assert m.resolve_raw_span(raw, "函" + m.nd.WILDCARD) == "函[不明]"
+
+
+def test_resolve_raw_span_not_found():
+    assert m.resolve_raw_span("鹿毛", "存在しない") is None
+
+
+def test_build_suggestion_index_resolves_raw_ocr():
+    rows = [{"column_index": "1", "haha_no_fubo": "内サラ、インタグリオー漢洋"}]
+    suggestions = [{
+        "column_index": "1", "field": "haha_no_fubo", "kind": "token",
+        "ocr_text": "漢洋", "suggestion": "濠洋|澄祥",
+        "distance": 1, "dict_freq": 31,
+    }]
+    idx = m.build_suggestion_index(suggestions, rows)
+    entry = idx[("1", "haha_no_fubo")]
+    assert len(entry) == 1
+    assert entry[0]["raw_ocr"] == "漢洋"
+    assert entry[0]["candidates"] == ["濠洋", "澄祥"]
+
+
+def test_build_review_data_attaches_suggestions():
+    layout = build_cell_layout()
+    row = _fake_row(haha_no_fubo="内サラ、インタグリオー漢洋")
+    suggest_index = {("1", "haha_no_fubo"): [{
+        "kind": "token", "ocr_text": "漢洋", "raw_ocr": "漢洋",
+        "candidates": ["濠洋"], "distance": 1, "dict_freq": 31,
+    }]}
+    data = m.build_review_data([row], layout, {}, suggest_index=suggest_index)
+    by_field = {c["field"]: c for c in data[0]["cells"]}
+    assert by_field["haha_no_fubo"]["suggestions"][0]["candidates"] == ["濠洋"]
+    assert by_field["keiro"]["suggestions"] == []
+
+
+def test_build_review_data_flagged_only_keeps_suggested_cells():
+    """--flagged-only でも、提案付きセルはフラグと同格でレビューに残ること。"""
+    layout = build_cell_layout()
+    row = _fake_row(haha_no_fubo="内サラ、インタグリオー漢洋")
+    suggest_index = {("1", "haha_no_fubo"): [{
+        "kind": "token", "ocr_text": "漢洋", "raw_ocr": "漢洋",
+        "candidates": ["濠洋"], "distance": 1, "dict_freq": 31,
+    }]}
+    data = m.build_review_data([row], layout, {}, flagged_only=True,
+                               suggest_index=suggest_index)
+    assert len(data) == 1
+    assert [c["field"] for c in data[0]["cells"]] == ["haha_no_fubo"]
+
+
+def test_render_html_emits_apply_buttons():
+    """提案があるセルに、候補ごとの適用ボタン（data-from/data-to）が出ること。"""
+    layout = build_cell_layout()
+    row = _fake_row(haha_no_fubo="内サラ、インタグリオー漢洋")
+    suggest_index = {("1", "haha_no_fubo"): [{
+        "kind": "token", "ocr_text": "漢洋", "raw_ocr": "漢洋",
+        "candidates": ["濠洋", "澄祥"], "distance": 1, "dict_freq": 31,
+    }]}
+    data = m.build_review_data([row], layout, {}, suggest_index=suggest_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = "data:image/png;base64,AAAA"
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert html_text.count('class="apply"') == 2       # 候補2つ分のボタン
+    assert 'data-from="漢洋" data-to="濠洋"' in html_text
+    assert 'cellrow suggested' in html_text             # フラグ無し提案セルの強調
+
+
+def test_render_html_suggestion_hint_only_when_unresolved():
+    """raw_ocr が解決できなかった提案は適用不可のヒント表示になること。"""
+    layout = build_cell_layout()
+    row = _fake_row(haha_no_fubo="内サラ")
+    suggest_index = {("1", "haha_no_fubo"): [{
+        "kind": "name", "ocr_text": "解決不能", "raw_ocr": None,
+        "candidates": ["候補名"], "distance": 1, "dict_freq": 5,
+    }]}
+    data = m.build_review_data([row], layout, {}, suggest_index=suggest_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = "data:image/png;base64,AAAA"
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="apply"' not in html_text
+    assert 'cand-noapply' in html_text
+
+
+# ---------------------------------------------------------------------------
 # HTML描画
 # ---------------------------------------------------------------------------
 
@@ -178,6 +284,149 @@ def test_render_html_flagged_only_title():
     html_text = m.render_html(data, "p.csv", ["column_index"], [],
                               flag_total=0, flagged_only=True)
     assert "（フラグのみ）" in html_text
+
+
+def test_render_html_mobile_support():
+    """スマホ対応: viewport メタ・狭幅用レスポンシブCSS・サーバ保存ボタン
+    （http/https で開いたときだけJSが表示する。file: では非表示のまま）。"""
+    html_text, _row, _layout = _render_small()
+    assert '<meta name="viewport" content="width=device-width' in html_text
+    assert "@media (max-width: 700px)" in html_text
+    assert 'id="save-server"' in html_text
+    assert "サーバに保存" in html_text
+    # 保存先はレビューURLの /review/ → /save/ 置換で導く（review_server の
+    # ルーティング規約と対）
+    assert 'location.pathname.replace("/review/", "/save/")' in html_text
+
+
+def test_build_html_returns_string_and_stats():
+    """
+    build_html が（ファイルに書かず）HTML文字列と統計dictを返すこと。
+    review_server がリクエスト時に呼ぶ入口なので、合成画像＋一時CSVで
+    通しで検証する（列検出用の見出しグリフ＋行グリッド用の水平罫線を持つ
+    合成ページ。tests/test_segment.py の合成画像の流儀）。
+    """
+    import csv
+    import tempfile
+
+    import cv2
+
+    from tests.test_segment import make_synthetic_page
+
+    layout = build_cell_layout()
+    img = make_synthetic_page(n_cols=6, pitch=94, height=1200)
+    # 行グリッド検出用に、全列共通の水平罫線（セル数+1本）を引く。
+    # 実際の表と同じく、最上段の1本は見出し帯（既定 0.09〜0.15 → y
+    # 108〜180）より上に置く（build_row_grid の整合検証のアンカー）
+    ys = np.concatenate([[90], np.linspace(200, 1150, len(layout))]).astype(int)
+    for y in ys:
+        cv2.rectangle(img, (0, int(y)), (img.shape[1], int(y) + 2),
+                      (0, 0, 0), -1)
+
+    tmp = Path(tempfile.mkdtemp(prefix="review_html_test_"))
+    image_path = tmp / "page.png"
+    cv2.imwrite(str(image_path), img)
+
+    row = _fake_row("0")
+    csv_path = tmp / "page99_right.csv"
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+        writer.writeheader()
+        writer.writerow(row)
+
+    # suggest=False: 辞書構築（実リポジトリの samples/ 依存）をテストから外す
+    html_text, stats = m.build_html(image_path, csv_path, suggest=False)
+    assert isinstance(html_text, str)
+    assert '<meta name="viewport"' in html_text
+    assert 'data:image/png;base64,' in html_text  # セル画像が埋まっている
+    assert stats["columns"] == 1
+    assert stats["cells"] == len(layout)
+    assert stats["suggestions"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 幻列の除外（CLAUDE.md §4-9）
+# ---------------------------------------------------------------------------
+
+def test_render_html_emits_exclude_checkbox():
+    """各列の見出しに、除外チェックボックス（data-col 付き）が出ること。"""
+    layout = build_cell_layout()
+    rows = [_fake_row("1", uma_mei="イスズ"), _fake_row("2", uma_mei="イスズ")]
+    data = m.build_review_data(rows, layout, {})
+    for col in data:
+        for c in col["cells"]:
+            c["img_uri"] = "data:image/png;base64,AAAA"
+    html_text = m.render_html(data, "p.csv", list(rows[0].keys()), rows, 0)
+    # 列ごとに1つ。data-col でどの列かをJSが引ける
+    assert html_text.count('class="exclude"') == 2
+    assert 'class="exclude" data-col="1"' in html_text
+    assert 'class="exclude" data-col="2"' in html_text
+    assert "幻列として除外" in html_text
+    # 見出しの取り消し線を除外チェックのラベルに掛けないための span
+    assert '<span class="coltitle">列 1: イスズ</span>' in html_text
+
+
+def test_render_html_exclude_uses_prefixed_key():
+    """
+    除外フラグのキーが PREFIX 配下（keyOf 経由）にあること。
+    「修正をリセット」は PREFIX 配下のキーだけを消すので、ここを外すと
+    除外状態がリセットで消えずに残ってしまう。
+    """
+    html_text, _row, _layout = _render_small()
+    assert 'const EXCL_FIELD = "__excluded__";' in html_text
+    # 生のキー組み立てではなく keyOf を通している＝ PREFIX が必ず付く
+    assert 'localStorage.getItem(keyOf(col, EXCL_FIELD))' in html_text
+    assert 'const k = keyOf(cb.dataset.col, EXCL_FIELD);' in html_text
+    # 実フィールドと衝突しない名前であること（CSVの項目名に無い）
+    assert "__excluded__" not in build_cell_layout()[0]["keys"]
+
+
+def test_render_html_corrected_csv_skips_excluded():
+    """
+    本丸: buildCorrectedCsv が除外列の行を出力しないこと。
+    保存される samples/pageXX_side_manual.csv は最終データ・evalの正解・
+    Layer 3 辞書の供給源を兼ねるため、幻列の行が混ざると全部汚染される。
+    """
+    html_text, _row, _layout = _render_small()
+    corrected = html_text.split("function buildCorrectedCsv()")[1] \
+                         .split("function buildDiffCsv()")[0]
+    assert "if (isExcluded(row.column_index)) continue;" in corrected
+
+
+def test_render_html_diff_csv_records_exclusion():
+    """
+    差分CSVに除外が記録され、既存の4列形式が壊れていないこと。
+    幻列のセル値は同じ馬の2度目の読みなので、誤読パターンとしては採らない
+    （除外の事実だけを1行残す）。
+    """
+    html_text, _row, _layout = _render_small()
+    diff = html_text.split("function buildDiffCsv()")[1] \
+                    .split("document.getElementById(\"dl-corrected\")")[0]
+    assert 'lines = ["column_index,field,ocr_value,corrected_value"]' in diff
+    assert "if (isExcluded(row.column_index)) {" in diff
+    assert '[row.column_index, EXCL_FIELD, row.uma_mei || "", "(除外)"]' in diff
+
+
+def test_render_html_progress_counts_excluded():
+    """進捗表示に除外列数が出ること（0列のときは出さない）。"""
+    html_text, _row, _layout = _render_small()
+    assert "function countExcluded()" in html_text
+    assert '(nx ? " ／ 除外 " + nx + " 列" : "")' in html_text
+
+
+def test_render_html_exclude_has_styles_and_handler():
+    """除外列のグレーアウトCSSと、状態を復元・保存するJSがあること。"""
+    html_text, _row, _layout = _render_small()
+    # 視覚的な無効化（セル行だけを止め、取り消せるようチェックボックスは残す）
+    assert "section.col.excluded" in html_text
+    assert "section.col.excluded .cellrow { opacity: .35; pointer-events: none; }" \
+        in html_text
+    # スマホ（狭幅）で押しやすい大きさ
+    mobile = html_text.split("@media (max-width: 700px)")[1].split("</style>")[0]
+    assert "h2 .excl input { width: 20px; height: 20px; }" in mobile
+    # リロード後も状態が戻る／変更が保存される
+    assert "cb.checked = isExcluded(cb.dataset.col);" in html_text
+    assert 'sec.classList.toggle("excluded", cb.checked)' in html_text
 
 
 def test_manual_base_name():

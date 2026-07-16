@@ -1,0 +1,441 @@
+"""
+review_server.py
+
+スマホからOCRレビューを回すためのローカルHTTPサーバ（CLAUDE.md §3.10
+Layer 4 のスマホ経路。標準ライブラリのみ・新規依存なし）。
+
+使い方:
+    python -m tools.review_server [--port 8787] [--host 0.0.0.0] [--token XXX]
+
+起動すると接続用URL（localhost / LAN IP）を表示する。外出先からは
+Tailscale 等でユーザーが接続する想定だが、実装は接続手段に依存しない。
+トークン付きURLパス（/t/<token>/...）を保険として必須にし、トークン
+不一致はすべて404にする（存在自体を明かさない）。
+
+設計方針:
+    - レビューHTMLは tools/make_review_html.build_html() を**リクエスト時に
+      呼んで動的生成**する。file: 用の事前生成HTMLを配るのではなく都度
+      作るのは、Layer 3 の辞書（samples/*_manual.csv 由来）と Layer 2 の
+      ルール（config/validation.yaml）が育つたびに、提案・フラグへ自動で
+      反映させるため。生成は数秒かかるので、入力のmtime群をキーにした
+      メモリキャッシュを持つ。
+    - 保存（POST /save/）は samples/<page_id>_manual.csv への直接書き込み。
+      レビュー済み正解データの誤破壊を防ぐため、既存ファイルは必ず
+      samples/backup/ にタイムスタンプ付きで退避してから上書きする。
+      書き込みは BOM付きUTF-8（utf-8-sig。既存の正解データ・Excel運用と
+      同じ流儀）。
+    - ページ台帳は tools/batch.py のマニフェストをリクエストごとに
+      読み直す（batch ocr が並行して進んでも一覧が追随する。
+      refresh_manual_status により保存直後の一覧にも「済」が反映される）。
+    - page_id はルーティング正規表現（^page\\d+_(right|left)$）で検証し、
+      ファイル名に使う直前にも再検証する（ディレクトリトラバーサル対策）。
+"""
+
+import argparse
+import datetime
+import html
+import json
+import re
+import secrets
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from tools import batch  # noqa: E402
+from tools import make_review_html as review  # noqa: E402
+
+PAGE_ID_RE = re.compile(r"^page\d+_(right|left)$")
+
+
+# ---------------------------------------------------------------------------
+# ルーティング・保存の純粋部分（HTTPに依存しない。テスト対象）
+# ---------------------------------------------------------------------------
+
+def route(path: str, token: str) -> tuple[str, str | None] | None:
+    """
+    リクエストパスを (action, page_id) に解釈する。該当なしは None（=404）。
+
+    action は "index" / "review" / "save"。トークンは secrets.compare_digest
+    で照合する（URLパスに載せる時点でタイミング攻撃の実害はほぼ無いが、
+    比較の作法として）。page_id は PAGE_ID_RE に完全一致しない限り
+    受け付けない（"../" 等はここで落ちる）。
+    """
+    path = path.split("?", 1)[0].split("#", 1)[0]
+    m = re.match(r"^/t/([^/]+)(/.*)?$", path)
+    if m is None:
+        return None
+    # bytes 同士で比較する（compare_digest は非ASCIIの str を受け付けず
+    # TypeError になる。リクエスト行は外部入力なので例外にせず不一致扱い）
+    if not secrets.compare_digest(
+        m.group(1).encode("utf-8", "replace"), token.encode("utf-8")
+    ):
+        return None
+    rest = m.group(2) or "/"
+    if rest == "/":
+        return ("index", None)
+    m2 = re.match(r"^/(review|save)/([^/]+)$", rest)
+    if m2 is None or not PAGE_ID_RE.fullmatch(m2.group(2)):
+        return None
+    return (m2.group(1), m2.group(2))
+
+
+def parse_save_payload(body: bytes) -> tuple[str, str]:
+    """
+    POSTボディの JSON {manual_csv, diff_csv} を検証して返す。
+    壊れていれば ValueError（ハンドラが400にする）。
+    """
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"JSONを解釈できません: {e}")
+    if not isinstance(data, dict):
+        raise ValueError("JSONオブジェクトではありません")
+    manual = data.get("manual_csv")
+    diff = data.get("diff_csv", "")
+    # 空の manual_csv は全消し保存になるので受け付けない（誤操作対策）
+    if not isinstance(manual, str) or not manual.strip():
+        raise ValueError("manual_csv が空か、文字列ではありません")
+    if not isinstance(diff, str):
+        raise ValueError("diff_csv が文字列ではありません")
+    return manual, diff
+
+
+def save_review(
+    page_id: str,
+    manual_csv: str,
+    diff_csv: str,
+    root: Path,
+    now: datetime.datetime | None = None,
+) -> dict:
+    """
+    修正版CSVを samples/<page_id>_manual.csv、差分CSVを
+    output/<page_id>_diff.csv に BOM付きUTF-8（utf-8-sig）で書く。
+
+    - 既存の manual.csv がある場合は samples/backup/ にタイムスタンプ付きで
+      退避してから上書きする（レビュー済み正解データの誤破壊防止）。
+      同一秒内の連続保存でも退避が潰れないよう、衝突時は連番を付ける。
+    - page_id はファイル名になるため、ルーティングとは別にここでも
+      再検証する（この関数を単体で呼ぶ経路への防衛）。
+    """
+    if not PAGE_ID_RE.fullmatch(page_id):
+        raise ValueError(f"page_id が不正です: {page_id!r}")
+
+    samples_dir = root / "samples"
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    manual_path = samples_dir / f"{page_id}_manual.csv"
+    if manual_path.exists():
+        ts = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+        backup_dir = samples_dir / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = backup_dir / f"{page_id}_manual.{ts}.csv"
+        n = 1
+        while backup.exists():
+            backup = backup_dir / f"{page_id}_manual.{ts}-{n}.csv"
+            n += 1
+        manual_path.replace(backup)
+
+    # - クライアントが先頭にBOMを含めて送ってきても二重BOMにしない
+    #   （utf-8-sig の書き込みが必ず1つだけBOMを付ける）
+    # - newline="": レビューUIのJSは行区切りを "\r\n" で組み立てて送る。
+    #   既定（newline=None）だと Windows では "\n"→os.linesep の変換で
+    #   "\r\n" が "\r\r\n" に化けるため、受け取った文字列をそのまま書く
+    manual_path.write_text(manual_csv.lstrip("\ufeff"),
+                           encoding="utf-8-sig", newline="")
+    out_dir = root / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{page_id}_diff.csv").write_text(
+        diff_csv.lstrip("\ufeff"), encoding="utf-8-sig", newline="")
+    return {"ok": True, "path": f"samples/{manual_path.name}"}
+
+
+# ---------------------------------------------------------------------------
+# 一覧ページ（マニフェスト → HTML。純粋関数。テスト対象）
+# ---------------------------------------------------------------------------
+
+_INDEX_TEMPLATE = """<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCRレビュー一覧</title>
+<style>
+  body { font-family: "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif;
+         margin: 0; background: #f5f5f2; color: #222; }
+  header { background: #fff; border-bottom: 2px solid #ccc; padding: 12px 16px; }
+  header h1 { font-size: 17px; margin: 0; }
+  header p { font-size: 12px; color: #777; margin: 4px 0 0; }
+  h2 { font-size: 14px; margin: 16px 12px 6px; color: #555; }
+  ul { list-style: none; margin: 0 8px; padding: 0; }
+  /* スマホの主経路なので1カラム・タップ領域を大きく取る */
+  li a { display: flex; justify-content: space-between; align-items: center;
+         gap: 8px; background: #fff; border: 1px solid #ddd; border-radius: 6px;
+         margin: 6px 4px; padding: 14px 14px; text-decoration: none;
+         color: #222; font-size: 15px; }
+  li a:active { background: #eef4fb; }
+  .meta { font-size: 12px; color: #777; white-space: nowrap; }
+  .badge { display: inline-block; font-size: 11px; border-radius: 3px;
+           padding: 2px 7px; color: #fff; }
+  .badge.pending { background: #c0392b; }
+  .badge.done { background: #2e7d32; }
+  .empty { margin: 8px 16px; font-size: 13px; color: #777; }
+</style>
+</head>
+<body>
+<header>
+<h1>OCRレビュー一覧</h1>
+<p>レビューHTMLは開くたびに最新の辞書・検証ルールで生成されます
+（初回は数秒かかります）。</p>
+</header>
+__BODY__
+</body>
+</html>
+"""
+
+
+def _index_item(entry: dict, done: bool) -> str:
+    pid = html.escape(entry["page_id"], quote=True)
+    flags = entry.get("flags")
+    flag_txt = f"フラグ {flags} 件" if flags is not None else "フラグ -"
+    badge = ('<span class="badge done">済</span>' if done
+             else '<span class="badge pending">待ち</span>')
+    # 一覧が /t/<token>（末尾スラッシュ無し）で開かれても壊れないよう
+    # 相対でなく token 込みの絶対パスにする（__TOKEN__ は render_index が埋める）
+    return (f'<li><a href="/t/__TOKEN__/review/{pid}">'
+            f'<span>{pid}</span>'
+            f'<span class="meta">{html.escape(flag_txt)} {badge}</span>'
+            f'</a></li>')
+
+
+def render_index(entries: list[dict], token: str) -> str:
+    """
+    マニフェストから一覧HTMLを作る。「レビュー待ち」（OCR済み・manual無し）を
+    上に、レビュー済みは再閲覧用に下に出す。未OCRのページはレビューする
+    ものが無いので出さない。
+    """
+    pending = batch.pending_entries(entries)
+    reviewed = [e for e in entries if e["ocr_at"] and e["manual_csv"]]
+
+    parts = [f"<h2>レビュー待ち（{len(pending)}）</h2>"]
+    if pending:
+        parts.append("<ul>" +
+                     "".join(_index_item(e, done=False) for e in pending) +
+                     "</ul>")
+    else:
+        parts.append('<p class="empty">レビュー待ちのページはありません。</p>')
+    parts.append(f"<h2>レビュー済み（再閲覧・{len(reviewed)}）</h2>")
+    if reviewed:
+        parts.append("<ul>" +
+                     "".join(_index_item(e, done=True) for e in reviewed) +
+                     "</ul>")
+    else:
+        parts.append('<p class="empty">レビュー済みのページはまだありません。</p>')
+    body = "\n".join(parts)
+    return _INDEX_TEMPLATE.replace("__BODY__", body).replace("__TOKEN__", token)
+
+
+# ---------------------------------------------------------------------------
+# レビューHTMLのメモリキャッシュ
+# ---------------------------------------------------------------------------
+
+def cache_key(entry: dict, root: Path) -> tuple:
+    """
+    レビューHTMLの再生成が必要になる入力の変化を捉えるキー。
+
+    - OCR出力CSVのmtime（再OCRで変わる）
+    - samples/*_manual.csv の最大mtime（Layer 3 の辞書はここから都度
+      構築されるため、正解データが増える／更新されると提案が変わる）
+    - config/validation.yaml のmtime（Layer 2 のフラグが変わる）
+    """
+    csv_m = (root / entry["csv"]).stat().st_mtime_ns
+    manual_m = max(
+        (p.stat().st_mtime_ns for p in (root / "samples").glob("*_manual.csv")),
+        default=0,
+    )
+    rules_m = (root / "config" / "validation.yaml").stat().st_mtime_ns
+    return (entry["page_id"], csv_m, manual_m, rules_m)
+
+
+class ReviewCache:
+    """page_id → (cache_key, html) のメモリキャッシュ（スレッドセーフ）。"""
+
+    def __init__(self):
+        self._store: dict[str, tuple[tuple, str]] = {}
+        self._lock = threading.Lock()
+
+    def get_or_build(self, entry: dict, root: Path) -> str:
+        key = cache_key(entry, root)
+        with self._lock:
+            hit = self._store.get(entry["page_id"])
+            if hit is not None and hit[0] == key:
+                return hit[1]
+        # 生成（数秒）はロックの外で行う。同一ページへの同時アクセスで
+        # 二重生成になりうるが、正しさには影響せず頻度も低い
+        html_text, _stats = review.build_html(
+            root / entry["image"], root / entry["csv"],
+            page=entry["side"], header_band=batch.HEADER_BAND,
+        )
+        with self._lock:
+            self._store[entry["page_id"]] = (key, html_text)
+        return html_text
+
+
+# ---------------------------------------------------------------------------
+# HTTPサーバ
+# ---------------------------------------------------------------------------
+
+_NOT_FOUND = ("<!DOCTYPE html><html lang='ja'><head><meta charset='utf-8'>"
+              "<title>404</title></head><body><p>404 Not Found</p>"
+              "</body></html>").encode("utf-8")
+
+
+class ReviewServer(ThreadingHTTPServer):
+    """
+    token / root / manifest_loader をハンドラから参照できるサーバ。
+    root と manifest_loader を差し替え可能にしてあるのは、テストが
+    実リポジトリの samples/ や output/manifest.json に触れないようにするため
+    （load_or_bootstrap_manifest は初回に manifest.json を書くことがある）。
+    """
+
+    daemon_threads = True
+
+    def __init__(self, addr, token: str,
+                 root: Path | None = None, manifest_loader=None):
+        super().__init__(addr, ReviewHandler)
+        self.token = token
+        self.root = Path(root) if root is not None else batch.ROOT
+        self.manifest_loader = manifest_loader or batch.load_or_bootstrap_manifest
+        self.cache = ReviewCache()
+
+
+class ReviewHandler(BaseHTTPRequestHandler):
+    server_version = "keiba-review/1.0"
+
+    # --- 送信ヘルパ ---
+
+    def _send(self, status: int, body: bytes,
+              ctype: str = "text/html; charset=utf-8") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        # レビューHTMLは辞書・ルールの成長で変わるのでブラウザに持たせない
+        # （鮮度管理はサーバ側のメモリキャッシュに一元化する）
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, obj: dict) -> None:
+        self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
+    # --- ルーティング ---
+
+    def do_GET(self):  # noqa: N802 — http.server の規約
+        r = route(self.path, self.server.token)
+        if r is None:
+            self._send(404, _NOT_FOUND)
+            return
+        action, page_id = r
+        if action == "index":
+            entries = self.server.manifest_loader()
+            body = render_index(entries, self.server.token).encode("utf-8")
+            self._send(200, body)
+        elif action == "review":
+            self._get_review(page_id)
+        else:  # save への GET は無効（POSTのみ）
+            self._send(404, _NOT_FOUND)
+
+    def _get_review(self, page_id: str) -> None:
+        entries = self.server.manifest_loader()
+        entry = batch.find_entry(entries, page_id)
+        if entry is None or not entry["ocr_at"]:
+            self._send(404, _NOT_FOUND)
+            return
+        try:
+            html_text = self.server.cache.get_or_build(entry, self.server.root)
+        except Exception as e:  # noqa: BLE001 — 画像欠落等。サーバは止めない
+            msg = (f"<p>レビューHTMLの生成に失敗しました: "
+                   f"{type(e).__name__}: {e}</p>")
+            self._send(500, msg.encode("utf-8"))
+            return
+        self._send(200, html_text.encode("utf-8"))
+
+    def do_POST(self):  # noqa: N802
+        r = route(self.path, self.server.token)
+        if r is None or r[0] != "save":
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        page_id = r[1]
+        entries = self.server.manifest_loader()
+        if batch.find_entry(entries, page_id) is None:
+            self._send_json(
+                404, {"ok": False, "error": f"未登録のページです: {page_id}"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            manual, diff = parse_save_payload(self.rfile.read(length))
+        except ValueError as e:
+            self._send_json(400, {"ok": False, "error": str(e)})
+            return
+        try:
+            result = save_review(page_id, manual, diff, self.server.root)
+        except OSError as e:
+            self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+            return
+        print(f"[save] {page_id} -> {result['path']}")
+        self._send_json(200, result)
+
+
+# ---------------------------------------------------------------------------
+# 起動
+# ---------------------------------------------------------------------------
+
+def lan_ip() -> str | None:
+    """
+    LAN内での自分のIPを返す（取れなければ None）。UDPソケットの connect は
+    パケットを送らず経路選択だけを行うため、外部に何も送信しない。
+    """
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="スマホからのOCRレビュー用ローカルHTTPサーバ（Layer 4）")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--host", default="0.0.0.0",
+                        help="待ち受けアドレス（既定: 全インタフェース）")
+    parser.add_argument("--token", default=None,
+                        help="URLパスに埋めるトークン（省略時は自動生成）")
+    args = parser.parse_args()
+
+    token = args.token or secrets.token_urlsafe(9)
+    server = ReviewServer((args.host, args.port), token)
+    port = server.server_address[1]
+
+    print("[server] レビューサーバを起動しました（Ctrl+C で停止）")
+    print("[server] 接続URL:")
+    print(f"  http://localhost:{port}/t/{token}/")
+    ip = lan_ip()
+    if ip:
+        print(f"  http://{ip}:{port}/t/{token}/  （LAN / Tailscale から）")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[server] 停止します")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

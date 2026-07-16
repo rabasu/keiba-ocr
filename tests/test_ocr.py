@@ -15,7 +15,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import json
 
 from src.ocr import _parse_cell_json_response
-from src.prompts import load_field_schema
+from src.prompts import build_cell_system_prompt, load_field_schema
+
+# セル方式の system をキャッシュに載せるための文字数の下限。
+# 実測(2026-07-16): 2,861文字 = 2,394 tokens（0.837 tokens/文字）。
+# Sonnet 4.6 のキャッシュ最小長 2,048 tokens は約2,448文字に相当するので、
+# 1割強の余裕を見て 2,700 とした。
+CELL_SYSTEM_MIN_CHARS = 2700
 
 
 def _full_response(overrides: dict) -> str:
@@ -89,3 +95,21 @@ def test_parse_cell_empty_cell_returns_empty_string():
     text = _full_response({})
     data, _ = _parse_cell_json_response(text, _counts({}))
     assert all(v == "" for v in data.values())
+
+
+def test_cell_system_prompt_stays_cacheable():
+    """
+    system が prompt caching の最小長を割っていないことを確認する。
+
+    このテストが落ちても**出力の精度は1ミリも変わらない**。壊れるのは課金
+    （キャッシュ不発で入力コストが約1.9倍に戻る）だけで、他に兆候が出ない。
+    プロンプトを削って落ちた場合は、削るのをやめるか、count_tokens で実測して
+    2,048トークンを超えていることを確かめた上で下限を更新すること。
+    根拠と実行時の検査は src/ocr.py の _cached_system を参照。
+    """
+    n = len(build_cell_system_prompt())
+    assert n >= CELL_SYSTEM_MIN_CHARS, (
+        f"セル方式の system が {n} 文字まで縮み、prompt caching の最小長"
+        f"（2,048トークン ≒ 2,448文字）に近づいています。"
+        f"下限 {CELL_SYSTEM_MIN_CHARS} 文字を下回りました。"
+    )

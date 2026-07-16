@@ -42,22 +42,110 @@ def binarize(gray: np.ndarray, block_size: int = 25, c: int = 10) -> np.ndarray:
     )
 
 
+# 見出し帯のインクの塊どうしの隙間を「列内の行間」と「列間」に分ける閾値。
+# 実測（koma115右・page10_right）: 列内の行間 2/3/5px に対し、列間は
+# 45〜64px。分離は極めて明瞭で、20px はその谷のほぼ中央にある。
+# 「行間2〜3pxの詰め組版」はセル内の行分割（§3.1）と同じ資料の性質。
+COLUMN_LINE_GAP_PX = 20
+
+
+def _lattice_centers(centers_asc: list[float], tol: float = 6.0) -> list[float]:
+    """
+    列中心の候補を**等ピッチの格子**にロバストに当てはめ、格子から列中心を
+    生成して返す（昇順）。候補が3つ未満・格子が当たらない場合は候補をそのまま返す。
+
+    なぜ候補をそのまま使わないか（2026-07-16）:
+    見出し帯のインクの塊は「列」と1対1ではない。
+      - **列でないものが混じる**: ページ端の綴じ影・外側余白のインクが
+        幅16pxの塊として現れる（実例 page20_right の x=9 と x=1572.5、
+        page22_right の x=8）。これらは列として切り出されると罫線を数十本出し、
+        偽線が本物の罫線クラスタの隙間を埋めて**連鎖併合**を起こす。実害:
+          - page22_right: クラスタが15→13本に潰れ、行グリッド構築が例外で停止
+          - page20_right: 14本に潰れ、救済が y=0 に偽線を足して**グリッド全体が
+            1行ずれ**、全項目が隣のセルの値になった（フラグ107件。§3.1 の
+            page09_left と同型の事故）
+      - **実列が落ちる**: かすれた馬名は帯の中で2片に割れ、どちらも
+        min_region_width 未満で消える（実例 page25_left の x=575。※印付きの
+        馬名が 13px + 15px に割れていた）。
+    幅の閾値では両者を分けられない（ノイズ16px > 実列の片割れ13px）。
+    一方、**列は等ピッチ（実測 92〜94px）の格子に乗る**という制約は強く、
+    ノイズは格子から 8〜24px 外れる。格子から生成すれば、ノイズは落ち、
+    かすれた列は復元され、中心も規格化される（本物の中心の格子からのずれは
+    ±2px 程度で、切り出し窓の余裕 ±6px に収まる）。
+
+    tol: 格子からのずれの許容（px）。これを超える候補は外れ値として
+         フィットから除外し、格子の生成範囲（k の最小〜最大）にも算入しない。
+    """
+    if len(centers_asc) < 4:
+        return centers_asc
+    c = np.array(centers_asc, dtype=float)
+    diffs = np.diff(c)
+    if len(diffs) == 0 or np.median(diffs) <= 0:
+        return centers_asc
+    pitch = float(np.median(diffs))
+    k = np.round((c - c[0]) / pitch)
+    if len(set(k.tolist())) != len(k):   # 候補が近すぎて同じ格子点に落ちる
+        return centers_asc
+
+    def fit(mask):
+        A = np.vstack([k[mask], np.ones(mask.sum())]).T
+        coef, *_ = np.linalg.lstsq(A, c[mask], rcond=None)
+        return coef
+
+    inl = np.ones(len(c), dtype=bool)
+    coef = fit(inl)
+    for _ in range(2):   # 外れ値を落として再フィット
+        resid = c - (coef[0] * k + coef[1])
+        new_inl = np.abs(resid) <= tol
+        if new_inl.sum() < max(3, len(c) * 0.6):
+            break
+        if (new_inl == inl).all():
+            break
+        inl = new_inl
+        coef = fit(inl)
+    resid = c - (coef[0] * k + coef[1])
+    inl = np.abs(resid) <= tol
+    if inl.sum() < max(3, len(c) * 0.6):
+        return centers_asc
+    ks = np.arange(k[inl].min(), k[inl].max() + 1)
+    return [float(coef[0] * x + coef[1]) for x in ks]
+
+
 def find_glyph_centers(
-    header_band: np.ndarray, min_gap_ink: float = 3.0, min_region_width: int = 15
+    header_band: np.ndarray, min_gap_ink: float = 3.0, min_region_width: int = 15,
+    merge_gap_px: int = COLUMN_LINE_GAP_PX, use_lattice: bool = True,
 ) -> list[float]:
     """
-    見出し行の帯（2値化済み）から、文字が存在する領域の中心x座標のリストを返す。
-    各列の見出し（カナ1文字）は独立した「インクの塊」として現れるので、
-    列方向に投影してインクの連続領域を検出すればよい。
+    見出し行の帯（2値化済み）から、各列の中心x座標のリストを返す。
 
-    min_region_width: これより狭い領域はノイズ（シミ・濁点・かすれ等）として
+    各列の見出し（馬名）は縦書きなので、この帯を横切ると「インクの塊」
+    として現れる。ただし**塊1つ＝1列ではない**: 長い馬名は列内で2行に
+    折り返され（実例 koma115右「イーストチエーン」が「イースト」＋
+    「チエーン」の2行）、改名・舊名の注記（「（改名 キングホース）」）も
+    同じく2行目として現れる（§3.12）。折り返しは母ノ父母の欄で既知の
+    現象（§3.5）で、見出し帯でも同様に起きる。
+
+    そこで塊どうしの隙間が merge_gap_px 未満のものは**同じ列の行**として
+    併合し、併合後の塊全体の中点を列の中心とする（1行の列は塊が1つなので
+    従来どおりその中点）。併合しないと:
+      - 折り返した列が2列として検出され、列幅より狭い間隔（実測32px）で
+        重なった2枚を別々にOCRする（＝同じ馬が2度取れる「幻列」。§4-9）
+      - 中心間隔の median で測る pitch が引き下げられ（実測 92 → 79.75）、
+        `half_width` が全列で過小になって**全列の左右が見切れる**
+        （実例: 母の母「フロリースカツプ」の折り返し「ツプ」が枠外）
+
+    min_region_width: これより狭い塊はノイズ（シミ・濁点・かすれ）として
     除外する。実データで検証したところ、デフォルト値(5px)ではシミなどの
     小さなノイズを余分な列として誤検出することが確認されたため、
     実際のカナ1文字の幅（おおよそ25〜35px）より明確に小さいこの値に調整した。
+    **この閾値だけでは列でないものを排除しきれない**（ページ端の綴じ影は
+    幅16pxで通過し、逆にかすれて2片に割れた実列の片方も13pxで落ちる）。
+    列かどうかの最終判定は `_lattice_centers`（等ピッチの格子への当てはめ）で
+    行う。
     """
     col_density = header_band.sum(axis=0) / 255.0
     is_ink = col_density > min_gap_ink
-    regions = []
+    spans: list[tuple[int, int]] = []
     in_region = False
     start = 0
     for i, v in enumerate(is_ink):
@@ -66,11 +154,26 @@ def find_glyph_centers(
             in_region = True
         elif not v and in_region:
             if i - start >= min_region_width:
-                regions.append((start + i) / 2)
+                spans.append((start, i))
             in_region = False
     if in_region and len(is_ink) - start >= min_region_width:
-        regions.append((start + len(is_ink)) / 2)
-    return regions
+        spans.append((start, len(is_ink)))
+
+    # 隙間が merge_gap_px 未満の塊は同じ列の行なので束ねる（ノイズ除去後に
+    # 行うこと。ノイズを含めて束ねると列の中心がずれる）
+    centers: list[float] = []
+    if not spans:
+        return centers
+    grp_start, grp_end = spans[0]
+    for s, e in spans[1:]:
+        if s - grp_end < merge_gap_px:
+            grp_end = e
+        else:
+            centers.append((grp_start + grp_end) / 2)
+            grp_start, grp_end = s, e
+    centers.append((grp_start + grp_end) / 2)
+    # 「列でないもの」を落とし、かすれて消えた列を復元する（_lattice_centers）
+    return _lattice_centers(centers) if use_lattice else centers
 
 
 def estimate_pitch(centers: list[float]) -> float:
@@ -94,6 +197,16 @@ def measure_center_path(
     指定した列範囲(x0, x1)の本文インク重心xを、複数の縦帯で測る。
     帯のインク量が min_ink 未満なら None（測定不能。呼び出し側で
     列間トレンドから補完する）。
+
+    **湾曲の測定には使わないこと**（`measure_gap_paths` を使う）。
+    インク重心は「インクがある場所」であって「列の中心」ではなく、
+    ずれた窓で測ると隣列のインクが入り自列の端が落ちるため、重心が
+    窓の中心へ引き戻される。結果、ドリフトが大きいほど過小に出る
+    自己抑制バイアスがある（実測 2026-07-16、koma115右: 真値 -22.4 に
+    対し測定 -10.7 = 半分。湾曲の弱い koma111/112 では -14→-11 と
+    誤差が小さいため、この欠陥は長く露見しなかった）。
+    残しているのは行内の細かい位置合わせ等、窓が正しいと分かっている
+    用途のため。
     """
     h = binary_img.shape[0]
     result: list[float | None] = []
@@ -106,6 +219,109 @@ def measure_center_path(
         xs = np.arange(len(density))
         result.append(float((xs * density).sum() / density.sum()) + x0)
     return result
+
+
+def _find_gap(prof: np.ndarray, mid: float, search: float, max_run: float,
+              white: float = 0.06) -> float | None:
+    """
+    期待位置 mid の近くにある「空白の連続run」を探し、その中心を返す。
+    見つからない／広すぎる場合は None（測定不能）。
+
+    探索窓 [mid-search, mid+search] は run を**見つける**ためだけに使い、
+    run の端は窓の外まで辿って決める。窓の中で最小値の平坦部を取る素朴な
+    実装では、隙間が窓より広いとき窓全体が白くなり、その中心＝mid＝
+    「ずれ0」を常に返してしまう（合成画像のテストで露見。実データでも
+    空欄セルの並びで起こりうる）。
+
+    max_run: これより広い run は、空欄セルが隣の隙間と繋がったもの等で
+    中心に意味がないため測定不能とする（呼び出し側が列間トレンドで補完）。
+    """
+    n = len(prof)
+    lo = max(0, int(mid - search))
+    hi = min(n, int(mid + search))
+    if hi - lo < 3:
+        return None
+    # 窓の中の白い run をすべて拾い、**最も広い**ものを列の隙間とする。
+    # 「mid に最も近い run」ではないことが重要: セル内の行間も白い run に
+    # なり（詰め組版で 2〜5px、§3.1）、ぶら下げ小字の外側にある本物の
+    # 隙間より mid に近いことがある（実例 koma115右 ロイヤルカップ:
+    # 行間 492-496 の 5px を選んでしまい、本物の隙間 442-452 の 11px を
+    # 逃した）。列の隙間は行間より明確に広い。
+    # run の端は窓の外まで辿る（隙間が窓より広いときに窓の中心＝mid＝
+    # 「ずれ0」を返してしまうのを避けるため）。
+    runs: list[tuple[int, int]] = []
+    x = lo
+    while x < hi:
+        if prof[x] <= white:
+            s = x
+            while s - 1 >= 0 and prof[s - 1] <= white:
+                s -= 1
+            e = x
+            while e + 1 < n and prof[e + 1] <= white:
+                e += 1
+            runs.append((s, e))
+            x = e + 1
+        else:
+            x += 1
+    runs = [(s, e) for s, e in runs if (e - s + 1) <= max_run]
+    if not runs:
+        return None
+    # 最も広い run。同幅なら mid に近い方。
+    s, e = max(runs, key=lambda r: (r[1] - r[0], -abs((r[0] + r[1]) / 2 - mid)))
+    return (s + e) / 2.0
+
+
+def measure_gap_paths(
+    binary_img: np.ndarray, centers_asc: list[float], pitch: float,
+    bands=PATH_BANDS, search: float = 30.0,
+) -> list[list[float | None]]:
+    """
+    各縦帯で、列と列の**隙間（空白）**の位置を測り、列ごとの水平ずれ
+    （見出しから求めた中心 centers_asc に対するオフセット）を返す。
+
+    Returns: centers_asc と同じ並びの、列ごと [帯0, 帯1, ...] のオフセット。
+             測定できなかった帯は None（呼び出し側が列間トレンドで補完）。
+
+    **なぜ重心ではなく隙間か**（2026-07-16 全面改訂）:
+    インクの位置を測る推定量は本質的に内容依存で、列の中心を返さない
+    （セルの中身が列幅を均等に埋めないため。`measure_center_path` の
+    docstring 参照）。一方、切り出しに本当に必要なのは列の「中心」では
+    なく「隣の列を含まず自列のインクを全部含む窓」で、それを決めるのは
+    列間の空白＝隙間である。隙間は「インクが無い」ことで定義されるので、
+    セルの中身の濃淡・行数に左右されない。
+
+    独立検証（koma115右）: 資料に実在するセクション区切りの縦罫線
+    （x=540）から引いた格子では、ロイヤルカップ列の中心は 493.75。
+    本方式の測定値は 492.5 で 1.25px 一致する。
+
+    罫線（インク率が本文の 0.45 に対し 0.8 と突出）は隙間探索の邪魔に
+    なるので、探索窓の外側に来るよう「期待位置 ± search」に限定して探す。
+    """
+    h = binary_img.shape[0]
+    n = len(centers_asc)
+    out: list[list[float | None]] = [[] for _ in range(n)]
+    for y0f, y1f in bands:
+        band = binary_img[int(h * y0f):int(h * y1f), :]
+        if band.shape[0] < 1:
+            for i in range(n):
+                out[i].append(None)
+            continue
+        prof = band.sum(axis=0) / 255.0 / band.shape[0]
+        # 隙間 j は列 j と列 j+1 の間。期待位置からのずれを測る。
+        gap_offsets: list[float | None] = []
+        for j in range(n - 1):
+            mid = (centers_asc[j] + centers_asc[j + 1]) / 2
+            g = _find_gap(prof, mid, search, max_run=pitch * 0.8)
+            gap_offsets.append(None if g is None else g - mid)
+        # 列 i のずれ = 両隣の隙間のずれの平均（端は片側だけ）
+        for i in range(n):
+            neigh = []
+            if i - 1 >= 0 and gap_offsets[i - 1] is not None:
+                neigh.append(gap_offsets[i - 1])
+            if i < len(gap_offsets) and gap_offsets[i] is not None:
+                neigh.append(gap_offsets[i])
+            out[i].append(float(np.mean(neigh)) if neigh else None)
+    return out
 
 
 def measure_drift(binary_img: np.ndarray, x0: int, x1: int,
@@ -200,14 +416,13 @@ def build_column_bounds(page_bgr: np.ndarray,
     # （ピッチ推定は昇順のまま行う必要があるため、この位置で反転する）
     centers = centers[::-1]
 
-    # 各列 × 各縦帯の本文重心を測り、「center_x からのずれ」を帯ごとに
+    # 各列 × 各縦帯の水平ずれを「列間の隙間（空白）」から測り、帯ごとに
     # 列間ロバストフィットで補完・平滑化する（湾曲はページ全体で滑らかに
     # 変わるため。従来の drift と同じ考え方を帯ごとに適用）。
-    raw_paths = []
-    for cx in centers:
-        x0, x1 = int(cx - half_width), int(cx + half_width)
-        cents = measure_center_path(binary, x0, x1)
-        raw_paths.append([None if c is None else c - cx for c in cents])
+    # 測定は昇順の中心で行う（隙間は隣接列の間にあるため）。
+    centers_asc = centers[::-1]
+    paths_asc = measure_gap_paths(binary, centers_asc, pitch)
+    raw_paths = paths_asc[::-1]
 
     n_bands = len(PATH_BANDS)
     smoothed_per_band = [
@@ -311,32 +526,286 @@ def find_row_rules(
     return merged
 
 
+# build_row_grid のテンプレート構築（合意方式）のパラメータ。
+#
+# 旧方式（〜2026-07-14）は「ちょうど期待本数が検出された列」の要素ごとの
+# medianをテンプレートにしていたが、2種類の実事故を起こした:
+#   (a) page09_left: 最上段罫線が薄く（インク率 0.23〜0.54 < 閾値0.55）
+#       大半の列で検出漏れ。偽線で本数だけ合った列がテンプレートになり
+#       グリッド全体が1行ずれ、全項目が隣セルの値になった。
+#   (b) page13_left: 本数一致した列同士でも構造が違い（上罫線あり/なし×
+#       割れた下罫線あり/なし）、要素ごとのmedianが「どの列とも一致しない
+#       キメラ」になった。割当が全滅し、全文が最終セルに押し込まれた。
+# 現方式は全列の検出罫線を1次元クラスタリングし、支持列数（何列で
+# 検出されたか）が過半のクラスタだけを本物と認める。割れた罫線は
+# 1クラスタに融合し、偽線は支持不足で落ち、薄い最上段だけは
+# 見出し帯より上の狭い窓に限った低閾値検出で救済する。
+ROW_RULE_MIN_FRACS = (0.55, 0.40)
+TOP_RULE_RESCUE_FRAC = 0.18   # 上部窓内の救済検出閾値（窓外には適用しない）
+# クラスタの分割ギャップ: ページ湾曲による列間ドリフト（実測 計~30px）と
+# 割れた罫線（~14px差）は同一クラスタに吸収し、本物の罫線間隔
+# （実測 最小~54px）は分離できる値。
+RULE_CLUSTER_GAP_PX = 30
+# テンプレートの妥当性: 本物の最小セル高は実測 ~54px。文字行や割れた
+# 罫線の誤検出はこれより狭い間隔を生むため、下限で棄却する。
+MIN_CELL_HEIGHT_PX = 35
+# 本体の薄い罫線のプーリング救済（実測: koma116右で罫線2本が全列で
+# インク率0.4未満＝検出不能）。全列のプロファイルをドリフト整列して
+# 平均すると、罫線（全列で同位置・細い）は強め合い（実測ピーク0.82〜
+# 0.87）、文字画（位置がばらける）は平均化で埋もれる（同0.25〜0.37）。
+POOLED_RULE_MIN_FRAC = 0.5    # 上の実測 0.37 / 0.82 のほぼ中間
+POOLED_RULE_MAX_THICKNESS = 10
+
+
+def _template_aligned(
+    template: np.ndarray, header_band_y: tuple[float, float] | None
+) -> bool:
+    """
+    罫線テンプレートが表の構造と整合しているかを検証する。
+
+    確実なアンカーは「見出し（馬名）の帯」: 表の最上段罫線は帯より上に
+    ちょうど1本あり、帯の内部に罫線は無い（馬名セルは帯を含む）。
+    加えて罫線間隔の下限で、文字行の誤検出をテンプレートから締め出す。
+    """
+    if float(np.min(np.diff(template))) < MIN_CELL_HEIGHT_PX:
+        return False
+    if header_band_y is None:
+        return True
+    top, bottom = header_band_y
+    n_above = int(np.sum(template < top))
+    n_inside = int(np.sum((template >= top) & (template <= bottom)))
+    return n_above == 1 and n_inside == 0
+
+
+def _rescue_top_rules(
+    column_images: list[np.ndarray], band_top: float
+) -> list[float | None]:
+    """
+    最上段罫線を、見出し帯より上の窓に限った低閾値検出で列ごとに救う。
+
+    窓を絞るから低閾値でも安全（窓内にあるのは表の上枠だけ。文字行は
+    帯より下にしか無い）。罫線が太く2本に割れて検出されることがあるため、
+    帯に最も近い（=馬名セルの上枠である）候補を採る。y<10 はスキャン端の
+    アーチファクトなので除く。
+    """
+    series: list[float | None] = []
+    for img in column_images:
+        window = img[: int(band_top) + 20]
+        cands = [r for r in find_row_rules(window, min_frac=TOP_RULE_RESCUE_FRAC)
+                 if r >= 10]
+        series.append(float(max(cands)) if cands else None)
+    return series
+
+
+def _cluster_rules(raw: list[list[int]]) -> list[tuple[float, int]]:
+    """
+    全列の検出罫線を1次元クラスタリングし、(中央値y, 支持列数) の
+    リストをy昇順で返す。支持列数 = そのクラスタに罫線を出した列の数
+    （同一列の割れた罫線2本は1票）。
+    """
+    points = sorted(
+        (y, col) for col, rules in enumerate(raw) for y in rules
+    )
+    clusters: list[list[tuple[int, int]]] = []
+    for y, col in points:
+        if clusters and y - clusters[-1][-1][0] <= RULE_CLUSTER_GAP_PX:
+            clusters[-1].append((y, col))
+        else:
+            clusters.append([(y, col)])
+    return [
+        (float(np.median([y for y, _ in c])), len({col for _, col in c}))
+        for c in clusters
+    ]
+
+
+def _pooled_faint_rules(
+    column_images: list[np.ndarray],
+    raw: list[list[int]],
+    strong_ys: list[float],
+) -> tuple[list[tuple[float, float]], list[float]]:
+    """
+    本体の薄い罫線をドリフト整列プーリングで探す（POOLED_RULE_MIN_FRAC の
+    コメント参照）。既知の強い罫線への割当差から列ごとのドリフトを求め、
+    全列の行方向インク率プロファイルをテンプレート座標系に整列して平均、
+    「高く鋭いピーク」だけを罫線候補として返す。
+    戻り値: (候補 [(y, ピーク値)] , 列ごとのドリフト)
+    """
+    offsets: list[float] = []
+    h = column_images[0].shape[0]
+    pooled = np.zeros(h)
+    for img, rules in zip(column_images, raw):
+        diffs = [
+            min(rules, key=lambda r: abs(r - t)) - t
+            for t in strong_ys
+            if rules and abs(min(rules, key=lambda r: abs(r - t)) - t) <= 25
+        ]
+        off = float(np.median(diffs)) if diffs else 0.0
+        offsets.append(off)
+        prof = binarize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)).mean(axis=1) / 255.0
+        pooled += np.interp(np.arange(h), np.arange(h) - off, prof)
+    pooled /= len(column_images)
+
+    candidates = []
+    is_rule = pooled > POOLED_RULE_MIN_FRAC
+    y = 0
+    while y < h:
+        if is_rule[y]:
+            y0 = y
+            while y < h and is_rule[y]:
+                y += 1
+            center = (y0 + y) / 2
+            if (y - y0 <= POOLED_RULE_MAX_THICKNESS
+                    and all(abs(center - s) > 20 for s in strong_ys)):
+                candidates.append((center, float(pooled[y0:y].max())))
+        else:
+            y += 1
+    return candidates, offsets
+
+
+def _voting_columns(raw: list[list[int]], expected: int) -> list[list[int]]:
+    """
+    クラスタリングに投票させる列を選ぶ。**罫線が異常に多い列は列ではない**
+    （ページ端の余白・綴じ影など）ので投票から外す。
+
+    経緯（2026-07-16、page22_right）: 最左に列でないもの（見出し帯の
+    綴じ際のインクを拾った center_x=8 の「列」。窓の半分以上がページ外）が
+    検出され、そこから**35本**の偽線が出た。偽線はページ全体に散らばる
+    ため、**本物のクラスタとクラスタの隙間を埋めて連鎖併合を起こす**
+    （実測: 本来 15 本のクラスタが 13 本に潰れ、テンプレートを構築できず
+    停止した）。この列を投票から外すと、残る14列は 15 本ちょうどで一致する。
+
+    クラスタリングは「支持列数の多数決」なので少数の外れ値には強いが、
+    偽線が**クラスタの隙間を埋める**形の汚染には多数決が効かない
+    （クラスタの個数自体が変わってしまうため）。だから投票前に落とす。
+
+    閾値は expected の2倍。通常の列は expected±1本（page22_right の実測で
+    14〜16本／期待15本）で、余白列だけが桁違いに多い。全列が閾値を超える
+    ような場合は判断材料がないので、元の全列をそのまま返す。
+    """
+    kept = [rr for rr in raw if len(rr) <= expected * 2]
+    return kept if len(kept) >= max(2, len(raw) / 2) else raw
+
+
+def _consensus_template(
+    raw: list[list[int]],
+    expected: int,
+    column_images: list[np.ndarray],
+    band_y: tuple[float, float] | None,
+) -> tuple[np.ndarray, dict[int, list[float | None]]] | None:
+    """
+    合意方式でテンプレートを構築する（クラスタリングの狙いは
+    ROW_RULE_MIN_FRACS のコメント参照）。
+
+    1. 過半の列に支持されたクラスタだけを候補にする
+    2. 多すぎれば支持の少ない順に落とす（偽線は支持が低い）
+    3. 足りなければ2段階で救済する:
+       本体の薄い罫線 = ドリフト整列プーリング（_pooled_faint_rules）、
+       最上段 = 見出し帯より上の窓に限った低閾値検出（_rescue_top_rules）
+    4. 整合検証（_template_aligned）を通ったものだけ採用。通らなければ
+       最弱支持の1本を外した変種でも試す（偽線が過半の支持を得る場合が
+       ある。実例: page09_left の割れた下罫線、支持8/16）
+    戻り値: (テンプレート, 救済線の {テンプレート内index: 列別y系列})。
+    失敗は None。
+    """
+    # 投票は「列でないもの」を除いた集合で行う（_voting_columns 参照）。
+    # 救済（_pooled_faint_rules / _rescue_top_rules）は全列を対象にした
+    # ままにする: そちらは列ごとの系列を返す仕組みで、偽線による連鎖併合の
+    # 問題が無く、列数を減らすと救済の閾値がずれるため。
+    voting = _voting_columns(raw, expected)
+    n_cols = len(column_images)
+    n_vote = len(voting)
+    strong = [c for c in _cluster_rules(voting) if c[1] >= max(2, n_vote / 2)]
+    while len(strong) > expected:
+        strong.remove(min(strong, key=lambda c: (c[1], -c[0])))
+
+    variants = [strong]
+    if len(strong) == expected:
+        weakest = min(strong, key=lambda c: (c[1], -c[0]))
+        variants.append([c for c in strong if c is not weakest])
+
+    for variant in variants:
+        ys = [c[0] for c in variant]
+        overrides: dict[float, list[float | None]] = {}
+
+        if len(ys) < expected:
+            cands, offsets = _pooled_faint_rules(column_images, raw, ys)
+            for y, _peak in sorted(cands, key=lambda t: -t[1]):
+                if len(ys) >= expected:
+                    break
+                ys.append(y)
+                overrides[y] = [y + off for off in offsets]
+            ys.sort()
+
+        if (len(ys) == expected - 1 and band_y is not None
+                and (not ys or ys[0] > band_y[0])):
+            cand = _rescue_top_rules(column_images, band_y[0])
+            if sum(v is not None for v in cand) >= n_cols / 2:
+                y = float(np.median([v for v in cand if v is not None]))
+                ys.append(y)
+                ys.sort()
+                overrides[y] = cand
+
+        if len(ys) != expected:
+            continue
+        template = np.array(ys)
+        if not _template_aligned(template, band_y):
+            continue
+        idx_overrides = {
+            int(np.argmin(np.abs(template - y))): series
+            for y, series in overrides.items()
+        }
+        return template, idx_overrides
+    return None
+
+
 def build_row_grid(
-    column_images: list[np.ndarray], n_cells: int
+    column_images: list[np.ndarray],
+    n_cells: int,
+    header_band_frac: tuple[float, float] | None = None,
 ) -> list[list[int]]:
     """
     ページ内の全列画像から、列ごとの確定罫線位置（n_cells+1 本）を返す。
 
     罫線位置はページ湾曲・傾きにより列インデックスに対してほぼ線形に
-    シフトする（実測 ~1.2px/列）ため、drift と同じ考え方で:
-      1. 「ちょうど期待本数が検出された列」の中央値をテンプレートとする
+    シフトする（実測 ~1.2px/列）ため:
+      1. 全列の検出罫線の合意（支持列数によるクラスタ選別 +
+         薄い最上段の救済。_consensus_template）でテンプレートを作る
       2. 各列の検出値をテンプレートに最近傍割当する（対応がなければ欠測）
       3. 罫線ごとに列インデックスに対する線形トレンドへロバストフィットし
          （_smooth_drifts を流用）、欠測・外れ値をフィット値で補完する
     凡例列など罫線パターンが異なる列も、外れ値としてフィット値で補完される。
+
+    header_band_frac（見出し帯の高さ割合。segment_page と同じ値）は
+    テンプレートの整合検証のアンカー（帯より上に罫線がちょうど1本）と
+    最上段救済の窓に使う。必ず渡すこと（None は検証が弱まる）。
+    どの閾値でも整合するテンプレートが作れなければ例外（ずれたグリッドで
+    OCRしてゴミを出すより、止まって目視確認を促す方が安全）。
     """
     expected = n_cells + 1
-    raw = [find_row_rules(img) for img in column_images]
+    h = column_images[0].shape[0]
+    band_y = (
+        (header_band_frac[0] * h, header_band_frac[1] * h)
+        if header_band_frac else None
+    )
 
-    exact = [r for r in raw if len(r) == expected]
-    if not exact:
-        counts = [len(r) for r in raw]
+    template = None
+    overrides: dict[int, list[float | None]] = {}
+    counts_log = []
+    for min_frac in ROW_RULE_MIN_FRACS:
+        raw = [find_row_rules(img, min_frac=min_frac) for img in column_images]
+        counts_log.append((min_frac, [len(r) for r in raw]))
+        result = _consensus_template(raw, expected, column_images, band_y)
+        if result is not None:
+            template, overrides = result
+            break
+    if template is None:
         raise ValueError(
-            f"期待本数({expected})の罫線が検出できた列がありません。"
-            f"検出本数: {counts}。find_row_rules のパラメータか"
-            "セル数（fields.yaml）を確認してください。"
+            f"期待本数({expected})の罫線テンプレートを構築できませんでした"
+            f"（合意方式・見出し帯との整合検証込み）。閾値ごとの検出本数: "
+            f"{counts_log}。find_row_rules のパラメータかセル数"
+            "（fields.yaml）、ページのレイアウト（名簿ではない可能性）を"
+            "確認してください。"
         )
-    template = np.median(np.array(exact), axis=0)
 
     # 割当の許容ずれ: 最小セル高の4割（隣の罫線に誤割当しない範囲）
     tol = float(np.min(np.diff(template))) * 0.4
@@ -344,6 +813,10 @@ def build_row_grid(
     # 罫線ごとに列インデックス方向の系列を作り、ロバストフィットで補完
     per_line: list[list[float | None]] = []
     for j in range(expected):
+        if j in overrides:
+            # 救済線は通常検出に無い（薄い）ので救済時の系列を使う
+            per_line.append(_smooth_drifts(overrides[j]))
+            continue
         series: list[float | None] = []
         for rules in raw:
             candidates = [r for r in rules if abs(r - template[j]) <= tol]

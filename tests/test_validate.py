@@ -158,7 +158,9 @@ def test_chichi_haha_require_touten():
     assert _reasons("haha_uma", "内洋香取") != []
     # 純カナ名は種類なしで正当に存在する（正解データ col9
     # 「アンフオーチユネート」）ので免除 — 過剰検出しないこと
-    assert _reasons("haha_uma", "アンフォー／チュネート") == []
+    # （原本どおりの大書き。小書きの「アンフォー／チュネート」と書くと
+    # kogaki_kana でフラグされるのが正しい挙動）
+    assert _reasons("haha_uma", "アンフオー／チユネート") == []
     assert _reasons("chichi_uma", "") == []  # 空欄は許容
 
 
@@ -196,12 +198,12 @@ def test_breed_prefix_vocab_no_overdetection():
     """正当な値をフラグしないこと（正解データの実例で確認）。"""
     # 純カナ接頭辞は免除: 輸入馬名は名前自体に読点を含む
     # （正解 page02 col9「ピーター／ゼ、ハーミツト」の「ゼ」）
-    assert _reasons("chichi_uma", "ピーター／ゼ、ハーミット") == []
+    assert _reasons("chichi_uma", "ピーター／ゼ、ハーミツト") == []
     # 「濠」単独は正当（正解 page03 col1「…第三アルビ／オン／濠、ツル」。
     # 「、」を含まない折り返し断片「オン」は照合されないこと）
     assert _reasons("haha_no_fubo", "内アア、第三アルビ／オン／濠、ツル") == []
     # 折り返しの断片（「、」なしセグメント）はスキップ
-    assert _reasons("haha_no_fubo", "内サラ、第八インタ／グリオー／内洋、チャーチス") == []
+    assert _reasons("haha_no_fubo", "内サラ、第八インタ／グリオー／内洋、チヤーチス") == []
     # 旧字体の接頭辞はfoldしてから照合（雜→雑）
     assert _reasons("haha_no_fubo", "内サラ、第十一ルー／ヂゲーア／雜、ワカバ") == []
     # 正当な語彙: 米サラ
@@ -211,8 +213,26 @@ def test_breed_prefix_vocab_no_overdetection():
 def test_name_fields_reject_hiragana():
     assert _reasons("uma_mei", "いちばん") != []
     assert _reasons("uma_mei", "イチバン") == []
-    # 漢字・読点・小書きカナ・長音は許容
+    # 漢字・読点・長音は許容（小書きカナは kogaki_kana が別途フラグする）
     assert _reasons("haha_no_fubo", "ギド、ギドラン四〇／トロ雑、第二初花") == []
+
+
+def test_global_flags_kogaki_kana():
+    """小書き（捨て仮名）カタカナは原本に存在しない字種なのでフラグする
+    （ユーザーが原本で確認、2026-07-16）。モデルが現代の仮名遣いへ
+    "正して"しまう自動補正で、画像の誤読ではない。"""
+    # 実例: 原本「ゼヴアイキング」→ OCR「ゼヴァイキング」
+    assert any("小書き" in r for r in _reasons("chichi_uma", "サラ、ゼ、ヴァイキング"))
+    # 大書きの原本どおりの表記はフラグしない
+    assert _reasons("chichi_uma", "サラ、ゼ、ヴアイキング") == []
+    # 促音・拗音とも（OCR出力での混入頻度上位）
+    assert any("小書き" in r for r in _reasons("uma_mei", "ラシカッター"))
+    assert any("小書き" in r for r in _reasons("haha_uma", "内洋、チャーチス"))
+    # 馬名以外の欄（特徴・産地）でも同様。烙印のラテン文字のような
+    # 欄限定の例外は無い
+    assert any("小書き" in r for r in _reasons("tokuchou", "星、珠目正、ショック"))
+    # 二重報告しないこと: 小書きは name_fields の「許容外の文字」では拾わない
+    assert len(_reasons("uma_mei", "ラシカッター")) == 1
 
 
 def test_content_plausibility_is_not_flagged():
@@ -291,3 +311,66 @@ def test_shori_dosuu_stroke_ambiguity_is_flagged():
     flagged_cols = {fl["column_index"] for fl in flags
                     if any("区切り不確実" in r for r in fl["reasons"])}
     assert flagged_cols == {"4", "9"}, flags
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 のレビューで原本から判明した実態（2026-07-15、ユーザーが原本で確認）
+# ---------------------------------------------------------------------------
+
+def test_breed_prefixes_from_wave1_ground_truth():
+    """Wave 1 の正解データに実在する種類トークンをフラグしないこと。
+    いずれもユーザーが原本で確認済み（CLAUDE.md の「正解データが正 →
+    ルールを緩める」の方針。validation.yaml の該当コメントに根拠あり）。"""
+    for field, value in [
+        ("haha_no_fubo", "内ギド、ハンマー／内洋、第一初町"),   # page06 col4
+        ("haha_uma", "アラ雑、泉明"),                          # page06 col8
+        ("haha_no_fubo", "洪サラ、カシユバル／濠洋、青葉"),     # page07 col3
+        ("haha_no_fubo", "濠サラ、ハアリー／内アア、アルバーチ"),  # page08 col3
+        ("haha_no_fubo", "サラ、Iグリームル／オロ雑、ハチヤード"),  # page09 col14
+    ]:
+        reasons = [r for r in _reasons(field, value) if "種類トークン" in r]
+        assert reasons == [], (value, reasons)
+
+
+def test_tokuchou_allows_branding_latin_but_not_digits():
+    """特徴欄の烙印記号（ラテン文字1字）は原本に実在するので許容し、
+    算用数字は従来どおりフラグすること（page08_right col7/col13）。"""
+    assert _reasons("tokuchou", "星、珠目稍上、左後／一白、左臀S烙印") == []
+    # 数字は特徴欄でも誤読（免除しない）
+    assert any("字種" in r for r in _reasons("tokuchou", "星、珠目上3"))
+    # 他欄のラテン文字は従来どおり誤読として検出する
+    assert any("字種" in r for r in _reasons("haha_no_fubo", "内サラ、第十一ルｌ／チゲーア"))
+    assert any("字種" in r for r in _reasons("uma_mei", "イボアS"))
+
+
+def test_kaimei_cross_reference_row_may_be_empty():
+    """「（改名 X）」の列は改名後のXの列への案内で、馬名以外は原本でも
+    空欄（page09_left col11）。必須項目の空欄をフラグしないこと。"""
+    row = {"column_index": "11", "uma_mei": "インターホース／（改名　キングホース）",
+           "shurui": "", "keiro": "", "sei": "", "nenrei": "", "kubun_touroku": ""}
+    flags = v.validate_rows([row], RULES)
+    assert flags == [], flags
+
+
+def test_kyuumei_row_is_not_exempt_from_empty_checks():
+    """「（舊名 X）」は改名後の馬**本体**の列なので全項目が埋まるはず。
+    相互参照（改名）と方向が逆で、空欄はフラグされること。"""
+    row = {"column_index": "2", "uma_mei": "イスズ／（舊名ライト）",
+           "shurui": "", "keiro": "", "sei": "", "nenrei": "", "kubun_touroku": ""}
+    flags = v.validate_rows([row], RULES)
+    empty = [fl["field"] for fl in flags if any("空欄" in r for r in fl["reasons"])]
+    assert set(empty) == {"shurui", "keiro", "sei", "nenrei", "kubun_touroku"}, flags
+
+
+def test_uma_mei_allows_rename_note_parentheses():
+    """改名注記の丸括弧は許容する（原本の表記）。ひらがなは従来どおり検出。"""
+    assert _reasons("uma_mei", "イスズ／（舊名ライト）") == []
+    assert any("許容外" in r for r in _reasons("uma_mei", "イスズのすけ"))
+
+
+def test_haha_no_fubo_pure_kana_pair_needs_no_touten():
+    """父母の双方が種類の記載のない純カナ名なら読点0個が正当
+    （正解データ page06_right col10「ヤツパ／ジーレーカー」）。"""
+    assert _reasons("haha_no_fubo", "ヤツパ／ジーレーカー") == []
+    # 種類付きなのに読点が無い（＝読点の脱落）は従来どおり検出する
+    assert any("読点" in r for r in _reasons("haha_no_fubo", "サラ雑桜／内洋東洋"))

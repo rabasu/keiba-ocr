@@ -269,3 +269,176 @@ def test_split_cell_lines_drops_edge_clipped_fragment():
     # 端に接していない本文行（幅30）は残る
     genuine = make_synthetic_cell([(35, 65)], width=104)
     assert len(segment.split_cell_lines(genuine)) == 1
+
+
+# ---------------------------------------------------------------------------
+# 罫線テンプレートの検証・修復（薄い最上段罫線。実例: koma114左 page09_left）
+# ---------------------------------------------------------------------------
+
+def _draw_faint_rule(img: np.ndarray, y: int, coverage: float = 0.25,
+                     thickness: int = 3) -> None:
+    """破線状の薄い水平罫線（行方向インク率 = coverage）を描く。"""
+    w = img.shape[1]
+    dash = max(2, int(20 * coverage))
+    for x in range(0, w, 20):
+        cv2.rectangle(img, (x, y), (min(x + dash, w), y + thickness),
+                      (0, 0, 0), -1)
+
+
+def _make_faint_top_page(n_cols: int = 6, spurious_in: int = 3):
+    """
+    最上段罫線が全列で薄く（通常閾値では検出不能）、一部の列に偽線が
+    あるページ。偽線のある列が「本数一致」でテンプレート候補になり、
+    1行ずれたグリッドを作る事故（page09_left）を再現する。
+    戻り値: (列画像リスト, 本物の罫線y, n_cells, header_band_frac)
+    """
+    rule_ys = [100, 400, 500, 600, 700, 1100]
+    cols = []
+    for i in range(n_cols):
+        img = make_synthetic_column([y + i for y in rule_ys[1:]])
+        _draw_faint_rule(img, rule_ys[0] + i)
+        if i < spurious_in:
+            cv2.rectangle(img, (0, 1130 + i), (100, 1133 + i), (0, 0, 0), -1)
+        cols.append(img)
+    # 見出し帯 = 最上段罫線(100)と2本目(400)の間（1200px中の0.15〜0.25）
+    return cols, rule_ys, len(rule_ys) - 1, (0.15, 0.25)
+
+
+def test_build_row_grid_repairs_faint_top_rule():
+    cols, rule_ys, n_cells, band = _make_faint_top_page()
+    grid = segment.build_row_grid(cols, n_cells, header_band_frac=band)
+    for i, rules in enumerate(grid):
+        assert len(rules) == n_cells + 1
+        # 最上段が救済され、偽線(1130)が落ちていること
+        for expected, actual in zip(rule_ys, rules):
+            assert abs(actual - (expected + i)) <= 6, (i, rules)
+
+
+def test_build_row_grid_raises_when_top_rule_unrecoverable():
+    """最上段罫線が痕跡すら無い場合は、ずれたグリッドを黙って返さず失敗する。"""
+    cols, _, n_cells, band = _make_faint_top_page()
+    for img in cols:
+        img[:250] = 255  # 上部帯を完全に消す（救済も不可能にする）
+    try:
+        segment.build_row_grid(cols, n_cells, header_band_frac=band)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ValueError が送出されるべき")
+
+
+def test_build_row_grid_header_band_fast_path_unchanged():
+    """通常ページでは header_band_frac を渡しても結果が従来と同一。"""
+    rule_ys = [100, 300, 500, 700, 1100]
+    n_cells = len(rule_ys) - 1
+    cols = [make_synthetic_column([y + i for y in rule_ys]) for i in range(6)]
+    without = segment.build_row_grid(cols, n_cells)
+    with_band = segment.build_row_grid(cols, n_cells,
+                                       header_band_frac=(0.125, 0.2))
+    assert without == with_band
+
+
+def test_find_glyph_centers_merges_wrapped_name_lines():
+    """長い馬名は列内で2行に折り返される（実例 koma115右「イーストチエーン」）。
+    改名・舊名の注記も同じく2行目として現れる。これらを別の列として
+    数えると (a) 同じ馬を2度OCRする幻列になり、(b) 中心間隔の median で
+    測る pitch が引き下げられて全列の切り出しが痩せる。
+    実測（koma115右）: 列内の行間 2〜5px に対し列間 45〜64px。
+    """
+    band = np.zeros((60, 400), np.uint8)
+    # 列1: 1行の馬名（中心 60）
+    band[10:50, 45:75] = 255
+    # 列2: 2行に折り返した馬名（30-60 と 63-93、隙間3px）→ 1列（中心 61.5+92）
+    band[10:50, 137:167] = 255
+    band[10:50, 170:200] = 255
+    # 列3: 1行（中心 245）
+    band[10:50, 230:260] = 255
+    centers = segment.find_glyph_centers(band)
+    assert len(centers) == 3, centers
+    # 折り返した列の中心は2行全体の中点
+    assert abs(centers[1] - 168.5) < 1.0, centers
+    # 併合しなければ4列に割れ、pitch が狂うことの回帰確認
+    unmerged = segment.find_glyph_centers(band, merge_gap_px=0)
+    assert len(unmerged) == 4, unmerged
+    assert segment.estimate_pitch(centers) > segment.estimate_pitch(unmerged)
+
+
+def test_find_glyph_centers_keeps_separate_columns_apart():
+    """列間の隙間（実測45px以上）は併合しないこと。"""
+    band = np.zeros((60, 400), np.uint8)
+    band[10:50, 45:75] = 255
+    band[10:50, 120:150] = 255   # 隙間45px
+    centers = segment.find_glyph_centers(band)
+    assert len(centers) == 2, centers
+
+
+def test_voting_columns_drops_margin_column():
+    """罫線が異常に多い列（ページ端の余白・綴じ影）は投票から外すこと。
+
+    経緯（page22_right）: 最左の余白列が35本の偽線を出し、その偽線が
+    本物のクラスタ間の隙間を埋めて連鎖併合を起こした（15本あるべき
+    クラスタが13本に潰れ、行グリッドの構築が例外で停止した）。
+    多数決はクラスタの「個数」が変わる形の汚染には効かないので、
+    投票前に落とす必要がある。
+    """
+    normal = [100, 200, 300, 400, 500]
+    noisy = list(range(100, 520, 10))        # 42本 = expected(5) の2倍超
+    raw = [normal, normal, normal, noisy]
+    voting = segment._voting_columns(raw, expected=5)
+    assert len(voting) == 3, voting
+    assert noisy not in voting
+
+    # 偽線を含めるとクラスタが連鎖併合で潰れることの確認（回帰の根拠）
+    polluted = segment._cluster_rules(raw)
+    clean = segment._cluster_rules(voting)
+    assert len(clean) == 5, clean
+    assert len(polluted) < 5, polluted
+
+
+def test_voting_columns_keeps_all_when_every_column_is_noisy():
+    """全列が閾値超なら判断材料が無いので、元の全列を返すこと。"""
+    noisy = list(range(100, 520, 10))
+    raw = [noisy, noisy, noisy]
+    assert segment._voting_columns(raw, expected=5) == raw
+
+
+def test_lattice_centers_drops_off_lattice_noise():
+    """列は等ピッチの格子に乗る。格子から外れた候補（ページ端の綴じ影・
+    外側余白のインク）は列ではないので落とすこと。
+
+    実例（2026-07-16）: page20_right の x=9 と x=1572.5、page22_right の
+    x=8、page18_right の x=15.5（左端の太い黒帯＝綴じ影。幅27pxで通常列と
+    同じ太さがあり、幅では判別できなかった）。これらを列として切り出すと
+    罫線を数十本出し、偽線が本物の罫線クラスタの隙間を埋める連鎖併合で
+    行グリッドが壊れる（バッチ停止／グリッド1行ずれ）。
+    """
+    # 実測に合わせた値（page22_right: 最初の列 109.5・ピッチ 93.4 なので
+    # 格子は 16.1 を予測するが、綴じ影は 8.0 にある＝8.1px 外れる）
+    pitch = 93.4
+    real = [109.5 + pitch * i for i in range(10)]
+    cands = sorted([8.0] + real + [real[-1] + 250.0])
+    out = segment._lattice_centers(cands)
+    assert len(out) == 10, out
+    for a, b in zip(out, real):
+        assert abs(a - b) < 1.5, (out, real)
+
+
+def test_lattice_centers_recovers_faint_column():
+    """かすれて検出できなかった列を格子から復元すること。
+
+    実例: page25_left の x=575（※印付きの馬名が見出し帯で 13px + 15px に
+    割れ、どちらも min_region_width 未満で消えた）。格子の間隔が 186px
+    （=93×2）になることで欠落が分かる。
+    """
+    pitch = 93.0
+    real = [100.0 + pitch * i for i in range(8)]
+    missing = real[3]
+    cands = [c for c in real if c != missing]
+    out = segment._lattice_centers(cands)
+    assert len(out) == 8, out
+    assert any(abs(c - missing) < 1.5 for c in out), (out, missing)
+
+
+def test_lattice_centers_passes_through_when_no_lattice():
+    """候補が少なすぎる場合は素通しすること（合成テスト等の小さな入力）。"""
+    assert segment._lattice_centers([10.0, 100.0]) == [10.0, 100.0]

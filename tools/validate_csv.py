@@ -126,15 +126,21 @@ def _check_breed_prefixes(value: str, frule: dict, rules: dict) -> list[str]:
     return reasons
 
 
-def check_global(value: str, rules: dict) -> list[str]:
+def check_global(value: str, rules: dict, key: str | None = None) -> list[str]:
     """全フィールド共通ルール。正規化前の生の値に対して判定する。
 
     （"[不明]" や "?" は正規化で消えてしまうため、ここは生の値を見る
     必要がある。）
+
+    key を渡すと、そのフィールドを exempt_fields に挙げているルールを
+    飛ばす（例: 特徴欄の烙印記号「左臀S烙印」はラテン文字だが原本に実在。
+    validation.yaml の latin_moji 参照）。key=None なら全ルールを適用する。
     """
     reasons = []
     raw = unicodedata.normalize("NFC", value or "")
     for rule in rules.get("global") or []:
+        if key is not None and key in (rule.get("exempt_fields") or []):
+            continue
         if "contains" in rule:
             if rule["contains"] in raw:
                 reasons.append(rule["reason"])
@@ -144,15 +150,39 @@ def check_global(value: str, rules: dict) -> list[str]:
     return reasons
 
 
-def check_field(key: str, value: str, rules: dict) -> list[str]:
-    """フィールド別ルール + 馬名系フィールドの文字クラス検査。"""
+def _is_pure_kana(norm: str) -> bool:
+    """種類の記載がない純カナ名（輸入馬など。正当に存在する）かどうか。"""
+    return re.fullmatch(r"[ァ-ヾ]*", norm) is not None
+
+
+def is_cross_reference_row(row: dict | None, rules: dict) -> bool:
+    """
+    「（改名 キングホース）」の列＝改名後の馬の列を指すだけの相互参照
+    エントリかどうか。この列は馬名以外すべて空欄が原本どおりなので、
+    必須項目の空欄フラグを立てない（validation.yaml の
+    cross_reference_rows 参照）。
+    """
+    cfg = rules.get("cross_reference_rows") or {}
+    pattern = cfg.get("uma_mei_pattern")
+    if not row or not pattern:
+        return False
+    return re.search(pattern, row.get("uma_mei") or "") is not None
+
+
+def check_field(key: str, value: str, rules: dict,
+                row: dict | None = None) -> list[str]:
+    """フィールド別ルール + 馬名系フィールドの文字クラス検査。
+
+    row を渡すと行単位の文脈（相互参照の列かどうか）を見る。
+    """
     reasons = []
     norm = normalize_for_match(value, rules)
 
     frule = (rules.get("fields") or {}).get(key)
     if frule:
         if not norm:
-            if not frule.get("allow_empty", True):
+            if (not frule.get("allow_empty", True)
+                    and not is_cross_reference_row(row, rules)):
                 reasons.append(EMPTY_REASON)
         else:
             if "vocab" in frule and norm not in frule["vocab"]:
@@ -167,11 +197,13 @@ def check_field(key: str, value: str, rules: dict) -> list[str]:
             if frule.get("require_touten") and "、" not in norm:
                 # 輸入馬など種類の記載がない純カナ名は正当に存在するため免除
                 # （根拠は validation.yaml のコメント参照）
-                pure_kana = re.fullmatch(r"[ァ-ヾ]*", norm) is not None
-                if not (frule.get("exempt_pure_kana") and pure_kana):
+                if not (frule.get("exempt_pure_kana") and _is_pure_kana(norm)):
                     reasons.append(frule["reason"])
             if "min_touten" in frule and norm.count("、") < frule["min_touten"]:
-                reasons.append(frule["reason"])
+                # 父母の両方が種類の記載がない純カナ名なら読点は0個が正当
+                # （正解データ page06_right col10「ヤツパ／ジーレーカー」）
+                if not (frule.get("exempt_pure_kana") and _is_pure_kana(norm)):
+                    reasons.append(frule["reason"])
             if "breed_prefix_vocab" in frule:
                 reasons.extend(_check_breed_prefixes(value, frule, rules))
 
@@ -198,7 +230,8 @@ def validate_rows(rows: list[dict], rules: dict) -> list[dict]:
             if key in NON_FIELD_COLUMNS:
                 continue
             value = value or ""
-            reasons = check_global(value, rules) + check_field(key, value, rules)
+            reasons = (check_global(value, rules, key)
+                       + check_field(key, value, rules, row=row))
             if reasons:
                 flags.append({
                     "column_index": idx,

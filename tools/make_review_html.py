@@ -22,11 +22,28 @@ OCR出力CSVを人手でレビュー・修正するための自己完結HTMLを�
     - フラグは tools/validate_csv.py の検証ロジックをそのままimportして
       適用する（ルールの二重実装をしない。ルール変更は validation.yaml
       1箇所で済む）。
+    - Layer 3（血統名辞書、CLAUDE.md §3.10/§3.11）の修正提案も
+      tools/name_dict.py をそのままimportして統合する。血統3欄の該当セルに
+      「辞書候補」ボタンを出し、クリックで入力欄の該当部分に**個別適用**できる
+      （自動修正はしない＝提案。ボタンの押下は人間の判断＝手修正と同じ扱い。
+      採否は原本で確認する前提。§3.11）。--no-suggest で無効化できる。
+    - **幻列の除外**（CLAUDE.md §4-9）。馬名脇の改名注記（「（改名 キング
+      ホース）」等）の小字が独立した列として検出され、同じ馬が2度OCRされる
+      （実例: page09_left の col2/col3、col11/col12）。列見出しのチェックで
+      その列を除外でき、修正版CSVから**行ごと落ちる**。正解データは
+      (a) 最終データ (b) eval の正解 (c) Layer 3 辞書の供給源 を兼ねるので、
+      重複行を残すと3つとも汚染される。除外は値を書き換えないので §3.4 の
+      「自動修正はしない」原則とも矛盾しない（人間の明示操作かつ可逆）。
     - 修正結果はブラウザの localStorage に自動保存し、
       「修正版CSV」（正解データとしてそのまま保存できる同スキーマのCSV）と
       「差分CSV」（誤読パターン収集用の ocr_value / corrected_value 対）を
       ダウンロードできる。値の自動修正はここでも行わない（§3.4）。
       修正はすべて人間の入力による。
+    - tools/review_server.py 経由（http/https）で開いた場合のみ
+      「サーバに保存」ボタンが現れ、修正版CSV・差分CSVをサーバに直接
+      POST できる（スマホレビュー用。file: で開くPC運用は従来どおり
+      ダウンロード＋手動配置で、後方互換を保つ）。HTML生成の本体は
+      build_html() で、サーバはこれをリクエスト時に呼んで配信する。
 """
 
 import argparse
@@ -45,6 +62,8 @@ from src import segment  # noqa: E402
 from src import ocr  # noqa: E402  拡大・エンコード規則をOCRと共有するため
 from src.prompts import build_cell_layout  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
+from tools import name_dict as nd  # noqa: E402  Layer 3 の提案をレビューに統合
+from tools.eval_csv import _GLYPH_VARIANTS  # noqa: E402  字体正規化を提案照合と共有
 
 # 行枠のオーバーレイ色（BGR）。読み順（右→左）に 1, 2, ... と循環して使う。
 # 隣り合う行が同色にならないよう、彩度の高い色を交互に並べてある。
@@ -104,19 +123,101 @@ def build_flag_index(flags: list[dict]) -> dict[tuple[str, str], list[str]]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Layer 3（血統名辞書）の提案をレビューに統合するための解決
+# ---------------------------------------------------------------------------
+
+# name_dict.normalize が取り除く文字（「／」= 物理行区切り、空白、低信頼の「?」）。
+# 提案照合と同じ正規化をここでも使うが、**NFC は掛けない**。生の CSV 値
+# （＝入力欄が保持する文字列）上の実部分文字列を返し、ブラウザ側で単純な
+# indexOf 置換が確実に効くようにするため（この資料の値は NFC 安定なので
+# name_dict 側の NFC 付き正規化との差は実害がない）。
+_NORMALIZE_REMOVE = {"／", "/", " ", "　", "\t", "?", "？"}
+
+
+def resolve_raw_span(raw_value: str, target: str) -> str | None:
+    """
+    正規化済みの提案該当部分 `target`（name_dict の ocr_text）に対応する、
+    **生の値 raw_value 上の実部分文字列**を返す（見つからなければ None）。
+
+    name_dict.normalize と同じ規則（「／」等の除去・"[不明]"→〓・字体正規化）で
+    raw_value を1文字ずつ写しながら、正規化後の各文字が生のどの範囲から来たかを
+    記録する。target を正規化文字列上で探し、対応する生の範囲を切り出す。
+    こうして得た部分文字列は入力欄の値の literal な部分文字列なので、HTML側は
+    それを候補で置換するだけでよい（"[不明]" リテラルも範囲に含まれるため、
+    候補への置換がそのまま判読不能字の復元になる）。
+    """
+    norm_chars: list[str] = []
+    spans: list[tuple[int, int]] = []  # 正規化後の各文字 → 生の [start, end)
+    i, n = 0, len(raw_value)
+    while i < n:
+        if raw_value.startswith("[不明]", i):
+            norm_chars.append(nd.WILDCARD)
+            spans.append((i, i + len("[不明]")))
+            i += len("[不明]")
+            continue
+        ch = raw_value[i]
+        i += 1
+        if ch in _NORMALIZE_REMOVE:
+            continue
+        for c in ch.translate(_GLYPH_VARIANTS):  # 1字が複数字に展開されうる
+            norm_chars.append(c)
+            spans.append((i - 1, i))
+    norm = "".join(norm_chars)
+    pos = norm.find(target)
+    if pos < 0 or not target:
+        return None
+    start = spans[pos][0]
+    end = spans[pos + len(target) - 1][1]
+    return raw_value[start:end]
+
+
+def build_suggestion_index(
+    suggestions: list[dict], rows: list[dict]
+) -> dict[tuple[str, str], list[dict]]:
+    """
+    name_dict.find_suggestions の結果を (column_index, field) 引きの辞書にし、
+    各提案の該当部分を生値上の実部分文字列（raw_ocr）に解決して積む。
+
+    raw_ocr が None の提案は「入力値のどこを直すか」を機械で特定できなかった
+    ものなので、HTML側では候補をヒント表示するだけ（クリック適用はしない）。
+    """
+    value_of = {
+        (str(r.get("column_index", "")), f): (r.get(f, "") or "")
+        for r in rows for f in nd.PEDIGREE_FIELDS
+    }
+    index: dict[tuple[str, str], list[dict]] = {}
+    for s in suggestions:
+        key = (str(s["column_index"]), s["field"])
+        raw_ocr = resolve_raw_span(value_of.get(key, ""), s["ocr_text"])
+        index.setdefault(key, []).append({
+            "kind": s["kind"],
+            "ocr_text": s["ocr_text"],
+            "raw_ocr": raw_ocr,                 # None なら適用不可（ヒントのみ）
+            "candidates": s["suggestion"].split("|"),
+            "distance": s["distance"],
+            "dict_freq": s["dict_freq"],
+        })
+    return index
+
+
 def build_review_data(
     rows: list[dict],
     layout: list[dict],
     flag_index: dict[tuple[str, str], list[str]],
     flagged_only: bool = False,
+    suggest_index: dict[tuple[str, str], list[dict]] | None = None,
 ) -> list[dict]:
     """
-    CSVの行（現行キー）とフラグを、HTML描画用の列ごとの構造にまとめる。
+    CSVの行（現行キー）とフラグ・Layer 3 の提案を、HTML描画用の列ごとの
+    構造にまとめる。
 
     cell_pos はセル画像リスト（crop_cells の結果）への添字。
-    --flagged-only ではフラグ付きセルだけを残し、フラグが1つもない列は
-    セクションごと落とす（軽量レビュー用）。
+    --flagged-only ではフラグ付き**または提案付き**のセルだけを残し、
+    どちらも無い列はセクションごと落とす（軽量レビュー用）。提案も
+    レビューすべき箇所なので、フラグと同格で残す。
     """
+    suggest_index = suggest_index or {}
     data = []
     for row in rows:
         idx = str(row.get("column_index", ""))
@@ -124,7 +225,8 @@ def build_review_data(
         for j, cell_def in enumerate(layout):
             field = cell_def["keys"][0]
             reasons = flag_index.get((idx, field), [])
-            if flagged_only and not reasons:
+            suggestions = suggest_index.get((idx, field), [])
+            if flagged_only and not reasons and not suggestions:
                 continue
             cells.append({
                 "cell_pos": j,
@@ -133,6 +235,7 @@ def build_review_data(
                 "max_lines": cell_def.get("max_lines"),
                 "ocr": row.get(field, "") or "",
                 "reasons": reasons,
+                "suggestions": suggestions,
                 "img_uri": None,  # 画像は後段（attach_images）で埋める
             })
         if flagged_only and not cells:
@@ -153,24 +256,46 @@ _TEMPLATE = """<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 <style>
   body { font-family: "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif;
          margin: 0; background: #f5f5f2; color: #222; }
   header { position: sticky; top: 0; z-index: 10; background: #fff;
            border-bottom: 2px solid #ccc; padding: 10px 16px; }
-  header h1 { font-size: 16px; margin: 0 0 6px; }
-  #progress { font-size: 13px; color: #555; margin-right: 12px; }
+  /* 常時見えるのはこのバーだけ（見出し・進捗・保存・開閉トグル）。
+     残りのボタンと注意書きは #menu に畳む。スマホは画面を原本画像と
+     入力欄に使いたいので既定で閉じる（開閉の選択は localStorage に残す）。 */
+  .bar { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; }
+  .bar h1 { font-size: 16px; margin: 0; }
+  #progress { font-size: 13px; color: #555; }
+  #menu-toggle { margin-left: auto; margin-right: 0; }
+  #menu { margin-top: 8px; }
   button { font-size: 13px; padding: 4px 10px; margin-right: 6px;
            cursor: pointer; }
   .help { font-size: 12px; color: #777; margin: 4px 0 0; }
   section.col { background: #fff; margin: 14px 16px; padding: 10px 14px;
                 border: 1px solid #ddd; border-radius: 6px; }
   section.col h2 { font-size: 15px; margin: 2px 0 8px;
-                   border-bottom: 1px solid #eee; padding-bottom: 4px; }
+                   border-bottom: 1px solid #eee; padding-bottom: 4px;
+                   display: flex; align-items: baseline; flex-wrap: wrap;
+                   gap: 4px 10px; }
+  /* 幻列の除外（CLAUDE.md §4-9）。改名注記の小字が独立した列として検出され、
+     同じ馬が2度OCRされた重複列を、修正版CSVから行ごと落とすための操作。
+     除外した列はレビュー対象から外れるので、セル行を淡くし操作も止める
+     （見出しのチェックボックスだけは残す＝取り消せる）。 */
+  h2 .excl { margin-left: auto; font-size: 12px; font-weight: normal;
+             color: #666; cursor: pointer; user-select: none;
+             display: flex; align-items: center; gap: 5px; }
+  h2 .excl input { width: 16px; height: 16px; cursor: pointer; }
+  section.col.excluded { background: #f0f0ee; border-color: #bbb; }
+  section.col.excluded .coltitle { color: #999; text-decoration: line-through; }
+  section.col.excluded .cellrow { opacity: .35; pointer-events: none; }
   .cellrow { display: flex; align-items: flex-start; gap: 12px;
              padding: 6px 4px; border-bottom: 1px dashed #eee; }
   .cellrow.flagged { background: #fdecec; }
+  /* フラグは無いが辞書提案があるセル（提案もレビュー対象）を淡く強調 */
+  .cellrow.suggested { background: #eef4fb; }
   .label { width: 120px; flex: none; font-size: 13px; padding-top: 2px; }
   .label .key { color: #999; font-size: 11px; }
   .imgwrap { flex: none; max-height: 320px; max-width: 340px;
@@ -187,20 +312,82 @@ _TEMPLATE = """<!DOCTYPE html>
   .badge { display: inline-block; font-size: 11px; background: #c0392b;
            color: #fff; border-radius: 3px; padding: 1px 6px;
            margin: 1px 4px 1px 0; }
+  /* Layer 3（血統名辞書）の修正提案。候補ボタンをクリックで入力欄に個別適用 */
+  .suggest { margin-top: 5px; font-size: 12px; color: #34506e;
+             display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .stag { background: #34506e; color: #fff; border-radius: 3px;
+          padding: 1px 6px; font-size: 11px; }
+  .sfrom { color: #666; }
+  .sfrom code { background: #f0f0ec; padding: 0 3px; border-radius: 2px; }
+  .sarrow { color: #999; }
+  button.apply { font-size: 12px; padding: 1px 8px; margin: 0;
+                 border: 1px solid #34506e; background: #fff; color: #34506e;
+                 border-radius: 3px; cursor: pointer; }
+  button.apply:hover { background: #34506e; color: #fff; }
+  button.apply.applied { background: #2e7d32; border-color: #2e7d32;
+                         color: #fff; cursor: default; }
+  button.apply.nomatch { border-color: #bbb; color: #bbb; cursor: not-allowed;
+                         text-decoration: line-through; }
+  .cand-noapply { color: #34506e; border: 1px dashed #9db4cc;
+                  border-radius: 3px; padding: 1px 6px; }
+  .smeta { color: #99a; font-size: 11px; }
+  /* サーバ保存の結果表示トースト（review_server 経由で開いたときのみ使う） */
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+           max-width: 90%; padding: 10px 18px; border-radius: 6px;
+           background: #2e7d32; color: #fff; font-size: 14px;
+           box-shadow: 0 2px 8px rgba(0,0,0,.3); z-index: 100;
+           opacity: 0; pointer-events: none; transition: opacity .3s; }
+  #toast.show { opacity: 1; }
+  #toast.error { background: #c0392b; }
+  /* スマホ（狭幅）: セル行を縦積みにし、画像・入力欄を幅いっぱいに。
+     PCの横並びレイアウトはそのまま（レビューは原本と見比べる作業なので
+     広い画面での一覧性を落とさない）。 */
+  @media (max-width: 700px) {
+    header { padding: 8px 10px; }
+    .bar h1 { font-size: 14px; }
+    section.col { margin: 10px 6px; padding: 8px 10px; }
+    /* 除外チェックは見出しの下に折り返して幅いっぱいの押しやすい帯にする */
+    h2 .excl { margin-left: 0; width: 100%; font-size: 13px;
+               padding: 8px 0 4px; }
+    h2 .excl input { width: 20px; height: 20px; }
+    .cellrow { flex-direction: column; gap: 6px; }
+    .label { width: auto; }
+    .imgwrap { max-width: 100%; max-height: none; }
+    .imgwrap img { max-width: 100%; height: auto; }
+    .vals { width: 100%; min-width: 0; }
+    /* 16px 未満だと iOS がフォーカス時に画面全体をズームしてしまう */
+    input.fix { width: 100%; box-sizing: border-box;
+                font-size: 16px; padding: 8px; }
+    button { padding: 10px 14px; font-size: 14px; margin: 2px 6px 2px 0; }
+    button.apply { padding: 6px 12px; font-size: 13px; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>__TITLE__</h1>
-  <span id="progress"></span>
-  <button id="dl-corrected">修正版CSVをダウンロード</button>
-  <button id="dl-diff">差分CSVをダウンロード</button>
-  <button id="reset">修正をリセット</button>
-  <p class="help">入力欄の値は自動的にブラウザ（localStorage）に保存されます。
-  枠色の数字はセル内の行の読み順（右→左）です。「／」は物理行の区切りとして
-  維持してください。値の確信が持てない場合は原本画像と見比べてください。</p>
+  <div class="bar">
+    <h1>__TITLE__</h1>
+    <span id="progress"></span>
+    <button id="save-server" style="display:none">サーバに保存</button>
+    <button id="menu-toggle" type="button" aria-controls="menu"
+            aria-expanded="true">メニュー ▼</button>
+  </div>
+  <div id="menu">
+    <button id="dl-corrected">修正版CSVをダウンロード</button>
+    <button id="dl-diff">差分CSVをダウンロード</button>
+    <button id="reset">修正をリセット</button>
+    <p class="help">入力欄の値は自動的にブラウザ（localStorage）に保存されます。
+    枠色の数字はセル内の行の読み順（右→左）です。「／」は物理行の区切りとして
+    維持してください。値の確信が持てない場合は原本画像と見比べてください。
+    青い「辞書候補」ボタンは Layer 3（血統名辞書）の修正提案で、クリックすると
+    その候補を入力欄の該当部分に適用します（自動修正ではなく提案。採否は必ず
+    原本で確認してください）。改名注記が独立した列として検出され、同じ馬が
+    2度出ている「幻列」は、列見出しの「幻列として除外」にチェックすると
+    修正版CSVから行ごと除かれます（レビュー不要）。</p>
+  </div>
 </header>
 __SECTIONS__
+<div id="toast"></div>
 <script>
 const CSV_NAME = __CSV_NAME__;
 const BASE_NAME = __BASE_NAME__;
@@ -213,6 +400,19 @@ const PREFIX = CSV_NAME + "::";
 
 function keyOf(col, field) { return PREFIX + col + "::" + field; }
 function savedValue(col, field) { return localStorage.getItem(keyOf(col, field)); }
+
+// 幻列の除外（CLAUDE.md §4-9）。改名注記が独立列として検出され同じ馬が2度
+// OCRされた重複列を、修正版CSVから行ごと落とす。キーは実フィールドと衝突
+// しない名前で **PREFIX 配下**に置く: 「修正をリセット」は PREFIX 配下の
+// キーだけを消すので、除外状態もリセット対象になるのが正しい。
+// HEADER に現れない名前なので countModified / currentValue とも干渉しない。
+const EXCL_FIELD = "__excluded__";
+function isExcluded(col) {
+  return localStorage.getItem(keyOf(col, EXCL_FIELD)) === "1";
+}
+function countExcluded() {
+  return ROWS.filter(r => isExcluded(r.column_index)).length;
+}
 // 修正値（保存済みがあればそれ、なければOCR値）。CSV再構成に使う。
 function currentValue(row, field) {
   const s = savedValue(row.column_index, field);
@@ -236,8 +436,10 @@ function countModified() {
 }
 
 function updateProgress() {
+  const nx = countExcluded();
   document.getElementById("progress").textContent =
-    "修正済み " + countModified() + " セル ／ フラグ " + FLAG_TOTAL + " 件";
+    "修正済み " + countModified() + " セル ／ フラグ " + FLAG_TOTAL + " 件"
+    + (nx ? " ／ 除外 " + nx + " 列" : "");
 }
 
 // CSVのエスケープ（値に , " 改行 を含む場合のみクオート）
@@ -259,6 +461,11 @@ function download(name, text) {
 function buildCorrectedCsv() {
   const lines = [HEADER.map(csvEscape).join(",")];
   for (const row of ROWS) {
+    // 幻列は行ごと出力しない。この修正版CSVは (a) 最終データ、(b) eval の
+    // 正解、(c) Layer 3 辞書の供給源を兼ねるので、重複行を残すと3つとも
+    // 汚染される。eval_csv は manual 側の行を基準に回すため、行が無ければ
+    // その列は単に評価対象外になる。
+    if (isExcluded(row.column_index)) continue;
     lines.push(HEADER.map(f =>
       (f === "column_index" || f === "error")
         ? csvEscape(row[f] || "")
@@ -271,6 +478,13 @@ function buildCorrectedCsv() {
 function buildDiffCsv() {
   const lines = ["column_index,field,ocr_value,corrected_value"];
   for (const row of ROWS) {
+    if (isExcluded(row.column_index)) {
+      // 除外した事実だけをレビュー履歴として残す。幻列のセル値は同じ馬の
+      // 2度目の読みなので、誤読パターン（Layer 3 辞書の種）としては採らない。
+      lines.push([row.column_index, EXCL_FIELD, row.uma_mei || "", "(除外)"]
+                 .map(csvEscape).join(","));
+      continue;
+    }
     for (const f of HEADER) {
       if (f === "column_index" || f === "error") continue;
       const s = savedValue(row.column_index, f);
@@ -287,6 +501,44 @@ document.getElementById("dl-corrected").addEventListener("click", () =>
   download(BASE_NAME + "_manual.csv", buildCorrectedCsv()));
 document.getElementById("dl-diff").addEventListener("click", () =>
   download(BASE_NAME + "_diff.csv", buildDiffCsv()));
+
+// サーバ保存（tools/review_server.py 経由で開いたときだけ有効化する）。
+// file: で開く従来のPC運用ではボタン自体を出さず、ダウンロード＋手動配置の
+// 後方互換を保つ。レビューページは /t/<token>/review/<page_id> で配信される
+// ので、pathname の置換だけで対応する保存エンドポイントになる。
+let toastTimer = null;
+function showToast(msg, ok) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.toggle("error", !ok);
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), ok ? 4000 : 8000);
+}
+const saveBtn = document.getElementById("save-server");
+if (location.protocol === "http:" || location.protocol === "https:") {
+  saveBtn.style.display = "";
+  saveBtn.addEventListener("click", async () => {
+    saveBtn.disabled = true;
+    try {
+      const res = await fetch(location.pathname.replace("/review/", "/save/"), {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({manual_csv: buildCorrectedCsv(),
+                              diff_csv: buildDiffCsv()}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || ("HTTP " + res.status));
+      }
+      showToast("サーバに保存しました: " + data.path, true);
+    } catch (e) {
+      showToast("保存に失敗しました: " + e.message, false);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+}
 document.getElementById("reset").addEventListener("click", () => {
   if (!confirm("このCSVに対する修正をすべて破棄します。よろしいですか？")) return;
   const doomed = [];
@@ -296,6 +548,27 @@ document.getElementById("reset").addEventListener("click", () => {
   }
   doomed.forEach(k => localStorage.removeItem(k));
   location.reload();
+});
+
+// 上部メニューの開閉。既定はスマホ（狭幅）で閉・PCで開。キーは PREFIX 配下に
+// 置かない＝ページ横断で選択が残り、「修正をリセット」でも消えない。
+const MENU_KEY = "review-ui::menu-open";
+const menuEl = document.getElementById("menu");
+const menuBtn = document.getElementById("menu-toggle");
+function renderMenu(open) {
+  menuEl.hidden = !open;
+  menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  menuBtn.textContent = open ? "メニューを閉じる ▲" : "メニュー ▼";
+}
+const savedMenu = localStorage.getItem(MENU_KEY);
+let menuOpen = savedMenu !== null
+  ? savedMenu === "1"
+  : !window.matchMedia("(max-width: 700px)").matches;
+renderMenu(menuOpen);
+menuBtn.addEventListener("click", () => {
+  menuOpen = !menuOpen;
+  localStorage.setItem(MENU_KEY, menuOpen ? "1" : "0");
+  renderMenu(menuOpen);
 });
 
 for (const inp of document.querySelectorAll("input.fix")) {
@@ -308,6 +581,45 @@ for (const inp of document.querySelectorAll("input.fix")) {
     updateProgress();
   });
 }
+
+// 幻列の除外チェック。状態は localStorage（PREFIX 配下）に持ち、
+// セクションの見た目（グレーアウト）と修正版CSVの出力に反映する。
+// 外すと元に戻せるよう、値そのものには一切触れない（§3.4）。
+for (const cb of document.querySelectorAll("input.exclude")) {
+  const sec = cb.closest("section.col");
+  const render = () => sec.classList.toggle("excluded", cb.checked);
+  cb.checked = isExcluded(cb.dataset.col);
+  render();
+  cb.addEventListener("change", () => {
+    const k = keyOf(cb.dataset.col, EXCL_FIELD);
+    if (cb.checked) localStorage.setItem(k, "1");
+    else localStorage.removeItem(k);   // 既定は「除外しない」＝キーを残さない
+    render();
+    updateProgress();
+  });
+}
+
+// 辞書候補ボタン: 候補（data-to）を、同じセルの入力欄の該当部分（data-from）に
+// 個別適用する。data-from は生値上の実部分文字列なので単純な置換で足りる。
+// 該当部分が見つからない（既に手修正された等）場合は取り消し線で無効化する。
+for (const btn of document.querySelectorAll("button.apply")) {
+  btn.addEventListener("click", () => {
+    if (btn.classList.contains("applied")) return;
+    const inp = btn.closest(".vals").querySelector("input.fix");
+    const from = btn.dataset.from, to = btn.dataset.to;
+    const pos = inp.value.indexOf(from);
+    if (pos < 0) { btn.classList.add("nomatch"); return; }
+    inp.value = inp.value.slice(0, pos) + to + inp.value.slice(pos + from.length);
+    localStorage.setItem(keyOf(inp.dataset.col, inp.dataset.field), inp.value);
+    refreshInput(inp);
+    updateProgress();
+    // 同じセルの他候補ボタンは押下済み状態を解除して再適用できるようにする
+    for (const sib of inp.closest(".vals").querySelectorAll("button.apply")) {
+      sib.classList.remove("applied", "nomatch");
+    }
+    btn.classList.add("applied");
+  });
+}
 updateProgress();
 </script>
 </body>
@@ -317,6 +629,34 @@ updateProgress();
 
 def _esc(s: str) -> str:
     return html.escape(s, quote=True)
+
+
+def _render_suggestion(sg: dict) -> str:
+    """
+    1件の辞書提案を、候補ごとの適用ボタン付きの1行にする。
+    raw_ocr が解決できた提案は入力欄に個別適用できるボタン、できなかった
+    ものは適用不可のヒント表示（点線枠）にする。
+    """
+    label = "辞書候補" if sg["kind"] == "name" else "種別候補"
+    if sg.get("raw_ocr") is not None:
+        chips = "".join(
+            f'<button type="button" class="apply" '
+            f'data-from="{_esc(sg["raw_ocr"])}" data-to="{_esc(cand)}">'
+            f'{_esc(cand)}</button>'
+            for cand in sg["candidates"]
+        )
+    else:
+        chips = "".join(
+            f'<span class="cand-noapply">{_esc(cand)}</span>'
+            for cand in sg["candidates"]
+        )
+    meta = f'距離{sg["distance"]}・辞書頻度{sg["dict_freq"]}'
+    return (
+        f'<div class="suggest"><span class="stag">{label}</span>'
+        f'<span class="sfrom">該当 <code>{_esc(sg["ocr_text"])}</code></span>'
+        f'<span class="sarrow">→</span>{chips}'
+        f'<span class="smeta">{_esc(meta)}</span></div>'
+    )
 
 
 def _json_embed(obj) -> str:
@@ -355,12 +695,22 @@ def render_html(
             badges = "".join(
                 f'<span class="badge">{_esc(r)}</span>' for r in cell["reasons"]
             )
+            suggests = "".join(
+                _render_suggestion(sg) for sg in cell.get("suggestions", [])
+            )
             img = (
                 f'<img src="{cell["img_uri"]}" alt="{_esc(cell["label"])}">'
                 if cell["img_uri"] else "（画像なし）"
             )
+            # フラグを優先し、フラグが無く提案だけあるセルは淡く強調する
+            if cell["reasons"]:
+                rowcls = " flagged"
+            elif cell.get("suggestions"):
+                rowcls = " suggested"
+            else:
+                rowcls = ""
             cell_html.append(
-                f'<div class="cellrow{" flagged" if cell["reasons"] else ""}">'
+                f'<div class="cellrow{rowcls}">'
                 f'<div class="label">{_esc(cell["label"])}<br>'
                 f'<span class="key">{_esc(cell["field"])}</span></div>'
                 f'<div class="imgwrap">{img}</div>'
@@ -370,11 +720,17 @@ def render_html(
                 f'data-field="{_esc(cell["field"])}" '
                 f'data-ocr="{_esc(cell["ocr"])}" value="{_esc(cell["ocr"])}">'
                 f'<div class="badges">{badges}</div>'
+                f'{suggests}'
                 f'</div></div>'
             )
+        # 除外チェックの初期状態は localStorage にしか無い（サーバ／生成側は
+        # 知らない）ので、excluded クラスの付与はJSの復元に任せる
         sections.append(
-            f'<section class="col"><h2>列 {_esc(idx)}: '
-            f'{_esc(col["uma_mei"])}</h2>{"".join(cell_html)}</section>'
+            f'<section class="col"><h2>'
+            f'<span class="coltitle">列 {_esc(idx)}: {_esc(col["uma_mei"])}</span>'
+            f'<label class="excl"><input type="checkbox" class="exclude" '
+            f'data-col="{_esc(idx)}">幻列として除外</label>'
+            f'</h2>{"".join(cell_html)}</section>'
         )
 
     title = f"OCRレビュー: {csv_name}" + ("（フラグのみ）" if flagged_only else "")
@@ -423,16 +779,23 @@ def attach_images(
             cell["img_uri"] = render_cell_image(img, spans)
 
 
-def run(
+def build_html(
     image_path: Path,
     csv_path: Path,
-    out_path: Path,
     page: str = "single",
     header_band: tuple[float, float] = (0.09, 0.15),
     skip_columns: set[int] | None = None,
     flagged_only: bool = False,
-) -> dict:
-    """HTMLを生成して書き出す。統計（列数・セル数・フラグ数）を返す。"""
+    suggest: bool = True,
+) -> tuple[str, dict]:
+    """
+    レビュー用HTMLをメモリ上で組み立て、(HTML文字列, 統計dict) を返す。
+
+    ファイルに書かないのは、tools/review_server.py がリクエスト時に
+    その場で生成して配信するため（＝常に最新の Layer 3 辞書・Layer 2
+    ルールが提案・フラグに反映される）。file: で開くPC運用は run() が
+    これを呼んでファイルに書く。
+    """
     skip_columns = skip_columns or set()
 
     rows = vcsv.load_ocr_csv(csv_path)
@@ -441,6 +804,15 @@ def run(
     rules = vcsv.load_rules()
     flags = vcsv.validate_rows(rows, rules)
     flag_index = build_flag_index(flags)
+
+    # Layer 3（血統名辞書）の修正提案を samples/*_manual.csv から生成して統合。
+    # 正解データが無い等で辞書が空でも提案ゼロで動く（HTML生成は止めない）。
+    suggest_index: dict[tuple[str, str], list[dict]] = {}
+    if suggest:
+        vocab = nd.load_breed_vocab(rules)
+        names, tokens = nd.build_dictionary(vocab=vocab)
+        sgs = nd.find_suggestions(rows, names, tokens, vocab)
+        suggest_index = build_suggestion_index(sgs, rows)
 
     page_bgr = cv2.imread(str(image_path))
     if page_bgr is None:
@@ -451,9 +823,14 @@ def run(
     columns = segment.segment_page(page_bgr, header_band_frac=header_band)
 
     layout = build_cell_layout()
-    cell_grid = segment.build_row_grid(columns, len(layout))
+    # header_band を渡すと、最上段罫線が薄いページ（page09_left型）でも
+    # OCR時と同じ修復済みグリッドが再現される（segment.build_row_grid）
+    cell_grid = segment.build_row_grid(
+        columns, len(layout), header_band_frac=header_band
+    )
 
-    data = build_review_data(rows, layout, flag_index, flagged_only=flagged_only)
+    data = build_review_data(rows, layout, flag_index, flagged_only=flagged_only,
+                             suggest_index=suggest_index)
     attach_images(data, columns, cell_grid, layout)
 
     header = list(rows[0].keys()) if rows else ["column_index"]
@@ -461,13 +838,35 @@ def run(
         data, csv_name=csv_path.name, header=header, rows=rows,
         flag_total=len(flags), flagged_only=flagged_only,
     )
+    n_cells = sum(len(c["cells"]) for c in data)
+    n_suggest = sum(len(c["suggestions"]) for col in data for c in col["cells"])
+    stats = {"columns": len(data), "cells": n_cells, "flags": len(flags),
+             "suggestions": n_suggest}
+    return html_text, stats
+
+
+def run(
+    image_path: Path,
+    csv_path: Path,
+    out_path: Path,
+    page: str = "single",
+    header_band: tuple[float, float] = (0.09, 0.15),
+    skip_columns: set[int] | None = None,
+    flagged_only: bool = False,
+    suggest: bool = True,
+) -> dict:
+    """HTMLを生成して書き出す。統計（列数・セル数・フラグ数・提案数）を返す。"""
+    html_text, stats = build_html(
+        image_path, csv_path, page=page, header_band=header_band,
+        skip_columns=skip_columns, flagged_only=flagged_only, suggest=suggest,
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html_text, encoding="utf-8")
 
-    n_cells = sum(len(c["cells"]) for c in data)
-    print(f"[review] 列 {len(data)} / セル {n_cells} / フラグ {len(flags)} 件"
+    print(f"[review] 列 {stats['columns']} / セル {stats['cells']}"
+          f" / フラグ {stats['flags']} 件 / 提案 {stats['suggestions']} 件"
           f" -> {out_path}（{out_path.stat().st_size / 1e6:.1f} MB）")
-    return {"columns": len(data), "cells": n_cells, "flags": len(flags)}
+    return stats
 
 
 def main():
@@ -484,13 +883,16 @@ def main():
     parser.add_argument("--skip-columns", type=str, default="",
                         help="レビューに含めない列番号（カンマ区切り）")
     parser.add_argument("--flagged-only", action="store_true",
-                        help="フラグ付きセルの行だけを含める（軽量レビュー用）")
+                        help="フラグ付き・提案付きセルの行だけを含める（軽量レビュー用）")
+    parser.add_argument("--no-suggest", action="store_true",
+                        help="Layer 3（血統名辞書）の修正提案を統合しない")
     args = parser.parse_args()
 
     band = tuple(float(v) for v in args.header_band.split(","))
     skips = {int(v) for v in args.skip_columns.split(",") if v.strip() != ""}
     run(args.image, args.csv, args.out, page=args.page, header_band=band,
-        skip_columns=skips, flagged_only=args.flagged_only)
+        skip_columns=skips, flagged_only=args.flagged_only,
+        suggest=not args.no_suggest)
 
 
 if __name__ == "__main__":

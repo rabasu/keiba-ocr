@@ -9,6 +9,10 @@ ocr.py
 （例: 全く別の列なのに直前に見た列とほぼ同じ内容を返してしまう）。
 そのため本モジュールは列ごとに新規の messages.create 呼び出しを行い、
 過去のやりとりを一切含めない。
+
+なお system には prompt caching を掛けているが、これは上記の禁止事項には
+当たらない（キャッシュされるのは全列で同一の system だけで、行画像も
+過去のやりとりも一切キャッシュされない）。根拠は _cached_system を参照。
 """
 
 import base64
@@ -41,6 +45,11 @@ class ColumnOcrResult:
     error: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    # prompt caching の実績（_cached_system 参照）。input_tokens は
+    # キャッシュ分を**含まない**ので、課金計算には3つ全部が要る。
+    # cache_read が常に0なら、キャッシュが黙って効いていない兆候。
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
     latency_sec: float = 0.0
     # 要素数不一致を寛容パースで救済した場合の注記（該当項目は「／」の
     # 位置・数が保証されない。CSVの error 列に残して検証・レビューに回す）
@@ -128,6 +137,41 @@ def transcribe_column(
 CELL_UPSCALE = 2  # セル・行画像は小さいので拡大して判読性を上げる
 
 
+def _cached_system(system_prompt: str) -> list[dict]:
+    """
+    system プロンプトを prompt caching 付きのブロックとして返す。
+
+    セル方式の system は列・ページ・コマを通じて完全に同一（fields.yaml から
+    生成され、画像は一切含まない）でありながら、入力トークンの約3分の2
+    （実測 2,394 / 3,589 tokens）を占める。キャッシュすると2列目以降は
+    その分が1/10の単価になる（実測: 1列 $0.0139 → $0.0074）。
+
+    **§3.3 の独立性は保たれる**。キャッシュ対象は cache_control を置いた
+    ブロックまでの接頭辞、すなわち system だけで、行画像は必ずその後ろの
+    messages にあるためキャッシュされない。列ごとに履歴なしの新規
+    messages.create を投げる点も、モデルが受け取るトークン列も現行と
+    同一で、変わるのは同一接頭辞の prefill を再利用するかどうかだけ。
+    前の列の内容が次の列に混入する経路はない。
+
+    **注意: キャッシュ最小長は Sonnet 4.6 で 2,048 tokens**。現在の system は
+    2,394 tokens（2,861文字）とマージンが 350 程度しかない。プロンプトや
+    fields.yaml を削って下回ると、**エラーも警告も出ず、出力も一切変わらないまま
+    課金だけが約1.9倍に戻る**。検知は2段構え:
+    - 編集時: tests/test_ocr.py::test_cell_system_prompt_stays_cacheable（文字数の
+      下限。トークン数の代理指標なので、余裕が減ったら count_tokens で実測すること）
+    - 実行時: pipeline.py が cache_read=0 のまま1ページ終わったら警告する
+      （最小長割れに限らず、あらゆる原因のキャッシュ不発を拾う本命の検査）
+
+    旧 --mode column の system は 1,786 tokens で最小長を下回るため、
+    transcribe_column 側には付けていない（付けても無効）。
+    """
+    return [{
+        "type": "text",
+        "text": system_prompt,
+        "cache_control": {"type": "ephemeral"},
+    }]
+
+
 def _upscale(img: np.ndarray) -> np.ndarray:
     # ぶら下げ注記などの細い行画像（幅30px未満）はさらに拡大する
     factor = 3 if img.shape[1] < 30 else CELL_UPSCALE
@@ -177,7 +221,7 @@ def transcribe_column_cells(
             response = client.messages.create(
                 model=MODEL,
                 max_tokens=1024,
-                system=system_prompt,
+                system=_cached_system(system_prompt),
                 messages=[{"role": "user", "content": content}],
             )
             latency = time.monotonic() - t0
@@ -195,6 +239,8 @@ def transcribe_column_cells(
                 raw_response=raw_text,
                 input_tokens=response.usage.input_tokens,
                 output_tokens=response.usage.output_tokens,
+                cache_write_tokens=response.usage.cache_creation_input_tokens or 0,
+                cache_read_tokens=response.usage.cache_read_input_tokens or 0,
                 latency_sec=latency,
                 warnings=warnings or None,
             )

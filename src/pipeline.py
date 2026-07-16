@@ -54,7 +54,9 @@ def run(
     cell_grid = None
     if mode == "cells":
         n_cells = len(build_cell_layout())
-        cell_grid = segment.build_row_grid(columns, n_cells)
+        cell_grid = segment.build_row_grid(
+            columns, n_cells, header_band_frac=header_band
+        )
         print(f"[grid] 罫線 {n_cells + 1} 本 × {len(columns)} 列の行グリッドを構築しました")
 
     if columns_dir:
@@ -79,6 +81,8 @@ def run(
 
     rows = []
     total_in, total_out = 0, 0
+    total_cache_write, total_cache_read = 0, 0
+    n_ocr_calls = 0
     for i, col_img in enumerate(columns):
         if i in skip_columns:
             print(f"[ocr] 列 {i} はスキップ指定のため飛ばします")
@@ -100,9 +104,13 @@ def run(
             continue
         total_in += result.input_tokens
         total_out += result.output_tokens
+        total_cache_write += result.cache_write_tokens
+        total_cache_read += result.cache_read_tokens
+        n_ocr_calls += 1
         print(
             f"  列 {i}: {result.latency_sec:.1f}s, "
-            f"in={result.input_tokens} out={result.output_tokens} tokens"
+            f"in={result.input_tokens} out={result.output_tokens} "
+            f"cache(w/r)={result.cache_write_tokens}/{result.cache_read_tokens} tokens"
         )
 
         row = {"column_index": i, **{k: result.data.get(k, "") for k in field_keys}}
@@ -122,9 +130,33 @@ def run(
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-    # claude-sonnet-4-6: input $3/MTok, output $15/MTok
-    cost_usd = total_in * 3 / 1e6 + total_out * 15 / 1e6
-    print(f"[usage] input={total_in} output={total_out} tokens, 約 ${cost_usd:.4f}")
+    # claude-sonnet-4-6: input $3/MTok, output $15/MTok。
+    # prompt caching の単価は書き込み1.25倍・読み出し0.1倍（ocr._cached_system）。
+    # input_tokens はキャッシュ分を含まないので、3つを別々に積む。
+    cost_usd = (
+        total_in * 3 / 1e6
+        + total_cache_write * 3 * 1.25 / 1e6
+        + total_cache_read * 3 * 0.1 / 1e6
+        + total_out * 15 / 1e6
+    )
+    print(
+        f"[usage] input={total_in} cache_write={total_cache_write} "
+        f"cache_read={total_cache_read} output={total_out} tokens, 約 ${cost_usd:.4f}"
+    )
+    if mode == "cells" and n_ocr_calls >= 2 and not total_cache_read:
+        # system は全列で同一なので、2列以上OCRしたなら cache_read は必ず
+        # 正になる（1列目が書き込み→以降が読み出し、またはキャッシュが既に
+        # 温まっていて全列が読み出し）。read が0のままなら不発。
+        #
+        # 判定に cache_write を使わないこと: 最小長割れでキャッシュが完全に
+        # 不発になったときは **write も read も両方0** になるため、
+        # 「write があるのに read がない」という条件では検知できない。
+        # 課金だけが約1.9倍に戻り出力は変わらないので、他に兆候はない。
+        print(
+            "[warn] prompt caching が効いていません（cache_read=0）。"
+            "system が最小長2048トークンを割った可能性があります。"
+            "src/ocr.py の _cached_system を参照してください。"
+        )
     print(f"[done] {out_csv} に書き出しました")
 
 
