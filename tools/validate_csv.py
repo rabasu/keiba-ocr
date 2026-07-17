@@ -57,6 +57,80 @@ def load_rules(path: Path | None = None) -> dict:
         return yaml.safe_load(f)
 
 
+# ---------------------------------------------------------------------------
+# エラッタ台帳（確認済みの原本側誤字・推定判読。CLAUDE.md §3.15）
+#
+# ユーザーが原本・他巻を突き合わせて確定した「翻刻値と真の値のずれ」を、
+# 翻刻（manual CSV）の外に別レイヤーで持つ正誤表。kind で2種を区別する:
+#
+# - kind=誤字: 版面の字は読めるが、原資料の印字自体が誤り。翻刻は原本忠実に
+#   printed（版面どおりの値）を保持し、corrected に正しい値を記録する
+#   （実例: page10「小春／小呼」、他巻より正しくは「六春／小呼」）。
+# - kind=推定: 版面が潰れて人間にも判読できず、他資料（他巻・辞書・NDL等）
+#   から推定した（推定判読）。翻刻には推定値を採り（最終データ・辞書の
+#   品質のため）、corrected にその推定値、evidence に特定の根拠を記録する。
+#   字形照合すら不可能で "[不明]" のまま保留する場合も、corrected に
+#   他資料での表記を登録しておけばエクスポート時に補完できる。
+#
+# 検証層は登録セル（page_id + column_index + field）の値が台帳と整合する
+# ときだけフラグを免除する（_errata_exempts）。evalは kind=推定 のセルを
+# 「画像を読めたか」の評価対象から外して別枠で数える（tools/eval_csv.py）。
+# 登録はレビューUIのセルごとの「エラッタ」欄から行い、review_server が
+# このファイルへ upsert する。最終出力（検索・分析用エクスポート）を作る
+# 際に corrected を機械適用する想定（§3.11 のエンティティ解決層の
+# 最初の実装例）。
+# ---------------------------------------------------------------------------
+
+ERRATA_CSV = Path(__file__).parent.parent / "samples" / "errata.csv"
+ERRATA_COLUMNS = ["page_id", "column_index", "field", "kind",
+                  "printed", "corrected", "evidence", "date"]
+ERRATA_KINDS = ("誤字", "推定")
+
+
+def load_errata(path: Path | None = None) -> dict[tuple[str, str, str], dict]:
+    """errata.csv を (page_id, column_index, field) 引きの辞書で返す。
+    ファイルが無ければ空（エラッタ未登録の運用でも動く）。
+    kind 列の無い旧形式は kind=誤字 として読む（後方互換）。"""
+    path = path or ERRATA_CSV
+    entries: dict[tuple[str, str, str], dict] = {}
+    if not path.exists():
+        return entries
+    with open(path, encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            row = dict(row)
+            row["kind"] = (row.get("kind") or "").strip() or "誤字"
+            key = (row.get("page_id", ""), str(row.get("column_index", "")),
+                   row.get("field", ""))
+            entries[key] = row
+    return entries
+
+
+def _errata_exempts(value: str, ent: dict, rules: dict) -> bool:
+    """エラッタ登録セルのフラグ免除判定。
+
+    - kind=誤字: 翻刻値が printed（版面どおりの値）と一致するときだけ免除。
+      corrected と一致しても免除しない（翻刻は原本忠実が原則。corrected が
+      manual に混入していたら、それ自体レビューで直すべき状態）。
+    - kind=推定: corrected（採用した推定値）または printed（登録時点の
+      翻刻状態。"[不明]" のまま保留した場合を含む）との一致で免除。
+    """
+    norm = normalize_for_match(value, rules)
+    if norm == normalize_for_match(ent.get("printed", ""), rules):
+        return True
+    if ent.get("kind") == "推定" and norm == normalize_for_match(
+            ent.get("corrected", ""), rules):
+        return True
+    return False
+
+
+def page_id_from_csv_name(name: str) -> str:
+    """CSVファイル名からエラッタ照合用の page_id を導く。
+    page04_right.csv / page04_right_cells3.csv / page04_right_manual.csv →
+    いずれも page04_right（実行世代・manual サフィックスを落とす）。"""
+    stem = Path(name).stem
+    return re.sub(r"(_manual|_cells\d*)$", "", stem)
+
+
 def _strip_for_match(value: str, rules: dict) -> str:
     """付加情報（／・空白）と規約トークン（[不明]・?）の除去。foldはしない。"""
     norm_cfg = rules.get("normalize") or {}
@@ -209,20 +283,37 @@ def check_field(key: str, value: str, rules: dict,
 
     name_cfg = rules.get("name_fields") or {}
     if key in (name_cfg.get("keys") or []) and norm:
-        if not re.search(name_cfg["pattern"], norm):
+        # 血統欄はひらがな名が正当に存在する（validation.yaml の
+        # hiragana_ok_keys のコメント参照）ため、許容パターンを切り替える
+        if key in (name_cfg.get("hiragana_ok_keys") or []):
+            pattern = name_cfg.get("pattern_hiragana_ok") or name_cfg["pattern"]
+        else:
+            pattern = name_cfg["pattern"]
+        if not re.search(pattern, norm):
             reasons.append(name_cfg["reason"])
 
     return reasons
 
 
-def validate_rows(rows: list[dict], rules: dict) -> list[dict]:
+def validate_rows(rows: list[dict], rules: dict,
+                  page_id: str | None = None,
+                  errata: dict | None = None) -> list[dict]:
     """
     行のリスト（{"column_index": ..., <field>: 値, ...}）を検証し、
     フラグ（column_index / field / value / reasons）のリストを返す。
 
     値は一切書き換えない。1セルに複数の理由が付くことがある
     （例: [不明] と 全角数字 の両方を含む）。
+
+    page_id を渡すと samples/errata.csv（確認済みの原本側誤字・推定判読。
+    ERRATA_CSV のコメント参照）を参照し、登録セルのうち**値が台帳と整合する
+    もの**（判定は _errata_exempts）だけ検証を丸ごと免除する。値が整合しなければ
+    OCR誤読の疑いなので通常どおりフラグする。errata を明示的に渡せばファイルは
+    読まない（テスト用）。
     """
+    if page_id is not None and errata is None:
+        errata = load_errata()
+    errata = errata or {}
     flags = []
     for row in rows:
         idx = row.get("column_index", "")
@@ -230,6 +321,10 @@ def validate_rows(rows: list[dict], rules: dict) -> list[dict]:
             if key in NON_FIELD_COLUMNS:
                 continue
             value = value or ""
+            if page_id is not None:
+                ent = errata.get((page_id, str(idx), key))
+                if ent is not None and _errata_exempts(value, ent, rules):
+                    continue
             reasons = (check_global(value, rules, key)
                        + check_field(key, value, rules, row=row))
             if reasons:
@@ -279,7 +374,8 @@ def main():
     csv_path = Path(args.csv_path)
     rules = load_rules(Path(args.rules) if args.rules else None)
     rows = load_ocr_csv(csv_path)
-    flags = validate_rows(rows, rules)
+    flags = validate_rows(rows, rules,
+                          page_id=page_id_from_csv_name(csv_path.name))
 
     # 検査対象フィールドの並び（CSVヘッダの出現順を保持）
     field_order = []

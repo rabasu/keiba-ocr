@@ -120,6 +120,67 @@ def test_build_review_data_flagged_only():
     assert [c["field"] for c in data[0]["cells"]] == ["sei"]
 
 
+def test_build_review_data_attaches_errata():
+    """エラッタ（確認済みの原本側誤字。CLAUDE.md §3.15）の登録セルは
+    corrected/evidence がプリフィル用に載り、flagged_only でも残ること。"""
+    layout = build_cell_layout()
+    errata_index = {("1", "kubun_touroku"):
+                    {"printed": "小春／小呼", "corrected": "六春／小呼",
+                     "evidence": "他巻と突合"}}
+    rows = [_fake_row("1", kubun_touroku="小春／小呼"), _fake_row("2")]
+    data = m.build_review_data(rows, layout, {}, errata_index=errata_index)
+    by_field = {c["field"]: c for c in data[0]["cells"]}
+    assert by_field["kubun_touroku"]["errata"] == {
+        "corrected": "六春／小呼", "evidence": "他巻と突合", "kind": "誤字"}
+    assert by_field["keiro"]["errata"] is None
+    # flagged_only でもエラッタ登録セルは残る（列2はフラグ等なしで落ちる）
+    data2 = m.build_review_data(rows, layout, {}, flagged_only=True,
+                                errata_index=errata_index)
+    assert len(data2) == 1
+    assert [c["field"] for c in data2[0]["cells"]] == ["kubun_touroku"]
+
+
+def test_render_html_emits_errata_inputs():
+    """各セルにエラッタ入力欄（errata-fix / errata-ev）が出て、登録済み
+    セルはプリフィル＋open、保存ペイロードに errata_csv が含まれること。"""
+    layout = build_cell_layout()
+    errata_index = {("1", "kubun_touroku"):
+                    {"printed": "小春／小呼", "corrected": "六春／小呼",
+                     "evidence": "他巻と突合"}}
+    row = _fake_row("1", kubun_touroku="小春／小呼")
+    data = m.build_review_data([row], layout, {}, errata_index=errata_index)
+    for col in data:
+        for c in col["cells"]:
+            c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="errata-fix"' in html_text
+    assert 'class="errata-ev"' in html_text
+    assert 'class="errata-kind"' in html_text      # 推定判読チェック
+    assert 'value="六春／小呼"' in html_text        # サーバ登録のプリフィル
+    assert "・登録済み（誤字）" in html_text
+    assert "buildErrataCsv" in html_text
+    assert "errata_csv" in html_text               # 保存ペイロードに含まれる
+    assert "__errata_c__" in html_text             # localStorage キー
+    assert "__errata_k__" in html_text             # kind の localStorage キー
+
+
+def test_render_html_errata_suitei_prefill():
+    """kind=推定 の登録セルはチェックが入った状態でプリフィルされること。"""
+    layout = build_cell_layout()
+    errata_index = {("1", "haha_no_fubo"):
+                    {"printed": "[不明]", "corrected": "サラ、フロリースカツプ",
+                     "evidence": "他巻", "kind": "推定"}}
+    row = _fake_row("1")
+    data = m.build_review_data([row], layout, {}, errata_index=errata_index)
+    for col in data:
+        for c in col["cells"]:
+            c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert "・登録済み（推定）" in html_text
+    assert 'class="errata-kind" data-col="1" data-field="haha_no_fubo" checked' \
+        in html_text
+
+
 def test_build_flag_index():
     flags = [{"column_index": 3, "field": "taikou",
               "value": "一、三五、三七", "reasons": ["體高は「一、五三」型のはず"]}]

@@ -207,6 +207,7 @@ def build_review_data(
     flag_index: dict[tuple[str, str], list[str]],
     flagged_only: bool = False,
     suggest_index: dict[tuple[str, str], list[dict]] | None = None,
+    errata_index: dict[tuple[str, str], dict] | None = None,
 ) -> list[dict]:
     """
     CSVの行（現行キー）とフラグ・Layer 3 の提案を、HTML描画用の列ごとの
@@ -218,6 +219,7 @@ def build_review_data(
     レビューすべき箇所なので、フラグと同格で残す。
     """
     suggest_index = suggest_index or {}
+    errata_index = errata_index or {}
     data = []
     for row in rows:
         idx = str(row.get("column_index", ""))
@@ -226,7 +228,10 @@ def build_review_data(
             field = cell_def["keys"][0]
             reasons = flag_index.get((idx, field), [])
             suggestions = suggest_index.get((idx, field), [])
-            if flagged_only and not reasons and not suggestions:
+            errata = errata_index.get((idx, field))
+            # 登録済みエラッタのあるセルは flagged_only でも残す
+            # （原本側誤字の確認箇所はレビューで見えるべき）
+            if flagged_only and not reasons and not suggestions and not errata:
                 continue
             cells.append({
                 "cell_pos": j,
@@ -236,6 +241,12 @@ def build_review_data(
                 "ocr": row.get(field, "") or "",
                 "reasons": reasons,
                 "suggestions": suggestions,
+                # サーバ側（samples/errata.csv）の登録内容。入力欄のプリフィルに
+                # 使う（localStorage の値があればJS側でそちらが勝つ）
+                "errata": ({"corrected": errata.get("corrected", ""),
+                            "evidence": errata.get("evidence", ""),
+                            "kind": errata.get("kind", "誤字")}
+                           if errata else None),
                 "img_uri": None,  # 画像は後段（attach_images）で埋める
             })
         if flagged_only and not cells:
@@ -331,6 +342,20 @@ _TEMPLATE = """<!DOCTYPE html>
   .cand-noapply { color: #34506e; border: 1px dashed #9db4cc;
                   border-radius: 3px; padding: 1px 6px; }
   .smeta { color: #99a; font-size: 11px; }
+  /* エラッタ（確認済みの原本側誤字の登録。CLAUDE.md §3.15）。
+     翻刻の入力欄は原本どおりのまま、「正しくは何か」だけを別レイヤー
+     （samples/errata.csv）へ送るための欄。翻刻の修正と混ざらないよう、
+     琥珀色の点線で「注記」らしい見た目にする。 */
+  details.errata { margin-top: 6px; font-size: 12px; color: #8a6d1a; }
+  details.errata summary { cursor: pointer; user-select: none; color: #a08020; }
+  details.errata.has summary { font-weight: bold; }
+  details.errata .enote { color: #999; margin: 3px 0 1px; }
+  input.errata-fix, input.errata-ev {
+      width: 95%; font-size: 13px; padding: 3px 6px; margin-top: 3px;
+      border: 1px dashed #c9a227; border-radius: 3px; background: #fffdf3; }
+  details.errata .ekind { display: flex; align-items: center; gap: 5px;
+      margin-top: 4px; cursor: pointer; user-select: none; }
+  details.errata .ekind input { width: 15px; height: 15px; cursor: pointer; }
   /* サーバ保存の結果表示トースト（review_server 経由で開いたときのみ使う） */
   #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
            max-width: 90%; padding: 10px 18px; border-radius: 6px;
@@ -358,6 +383,8 @@ _TEMPLATE = """<!DOCTYPE html>
     /* 16px 未満だと iOS がフォーカス時に画面全体をズームしてしまう */
     input.fix { width: 100%; box-sizing: border-box;
                 font-size: 16px; padding: 8px; }
+    input.errata-fix, input.errata-ev { width: 100%; box-sizing: border-box;
+                font-size: 16px; padding: 8px; }
     button { padding: 10px 14px; font-size: 14px; margin: 2px 6px 2px 0; }
     button.apply { padding: 6px 12px; font-size: 13px; }
   }
@@ -383,7 +410,11 @@ _TEMPLATE = """<!DOCTYPE html>
     その候補を入力欄の該当部分に適用します（自動修正ではなく提案。採否は必ず
     原本で確認してください）。改名注記が独立した列として検出され、同じ馬が
     2度出ている「幻列」は、列見出しの「幻列として除外」にチェックすると
-    修正版CSVから行ごと除かれます（レビュー不要）。</p>
+    修正版CSVから行ごと除かれます（レビュー不要）。
+    <b>原本の印字自体が誤っている</b>と確認できた場合（他巻との突き合わせ等）は、
+    上の入力欄は<b>原本どおりのまま</b>にして、そのセルの「エラッタ」欄に
+    正しい値と根拠を記入してください（保存時に samples/errata.csv に登録され、
+    以後そのセルのフラグは消えます）。</p>
   </div>
 </header>
 __SECTIONS__
@@ -525,7 +556,8 @@ if (location.protocol === "http:" || location.protocol === "https:") {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({manual_csv: buildCorrectedCsv(),
-                              diff_csv: buildDiffCsv()}),
+                              diff_csv: buildDiffCsv(),
+                              errata_csv: buildErrataCsv()}),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
@@ -597,6 +629,73 @@ for (const cb of document.querySelectorAll("input.exclude")) {
     render();
     updateProgress();
   });
+}
+
+// エラッタ入力（確認済みの原本側誤字。CLAUDE.md §3.15）。翻刻の入力欄とは
+// 別レイヤーで、「原本の印字自体が誤り」と確認できたセルの正しい値・根拠を
+// 記録する。値は localStorage（PREFIX 配下＝「修正をリセット」の対象）に持ち、
+// 保存時に errata_csv としてサーバへ送る。サーバ側 samples/errata.csv の
+// 既存登録は、この端末で触っていない限り維持される（触ったセルだけ
+// upsert、corrected を空にした行は登録解除）。
+function errataKey(inp) {
+  const kind = inp.classList.contains("errata-fix") ? "__errata_c__"
+    : inp.classList.contains("errata-ev") ? "__errata_e__" : "__errata_k__";
+  return keyOf(inp.dataset.col, kind + "::" + inp.dataset.field);
+}
+function refreshErrata(det) {
+  const fix = det.querySelector("input.errata-fix");
+  const kind = det.querySelector("input.errata-kind");
+  det.classList.toggle("has", fix.value !== "" || kind.checked);
+}
+for (const inp of document.querySelectorAll("input.errata-fix, input.errata-ev")) {
+  const s = localStorage.getItem(errataKey(inp));
+  if (s !== null) inp.value = s;   // localStorage がサーバ登録のプリフィルに勝つ
+  inp.addEventListener("input", () => {
+    localStorage.setItem(errataKey(inp), inp.value);
+    refreshErrata(inp.closest("details.errata"));
+  });
+}
+// 推定判読チェック（版面が潰れて判読不能・他資料から推定。CLAUDE.md §3.15）
+for (const cb of document.querySelectorAll("input.errata-kind")) {
+  const s = localStorage.getItem(errataKey(cb));
+  if (s !== null) cb.checked = s === "推定";
+  cb.addEventListener("change", () => {
+    localStorage.setItem(errataKey(cb), cb.checked ? "推定" : "");
+    refreshErrata(cb.closest("details.errata"));
+  });
+}
+for (const det of document.querySelectorAll("details.errata")) refreshErrata(det);
+
+function buildErrataCsv() {
+  // この端末で触ったセルだけを送る（サーバが upsert し、送られなかった
+  // セルの既存登録は保持される）。printed（翻刻値）は保存時点の修正後の
+  // 値＝レビュー済みの表記を採る。値は localStorage でなく入力欄のDOMから
+  // 読む（サーバ登録のプリフィルにチェックだけ足した場合等でも、画面に
+  // 見えている内容がそのまま送られる）。
+  const lines = ["column_index,field,kind,printed,corrected,evidence"];
+  for (const row of ROWS) {
+    if (isExcluded(row.column_index)) continue;
+    for (const f of HEADER) {
+      if (f === "column_index" || f === "error") continue;
+      const kc = localStorage.getItem(keyOf(row.column_index, "__errata_c__::" + f));
+      const ke = localStorage.getItem(keyOf(row.column_index, "__errata_e__::" + f));
+      const kk = localStorage.getItem(keyOf(row.column_index, "__errata_k__::" + f));
+      if (kc === null && ke === null && kk === null) continue;  // 未編集
+      const sel = '[data-col="' + row.column_index + '"][data-field="' + f + '"]';
+      const fix = document.querySelector("input.errata-fix" + sel);
+      const ev = document.querySelector("input.errata-ev" + sel);
+      const kind = document.querySelector("input.errata-kind" + sel);
+      let c = fix ? fix.value : (kc || "");
+      const e = ev ? ev.value : (ke || "");
+      const sui = kind ? kind.checked : kk === "推定";
+      // 推定は「チェック＋根拠」だけで登録できる: 「正しい値」が空なら
+      // 翻刻値（＝採用した推定値）を corrected として記録する
+      if (sui && c === "") c = currentValue(row, f);
+      lines.push([row.column_index, f, sui ? "推定" : "誤字",
+                  currentValue(row, f), c, e].map(csvEscape).join(","));
+    }
+  }
+  return lines.join("\\r\\n") + "\\r\\n";
 }
 
 // 辞書候補ボタン: 候補（data-to）を、同じセルの入力欄の該当部分（data-from）に
@@ -709,6 +808,37 @@ def render_html(
                 rowcls = " suggested"
             else:
                 rowcls = ""
+            # エラッタ欄（確認済みの原本側誤字・推定判読の登録。CLAUDE.md
+            # §3.15）。サーバ側 samples/errata.csv の登録内容をプリフィルし、
+            # 登録があるセルは <details> を開いた状態で目立たせる。
+            # localStorage の値があればJS側で上書きされる。
+            err = cell.get("errata") or {}
+            sui = err.get("kind") == "推定"
+            done = ("・登録済み（推定）" if sui else "・登録済み（誤字）") \
+                if err else ""
+            errata_html = (
+                f'<details class="errata{" has" if err else ""}'
+                f'"{" open" if err else ""}>'
+                f'<summary>エラッタ（原本側の誤字・推定判読）{done}</summary>'
+                f'<div class="enote">原本の印字が誤り: 上の入力欄は原本どおりの'
+                f'まま、正しい値をここに（空にすると登録解除）。字が潰れて'
+                f'判読不能: 他資料で特定した推定値を上の入力欄に採り、下の'
+                f'チェックを入れて根拠を書く（「正しい値」は空でよい＝翻刻値が'
+                f'推定値として記録される）。</div>'
+                f'<input class="errata-fix" data-col="{_esc(idx)}" '
+                f'data-field="{_esc(cell["field"])}" '
+                f'placeholder="正しい値" '
+                f'value="{_esc(err.get("corrected", ""))}">'
+                f'<input class="errata-ev" data-col="{_esc(idx)}" '
+                f'data-field="{_esc(cell["field"])}" '
+                f'placeholder="根拠（例: 他巻の同馬記載と突合）" '
+                f'value="{_esc(err.get("evidence", ""))}">'
+                f'<label class="ekind"><input type="checkbox" '
+                f'class="errata-kind" data-col="{_esc(idx)}" '
+                f'data-field="{_esc(cell["field"])}"{" checked" if sui else ""}>'
+                f'判読不能（他資料からの推定）</label>'
+                f'</details>'
+            )
             cell_html.append(
                 f'<div class="cellrow{rowcls}">'
                 f'<div class="label">{_esc(cell["label"])}<br>'
@@ -721,6 +851,7 @@ def render_html(
                 f'data-ocr="{_esc(cell["ocr"])}" value="{_esc(cell["ocr"])}">'
                 f'<div class="badges">{badges}</div>'
                 f'{suggests}'
+                f'{errata_html}'
                 f'</div></div>'
             )
         # 除外チェックの初期状態は localStorage にしか無い（サーバ／生成側は
@@ -802,7 +933,13 @@ def build_html(
     rows = [r for r in rows
             if str(r.get("column_index", "")) not in {str(s) for s in skip_columns}]
     rules = vcsv.load_rules()
-    flags = vcsv.validate_rows(rows, rules)
+    # エラッタ（確認済みの原本側誤字。CLAUDE.md §3.15）: 登録セルはフラグを
+    # 免除し、レビューUIの「エラッタ」欄にプリフィルする
+    page_id = vcsv.page_id_from_csv_name(csv_path.name)
+    errata = vcsv.load_errata()
+    errata_index = {(k[1], k[2]): e for k, e in errata.items()
+                    if k[0] == page_id}
+    flags = vcsv.validate_rows(rows, rules, page_id=page_id, errata=errata)
     flag_index = build_flag_index(flags)
 
     # Layer 3（血統名辞書）の修正提案を samples/*_manual.csv から生成して統合。
@@ -830,7 +967,8 @@ def build_html(
     )
 
     data = build_review_data(rows, layout, flag_index, flagged_only=flagged_only,
-                             suggest_index=suggest_index)
+                             suggest_index=suggest_index,
+                             errata_index=errata_index)
     attach_images(data, columns, cell_grid, layout)
 
     header = list(rows[0].keys()) if rows else ["column_index"]

@@ -231,7 +231,10 @@ def precheck_page(page_bgr) -> tuple[bool, str]:
 def count_flags(csv_path: Path) -> int:
     rows = vcsv.load_ocr_csv(csv_path)
     rules = vcsv.load_rules()
-    return len(vcsv.validate_rows(rows, rules))
+    # page_id を渡すと samples/errata.csv（確認済みの原本側誤字）の登録セルが
+    # フラグ数から除かれる（レビューUI・validate CLI と同じ判定）
+    return len(vcsv.validate_rows(
+        rows, rules, page_id=vcsv.page_id_from_csv_name(csv_path.name)))
 
 
 # ---------------------------------------------------------------------------

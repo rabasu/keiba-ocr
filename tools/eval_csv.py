@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.prompts import load_field_schema  # noqa: E402
+from tools import validate_csv as vcsv  # noqa: E402
 
 # 優先度の低い項目（参考値として別掲する）
 LOW_PRIORITY = {"taikou", "tokuchou"}
@@ -109,6 +110,17 @@ def load_manual_csv(path: Path, field_keys: list[str]) -> dict[int, dict[str, st
     return rows
 
 
+def suitei_cells(page_id: str, errata: dict | None = None) -> set[tuple[str, str]]:
+    """samples/errata.csv の kind=推定（版面が潰れて判読不能・他資料から推定。
+    CLAUDE.md §3.15）のセルを (column_index文字列, field) の集合で返す。
+    これらのセルは「画像に印刷された字を読めたか」の評価が原理的に
+    成立しない（版面から読めないものを推定で埋めている）ため、eval の
+    対象から外して別枠で数える。"""
+    errata = errata if errata is not None else vcsv.load_errata()
+    return {(k[1], k[2]) for k, e in errata.items()
+            if k[0] == page_id and e.get("kind") == "推定"}
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__)
@@ -118,11 +130,13 @@ def main():
     field_keys = [f["key"] for f in load_field_schema()]
     ocr_rows = load_ocr_csv(ocr_path)
     manual_rows = load_manual_csv(manual_path, field_keys)
+    suitei = suitei_cells(vcsv.page_id_from_csv_name(manual_path.name))
 
     per_field = {
         k: {"strict": 0, "folded": 0, "total": 0} for k in field_keys
     }
     mismatches = []
+    n_suitei = 0
 
     for idx, manual in sorted(manual_rows.items()):
         ocr = ocr_rows.get(idx)
@@ -130,6 +144,9 @@ def main():
             print(f"! OCR出力に column_index={idx} がありません")
             continue
         for key in field_keys:
+            if (str(idx), key) in suitei:
+                n_suitei += 1
+                continue
             raw_expected = manual.get(key, "")
             raw_actual = ocr.get(key, "") or ""
             per_field[key]["total"] += 1
@@ -167,6 +184,9 @@ def main():
           f"字体正規化後 {sums['folded'][0]}/{totals[0]} = {sums['folded'][0] / totals[0] * 100:.1f}%")
     print(f"全項目: 厳密 {sums['strict'][1] / totals[1] * 100:.1f}% / "
           f"字体正規化後 {sums['folded'][1] / totals[1] * 100:.1f}%")
+    if n_suitei:
+        print(f"推定判読セル（errata.csv kind=推定。版面が判読不能のため"
+              f"評価対象外）: {n_suitei} セル")
 
     if mismatches:
         print(f"\n=== 不一致（字体正規化後も残るもの: {len(mismatches)}件） ===")

@@ -32,8 +32,10 @@ Tailscale 等でユーザーが接続する想定だが、実装は接続手段�
 """
 
 import argparse
+import csv
 import datetime
 import html
+import io
 import json
 import re
 import secrets
@@ -47,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from tools import batch  # noqa: E402
 from tools import make_review_html as review  # noqa: E402
+from tools import validate_csv as vcsv  # noqa: E402
 
 PAGE_ID_RE = re.compile(r"^page\d+_(right|left)$")
 
@@ -83,10 +86,11 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
     return (m2.group(1), m2.group(2))
 
 
-def parse_save_payload(body: bytes) -> tuple[str, str]:
+def parse_save_payload(body: bytes) -> tuple[str, str, str]:
     """
-    POSTボディの JSON {manual_csv, diff_csv} を検証して返す。
+    POSTボディの JSON {manual_csv, diff_csv, errata_csv} を検証して返す。
     壊れていれば ValueError（ハンドラが400にする）。
+    errata_csv は省略可（旧UIからの保存との後方互換）。
     """
     try:
         data = json.loads(body.decode("utf-8"))
@@ -96,12 +100,94 @@ def parse_save_payload(body: bytes) -> tuple[str, str]:
         raise ValueError("JSONオブジェクトではありません")
     manual = data.get("manual_csv")
     diff = data.get("diff_csv", "")
+    errata = data.get("errata_csv", "")
     # 空の manual_csv は全消し保存になるので受け付けない（誤操作対策）
     if not isinstance(manual, str) or not manual.strip():
         raise ValueError("manual_csv が空か、文字列ではありません")
     if not isinstance(diff, str):
         raise ValueError("diff_csv が文字列ではありません")
-    return manual, diff
+    if not isinstance(errata, str):
+        raise ValueError("errata_csv が文字列ではありません")
+    return manual, diff, errata
+
+
+def merge_errata(
+    page_id: str,
+    errata_csv: str,
+    root: Path,
+    now: datetime.datetime | None = None,
+) -> int:
+    """
+    レビューUIから送られたエラッタ（確認済みの原本側誤字。CLAUDE.md §3.15）を
+    samples/errata.csv に**セル単位で upsert** する。
+
+    - ペイロードに現れないセルの既存登録は維持する（別端末・別セッションで
+      登録したものを消さないため。UIは「その端末で触ったセル」だけを送る）。
+    - corrected が空の行は登録解除の指示として扱い、該当セルを削除する。
+    - kind は「誤字」（原本の印字が誤り）/「推定」（判読不能・他資料から
+      推定）の2値。欠落・未知の値は「誤字」に落とす（旧UIとの後方互換）。
+    - 他ページの登録には触れない。
+    - 既存ファイルは samples/backup/ に退避してから書き換える
+      （manual CSV と同じ誤破壊防止）。
+
+    戻り値: マージ後の、このページの登録件数。
+    """
+    if not PAGE_ID_RE.fullmatch(page_id):
+        raise ValueError(f"page_id が不正です: {page_id!r}")
+    payload_rows = list(csv.DictReader(
+        io.StringIO(errata_csv.lstrip("\ufeff"))))
+    entries = vcsv.load_errata(root / "samples" / "errata.csv")
+    date = (now or datetime.datetime.now()).strftime("%Y-%m-%d")
+    changed = False
+    for r in payload_rows:
+        col = str(r.get("column_index", "")).strip()
+        field = (r.get("field") or "").strip()
+        if not col or not field:
+            continue
+        key = (page_id, col, field)
+        corrected = (r.get("corrected") or "").strip()
+        if not corrected:
+            changed |= entries.pop(key, None) is not None
+        else:
+            kind = (r.get("kind") or "").strip()
+            if kind not in vcsv.ERRATA_KINDS:
+                kind = "誤字"
+            new = {"page_id": page_id, "column_index": col, "field": field,
+                   "kind": kind, "printed": r.get("printed", ""),
+                   "corrected": corrected,
+                   "evidence": r.get("evidence", ""), "date": date}
+            old = entries.get(key)
+            # 内容が同じなら date も含めて触らない（無変更保存で履歴を汚さない）
+            if old is None or any(old.get(k, "") != new[k]
+                                  for k in ("kind", "printed",
+                                            "corrected", "evidence")):
+                entries[key] = new
+                changed = True
+    n_page = sum(1 for k in entries if k[0] == page_id)
+    if not changed:
+        return n_page
+
+    errata_path = root / "samples" / "errata.csv"
+    if errata_path.exists():
+        ts = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+        backup_dir = root / "samples" / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = backup_dir / f"errata.{ts}.csv"
+        n = 1
+        while backup.exists():
+            backup = backup_dir / f"errata.{ts}-{n}.csv"
+            n += 1
+        errata_path.replace(backup)
+    errata_path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=vcsv.ERRATA_COLUMNS,
+                            lineterminator="\r\n", extrasaction="ignore")
+    writer.writeheader()
+    for key in sorted(entries, key=lambda k: (k[0], int(k[1]) if k[1].isdigit()
+                                              else 0, k[2])):
+        writer.writerow(entries[key])
+    errata_path.write_text(buf.getvalue(), encoding="utf-8-sig", newline="")
+    return n_page
 
 
 def save_review(
@@ -109,6 +195,7 @@ def save_review(
     manual_csv: str,
     diff_csv: str,
     root: Path,
+    errata_csv: str = "",
     now: datetime.datetime | None = None,
 ) -> dict:
     """
@@ -149,7 +236,15 @@ def save_review(
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / f"{page_id}_diff.csv").write_text(
         diff_csv.lstrip("\ufeff"), encoding="utf-8-sig", newline="")
-    return {"ok": True, "path": f"samples/{manual_path.name}"}
+    result = {"ok": True, "path": f"samples/{manual_path.name}"}
+    # \u30a8\u30e9\u30c3\u30bf\uff08\u3053\u306e\u30da\u30fc\u30b8\u5206\u306e\u30bb\u30eb\u5358\u4f4d upsert\u3002\u8a73\u7d30\u306f merge_errata\uff09\u3002
+    # \u30da\u30a4\u30ed\u30fc\u30c9\u306b\u30c7\u30fc\u30bf\u884c\u304c\u7121\u3051\u308c\u3070\u30d5\u30a1\u30a4\u30eb\u306b\u89e6\u3089\u306a\u3044\u3002
+    if errata_csv.strip():
+        n = merge_errata(page_id, errata_csv, root, now=now)
+        result["errata"] = n
+        if n:
+            result["path"] += f"\uff08\u30a8\u30e9\u30c3\u30bf {n} \u4ef6\uff09"
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +344,8 @@ def cache_key(entry: dict, root: Path) -> tuple:
     - samples/*_manual.csv の最大mtime（Layer 3 の辞書はここから都度
       構築されるため、正解データが増える／更新されると提案が変わる）
     - config/validation.yaml のmtime（Layer 2 のフラグが変わる）
+    - samples/errata.csv のmtime（エラッタ登録でフラグ免除とプリフィルが
+      変わる。保存直後のリロードに最新の登録を反映させるため）
     """
     csv_m = (root / entry["csv"]).stat().st_mtime_ns
     manual_m = max(
@@ -256,7 +353,9 @@ def cache_key(entry: dict, root: Path) -> tuple:
         default=0,
     )
     rules_m = (root / "config" / "validation.yaml").stat().st_mtime_ns
-    return (entry["page_id"], csv_m, manual_m, rules_m)
+    errata_path = root / "samples" / "errata.csv"
+    errata_m = errata_path.stat().st_mtime_ns if errata_path.exists() else 0
+    return (entry["page_id"], csv_m, manual_m, rules_m, errata_m)
 
 
 class ReviewCache:
@@ -376,12 +475,13 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            manual, diff = parse_save_payload(self.rfile.read(length))
+            manual, diff, errata = parse_save_payload(self.rfile.read(length))
         except ValueError as e:
             self._send_json(400, {"ok": False, "error": str(e)})
             return
         try:
-            result = save_review(page_id, manual, diff, self.server.root)
+            result = save_review(page_id, manual, diff, self.server.root,
+                                 errata_csv=errata)
         except OSError as e:
             self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
             return

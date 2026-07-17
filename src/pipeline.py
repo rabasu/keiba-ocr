@@ -130,14 +130,24 @@ def run(
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-    # claude-sonnet-4-6: input $3/MTok, output $15/MTok。
+    # モデル別単価（input, output $/MTok）。ocr.MODEL の切り替え（A/B実験の
+    # 環境変数上書き含む）に追従する。以前は sonnet-4-6 の単価が直書きで、
+    # opus-4-8 のA/B実行時に実コストの約6割で表示されていた（2026-07-17 修正）。
     # prompt caching の単価は書き込み1.25倍・読み出し0.1倍（ocr._cached_system）。
     # input_tokens はキャッシュ分を含まないので、3つを別々に積む。
+    _prices = {
+        "claude-sonnet-4-6": (3.0, 15.0),
+        "claude-sonnet-5": (3.0, 15.0),
+        "claude-opus-4-8": (5.0, 25.0),
+    }
+    if ocr.MODEL not in _prices:
+        print(f"  ! 未知のモデル {ocr.MODEL}: コスト表示は opus-4-8 単価で概算")
+    price_in, price_out = _prices.get(ocr.MODEL, (5.0, 25.0))
     cost_usd = (
-        total_in * 3 / 1e6
-        + total_cache_write * 3 * 1.25 / 1e6
-        + total_cache_read * 3 * 0.1 / 1e6
-        + total_out * 15 / 1e6
+        total_in * price_in / 1e6
+        + total_cache_write * price_in * 1.25 / 1e6
+        + total_cache_read * price_in * 0.1 / 1e6
+        + total_out * price_out / 1e6
     )
     print(
         f"[usage] input={total_in} cache_write={total_cache_write} "

@@ -17,6 +17,7 @@ ocr.py
 
 import base64
 import json
+import os
 import time
 from dataclasses import dataclass
 
@@ -33,7 +34,28 @@ from .prompts import (
     load_field_schema,
 )
 
-MODEL = "claude-sonnet-4-6"
+# モデルA/B実験用に環境変数で上書きできる。
+#
+# 既定は claude-opus-4-8（2026-07-17 切り替え。正解データ2ページ×各2回のA/B）:
+#   sonnet-4-6: 主要12項目 84.5%平均 / opus-4-8: 88.8%平均（+4.3pt、ゆらぎ
+#   ±2〜3pt超）。誤りセル数 page05_left で 33〜37→20。体高の厳密一致
+#   50〜57%→71〜79%（五↔三の誤読が減る）。セル単位でも安定修正23/安定悪化12。
+#   コストは実測 約$0.19/ページ（sonnet比 約1.9倍。system 2,469トークンの
+#   キャッシュは opus でも実測で効いている）。Batch API 導入（§4-0）で
+#   $0.10/ページ相当まで下がる見込み。
+# claude-sonnet-5 は不採用: 同条件で 78.4%。視覚精度でなく「行画像1枚=1要素」
+#   の配列規約の遵守が悪化する（字単位分割・要素脱落・空返答）。また thinking
+#   未指定だと adaptive thinking が既定で有効になり max_tokens を食い潰す
+#   （_EXTRA_KW 参照）。
+MODEL = os.environ.get("KEIBA_OCR_MODEL", "claude-opus-4-8")
+
+# claude-sonnet-5 以降は thinking 未指定だと adaptive thinking が既定で有効になり、
+# 思考が max_tokens=1024 の大半を費やして本文が空になる（実測 2026-07-17:
+# A/B実行で col13 が3実行連続で空応答）。文字起こしに思考は不要なので明示的に
+# 無効化する。sonnet-4-6 は未指定＝思考なしが既定なので、キーワードを渡さず
+# 現行の呼び出しを変えない（リクエストのバイト列が変わるとキャッシュも無効に
+# なるため）。
+_EXTRA_KW = {} if MODEL == "claude-sonnet-4-6" else {"thinking": {"type": "disabled"}}
 MAX_RETRIES = 3
 
 
@@ -108,6 +130,7 @@ def transcribe_column(
                         ],
                     }
                 ],
+                **_EXTRA_KW,
             )
             latency = time.monotonic() - t0
             raw_text = "".join(
@@ -223,6 +246,7 @@ def transcribe_column_cells(
                 max_tokens=1024,
                 system=_cached_system(system_prompt),
                 messages=[{"role": "user", "content": content}],
+                **_EXTRA_KW,
             )
             latency = time.monotonic() - t0
             raw_text = "".join(

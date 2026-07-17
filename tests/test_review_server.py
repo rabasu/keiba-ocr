@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from tools import review_server as rs  # noqa: E402
+from tools import validate_csv as vcsv  # noqa: E402
 
 TOKEN = "sekrit-token"
 
@@ -80,15 +81,30 @@ def _payload(manual="a,b\r\n1,2\r\n", diff="c,d\r\n"):
 
 
 def test_parse_save_payload_ok():
-    manual, diff = rs.parse_save_payload(_payload())
+    manual, diff, errata = rs.parse_save_payload(_payload())
     assert manual == "a,b\r\n1,2\r\n"
     assert diff == "c,d\r\n"
+    assert errata == ""   # 旧UI（errata_csv なし）との後方互換
 
 
 def test_parse_save_payload_diff_optional():
     body = json.dumps({"manual_csv": "a,b\r\n"}).encode("utf-8")
-    manual, diff = rs.parse_save_payload(body)
+    manual, diff, errata = rs.parse_save_payload(body)
     assert diff == ""
+    assert errata == ""
+
+
+def test_parse_save_payload_errata():
+    body = json.dumps({"manual_csv": "a,b\r\n", "diff_csv": "",
+                       "errata_csv": "column_index,field\r\n"}).encode("utf-8")
+    manual, diff, errata = rs.parse_save_payload(body)
+    assert errata == "column_index,field\r\n"
+    try:
+        rs.parse_save_payload(json.dumps(
+            {"manual_csv": "a", "errata_csv": 1}).encode())
+        raise AssertionError("ValueError になるべき")
+    except ValueError:
+        pass
 
 
 def test_parse_save_payload_rejects_broken():
@@ -184,6 +200,99 @@ def test_save_review_rejects_bad_page_id():
     # 何も書かれていないこと
     assert list((root / "samples").iterdir()) == []
     assert list((root / "output").iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# エラッタ（samples/errata.csv へのセル単位 upsert。CLAUDE.md §3.15）
+# ---------------------------------------------------------------------------
+
+def _errata_payload(rows):
+    lines = ["column_index,field,kind,printed,corrected,evidence"]
+    lines += [",".join(r) for r in rows]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def test_merge_errata_upsert_update_delete():
+    root = _tmp_root()
+    path = root / "samples" / "errata.csv"
+    # 新規登録
+    n = rs.merge_errata("page10_right", _errata_payload(
+        [["0", "kubun_touroku", "誤字", "小春／小呼", "六春／小呼", "他巻と突合"]]),
+        root)
+    assert n == 1
+    key = ("page10_right", "0", "kubun_touroku")
+    assert vcsv.load_errata(path)[key]["corrected"] == "六春／小呼"
+    assert vcsv.load_errata(path)[key]["kind"] == "誤字"
+    # 同セルの上書き（件数は増えない）
+    rs.merge_errata("page10_right", _errata_payload(
+        [["0", "kubun_touroku", "誤字", "小春／小呼", "六春／小呼", "根拠を更新"]]),
+        root)
+    entries = vcsv.load_errata(path)
+    assert entries[key]["evidence"] == "根拠を更新"
+    assert len(entries) == 1
+    # corrected 空 = 登録解除
+    n = rs.merge_errata("page10_right", _errata_payload(
+        [["0", "kubun_touroku", "誤字", "小春／小呼", "", ""]]), root)
+    assert n == 0
+    assert vcsv.load_errata(path) == {}
+
+
+def test_merge_errata_kind_suitei_and_default():
+    """kind=推定（判読不能・他資料から推定）が保存されること。kind 列の無い
+    旧ペイロード・未知の kind は「誤字」に落ちること（後方互換）。"""
+    root = _tmp_root()
+    path = root / "samples" / "errata.csv"
+    rs.merge_errata("page12_right", _errata_payload(
+        [["4", "haha_no_fubo", "推定", "サラ、フロリースカ", "サラ、フロリースカツプ",
+          "他巻の同馬記載"]]), root)
+    entries = vcsv.load_errata(path)
+    assert entries[("page12_right", "4", "haha_no_fubo")]["kind"] == "推定"
+    # kind 列なしの旧形式ペイロード
+    old = ("column_index,field,printed,corrected,evidence\r\n"
+           "1,taikou,一、三五,一、五五,x\r\n")
+    rs.merge_errata("page12_right", old, root)
+    assert vcsv.load_errata(path)[("page12_right", "1", "taikou")]["kind"] == "誤字"
+    # 未知の kind は誤字に落とす
+    rs.merge_errata("page12_right", _errata_payload(
+        [["2", "sei", "greska", "牝", "牡", ""]]), root)
+    assert vcsv.load_errata(path)[("page12_right", "2", "sei")]["kind"] == "誤字"
+
+
+def test_merge_errata_keeps_other_pages_and_untouched_cells():
+    """別ページの登録と、ペイロードに現れないセル（他端末で登録したもの）は
+    維持されること（保存＝全置換ではなく upsert）。"""
+    root = _tmp_root()
+    path = root / "samples" / "errata.csv"
+    rs.merge_errata("page10_right", _errata_payload(
+        [["0", "kubun_touroku", "誤字", "小春", "六春", ""]]), root)
+    rs.merge_errata("page10_right", _errata_payload(
+        [["5", "taikou", "推定", "一、三五", "一、五五", ""]]), root)
+    rs.merge_errata("page11_left", _errata_payload(
+        [["3", "sanchi", "誤字", "靑森", "青森", ""]]), root)
+    entries = vcsv.load_errata(path)
+    assert ("page10_right", "0", "kubun_touroku") in entries
+    assert ("page10_right", "5", "taikou") in entries
+    assert ("page11_left", "3", "sanchi") in entries
+
+
+def test_merge_errata_backs_up_and_save_review_wires_it():
+    root = _tmp_root()
+    res = rs.save_review("page02_right", "a,b\r\n", "", root,
+                         errata_csv=_errata_payload(
+                             [["1", "taikou", "誤字", "一、三五", "一、五五", "x"]]))
+    assert res["errata"] == 1
+    # 2度目の保存（内容変更）で既存 errata.csv が backup に退避されること
+    rs.save_review("page02_right", "a,b\r\n", "", root,
+                   errata_csv=_errata_payload(
+                       [["1", "taikou", "誤字", "一、三五", "一、五六", "x"]]))
+    assert list((root / "samples" / "backup").glob("errata.*.csv"))
+    entries = vcsv.load_errata(root / "samples" / "errata.csv")
+    assert entries[("page02_right", "1", "taikou")]["corrected"] == "一、五六"
+    # errata_csv が空文字列（旧UI）ならファイルを作らない
+    root2 = _tmp_root()
+    res2 = rs.save_review("page02_right", "a,b\r\n", "", root2)
+    assert "errata" not in res2
+    assert not (root2 / "samples" / "errata.csv").exists()
 
 
 # ---------------------------------------------------------------------------

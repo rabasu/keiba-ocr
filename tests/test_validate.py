@@ -139,6 +139,96 @@ def test_kubun_touroku():
     assert _reasons("kubun_touroku", "六秋／廐抽") != []
 
 
+def test_errata_exempts_confirmed_source_typo_cell():
+    """確認済みの原本側誤字（samples/errata.csv）は、登録セル
+    （page_id + column_index + field）かつ翻刻値が printed と一致する
+    場合だけフラグを免除する。実例: page10_right col0「小春／小呼」は
+    原資料の誤植（他巻では六春／小呼）だが、翻刻は原本忠実（§3.11）なので
+    正解データはこの値のまま保持される（ユーザー確認 2026-07-17）。"""
+    errata = {("page10_right", "0", "kubun_touroku"):
+              {"printed": "小春／小呼", "corrected": "六春／小呼"}}
+    row = {"column_index": "0", "kubun_touroku": "小春／小呼"}
+    # 登録セル + 値一致 → 免除
+    assert v.validate_rows([row], RULES, page_id="page10_right",
+                           errata=errata) == []
+    # page_id が違えば免除しない（同じ値でも別ページなら未知トークン）
+    assert v.validate_rows([row], RULES, page_id="page11_left",
+                           errata=errata) != []
+    # 値が printed と違えば免除しない（OCR誤読の疑い）
+    row2 = {"column_index": "0", "kubun_touroku": "小秋／小呼"}
+    assert v.validate_rows([row2], RULES, page_id="page10_right",
+                           errata=errata) != []
+    # page_id を渡さない従来呼び出しは免除なし
+    assert v.validate_rows([row], RULES) != []
+
+
+def test_errata_file_covers_page10():
+    """実ファイル samples/errata.csv に page10 の「小春／小呼」が登録されて
+    いて、load_errata → validate_rows の実経路で免除されること。"""
+    errata = v.load_errata()
+    assert ("page10_right", "0", "kubun_touroku") in errata
+    row = {"column_index": "0", "kubun_touroku": "小春／小呼"}
+    assert v.validate_rows([row], RULES, page_id="page10_right") == []
+
+
+def test_errata_kind_suitei_exempts_adopted_conjecture():
+    """kind=推定（版面が潰れて判読不能・他資料から推定。§3.15）は、
+    翻刻に採った推定値（corrected）との一致でも免除されること。
+    kind=誤字 では corrected 一致は免除されないこと（翻刻は原本忠実が
+    原則で、corrected の混入はレビューで直すべき状態）。"""
+    row = {"column_index": "2", "kubun_touroku": "六春／小呼"}
+    ent = {"printed": "小春／小呼", "corrected": "六春／小呼"}
+    # kind=推定: corrected と一致 → 免除
+    errata = {("page12_right", "2", "kubun_touroku"): {**ent, "kind": "推定"}}
+    assert v.validate_rows([row], RULES, page_id="page12_right",
+                           errata=errata) == []
+    # kind=推定: printed（"[不明]" のまま保留）とも一致で免除
+    row_f = {"column_index": "2", "kubun_touroku": "[不明]"}
+    errata_f = {("page12_right", "2", "kubun_touroku"):
+                {"printed": "[不明]", "corrected": "六春／小呼", "kind": "推定"}}
+    assert v.validate_rows([row_f], RULES, page_id="page12_right",
+                           errata=errata_f) == []
+    # kind=誤字: corrected と一致しても免除しない…が、正当な書式の値は
+    # そもそもフラグが立たないため、書式外の値で確認する
+    row_bad = {"column_index": "2", "kubun_touroku": "幽呼"}
+    errata_g = {("page12_right", "2", "kubun_touroku"):
+                {"printed": "小春／小呼", "corrected": "幽呼", "kind": "誤字"}}
+    assert v.validate_rows([row_bad], RULES, page_id="page12_right",
+                           errata=errata_g) != []
+
+
+def test_eval_suitei_cells_helper():
+    """eval_csv.suitei_cells が kind=推定 のセルだけを返すこと
+    （kind=誤字 は eval の通常対象のまま）。"""
+    from tools import eval_csv as ev
+    errata = {
+        ("page12_right", "4", "haha_no_fubo"):
+            {"kind": "推定", "corrected": "サラ、X"},
+        ("page12_right", "0", "kubun_touroku"):
+            {"kind": "誤字", "corrected": "六春／小呼"},
+        ("page13_left", "1", "taikou"): {"kind": "推定", "corrected": "一、五五"},
+    }
+    assert ev.suitei_cells("page12_right", errata) == {("4", "haha_no_fubo")}
+    assert ev.suitei_cells("page13_left", errata) == {("1", "taikou")}
+    assert ev.suitei_cells("page14_right", errata) == set()
+
+
+def test_page_id_from_csv_name():
+    assert v.page_id_from_csv_name("page04_right.csv") == "page04_right"
+    assert v.page_id_from_csv_name("page04_right_cells3.csv") == "page04_right"
+    assert v.page_id_from_csv_name("page10_right_manual.csv") == "page10_right"
+
+
+def test_pedigree_fields_allow_hiragana():
+    """血統3欄はひらがな名を許容する（page20_right col12 の正解
+    「サラ雜、は」をユーザーが原本で確認、2026-07-17。ひらがな2字の
+    名前も複数例が既知）。馬名欄は従来どおりフラグする。"""
+    assert _reasons("haha_no_fubo", "内洋、第十二ラピ／アス／サラ雜、は") == []
+    assert _reasons("chichi_uma", "サラ、はな") == []
+    # 登録馬名にひらがなは現れない（test_name_fields_reject_hiragana と対）
+    assert _reasons("uma_mei", "いちばん") != []
+
+
 def test_shurui_vocab():
     assert _reasons("shurui", "内洋") == []
     assert _reasons("shurui", "内／サラ") == []   # ／は照合前に除去
@@ -296,7 +386,10 @@ def test_all_manual_pages_yield_no_flags():
     for path in paths:
         rows = v.load_ocr_csv(path)
         assert rows, path
-        flags = _non_review_flags(v.validate_rows(rows, RULES))
+        # page_id を渡すことで samples/errata.csv（確認済みの原本側誤字）が
+        # セル単位で免除される（例: page10 の「小春／小呼」）
+        flags = _non_review_flags(v.validate_rows(
+            rows, RULES, page_id=v.page_id_from_csv_name(path.name)))
         assert flags == [], (path.name, flags)
 
 
