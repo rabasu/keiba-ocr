@@ -62,6 +62,8 @@ from src import segment  # noqa: E402
 from src import ocr  # noqa: E402  拡大・エンコード規則をOCRと共有するため
 from src.prompts import build_cell_layout  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
+from tools import ndl_text as ndl  # noqa: E402
+from tools.eval_csv import normalize as eval_normalize  # noqa: E402
 from tools import name_dict as nd  # noqa: E402  Layer 3 の提案をレビューに統合
 from tools.eval_csv import _GLYPH_VARIANTS  # noqa: E402  字体正規化を提案照合と共有
 
@@ -172,6 +174,61 @@ def resolve_raw_span(raw_value: str, target: str) -> str | None:
     return raw_value[start:end]
 
 
+def _norm_break_offsets(raw_from: str) -> list[int]:
+    """
+    生値 raw_from の**正規化文字列上での「／」（物理行区切り）位置**を返す。
+
+    resolve_raw_span と同じ規則で raw_from を1字ずつ写しながら正規化後の
+    文字数を数え、「／」「/」に出会うたびその時点の文字数（オフセット）を
+    記録する（"[不明]" は1文字ぶん、除去文字は0文字ぶん、字体展開は複数字
+    ぶんに数える）。reinsert_breaks が候補側の分割位置に使う。
+    """
+    offsets: list[int] = []
+    norm_count = 0
+    i, n = 0, len(raw_from)
+    while i < n:
+        if raw_from.startswith("[不明]", i):
+            norm_count += 1
+            i += len("[不明]")
+            continue
+        ch = raw_from[i]
+        i += 1
+        if ch in ("／", "/"):
+            offsets.append(norm_count)
+        elif ch in _NORMALIZE_REMOVE:
+            continue
+        else:
+            norm_count += len(ch.translate(_GLYPH_VARIANTS))
+    return offsets
+
+
+def reinsert_breaks(raw_from: str, candidate: str) -> str:
+    """
+    raw_from に含まれる「／」（折り返しの物理行区切り）を、同じ正規化文字
+    位置で candidate に再挿入する。コーパス提案の適用後も折り返し位置を
+    保つための処理（辞書の名前は「／」を除いて保持されるため、素の候補を
+    そのまま入れると折り返しが消える）。
+
+    例: raw_from="インタ／ダリオ", candidate="インタグリオー"
+        → "インタ／グリオー"（「／」は "インタ" の後＝オフセット3にあり、
+          候補を3文字目で分割して再結合する）
+
+    候補は提案なので raw_from と長さ・字が異なりうる。オフセットが候補の
+    範囲外（0 または末尾以降）になる「／」は、分割すると空セグメントを生む
+    だけなので落とす（レビュー時に人が最終判断する前提の補助＝§3.4）。
+    """
+    offsets = [o for o in _norm_break_offsets(raw_from)
+               if 0 < o < len(candidate)]
+    if not offsets:
+        return candidate
+    parts, prev = [], 0
+    for o in offsets:
+        parts.append(candidate[prev:o])
+        prev = o
+    parts.append(candidate[prev:])
+    return "／".join(parts)
+
+
 def build_suggestion_index(
     suggestions: list[dict], rows: list[dict]
 ) -> dict[tuple[str, str], list[dict]]:
@@ -208,6 +265,7 @@ def build_review_data(
     flagged_only: bool = False,
     suggest_index: dict[tuple[str, str], list[dict]] | None = None,
     errata_index: dict[tuple[str, str], dict] | None = None,
+    ndl_index: dict[tuple[str, str], dict] | None = None,
 ) -> list[dict]:
     """
     CSVの行（現行キー）とフラグ・Layer 3 の提案を、HTML描画用の列ごとの
@@ -229,9 +287,15 @@ def build_review_data(
             reasons = flag_index.get((idx, field), [])
             suggestions = suggest_index.get((idx, field), [])
             errata = errata_index.get((idx, field))
-            # 登録済みエラッタのあるセルは flagged_only でも残す
-            # （原本側誤字の確認箇所はレビューで見えるべき）
-            if flagged_only and not reasons and not suggestions and not errata:
+            # NDLの2度読み（§3.16）。ndl_index が None のページは非対応
+            # （キャッシュ無し等）なので、セルにも None を入れて表示なしにする
+            ndl_cell = (ndl_index or {}).get((idx, field)) \
+                if ndl_index is not None else None
+            ndl_disagree = ndl_cell is not None and not ndl_cell["agree"]
+            # 登録済みエラッタのあるセル・NDL不一致セルは flagged_only でも
+            # 残す（どちらもレビューで見るべき箇所）
+            if flagged_only and not reasons and not suggestions \
+                    and not errata and not ndl_disagree:
                 continue
             cells.append({
                 "cell_pos": j,
@@ -247,6 +311,9 @@ def build_review_data(
                             "evidence": errata.get("evidence", ""),
                             "kind": errata.get("kind", "誤字")}
                            if errata else None),
+                # NDLの読み（第二の独立した読み。§3.16）。None=このページは
+                # NDL非対応。agree=正規化後にOCR出力と一致（≒ほぼ正しい）
+                "ndl": ndl_cell,
                 "img_uri": None,  # 画像は後段（attach_images）で埋める
             })
         if flagged_only and not cells:
@@ -323,6 +390,18 @@ _TEMPLATE = """<!DOCTYPE html>
   .badge { display: inline-block; font-size: 11px; background: #c0392b;
            color: #fff; border-radius: 3px; padding: 1px 6px;
            margin: 1px 4px 1px 0; }
+  /* NDLの2度読み（§3.16）。不一致=紫（どちらかが誤読の疑い）、一致=緑
+     （独立エンジン一致セルの誤り率は実測で約0〜3%＝ほぼ確認済み扱い） */
+  .cellrow.ndl-dis { background: #f4effb; }
+  .ndlbadge { display: inline-block; font-size: 11px; background: #6a4fa3;
+              color: #fff; border-radius: 3px; padding: 1px 6px;
+              margin: 1px 4px 1px 0; }
+  .ndlok { display: inline-block; font-size: 11px; color: #2e7d32;
+           border: 1px solid #bcd8bc; border-radius: 3px; padding: 0 5px;
+           margin: 1px 4px 1px 0; }
+  .ndlhint { margin-top: 4px; font-size: 12px; color: #5a4a80;
+             word-break: break-all; }
+  .ndlhint code { background: #f0ecf7; padding: 0 3px; border-radius: 2px; }
   /* Layer 3（血統名辞書）の修正提案。候補ボタンをクリックで入力欄に個別適用 */
   .suggest { margin-top: 5px; font-size: 12px; color: #34506e;
              display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
@@ -342,6 +421,29 @@ _TEMPLATE = """<!DOCTYPE html>
   .cand-noapply { color: #34506e; border: 1px dashed #9db4cc;
                   border-radius: 3px; padding: 1px 6px; }
   .smeta { color: #99a; font-size: 11px; }
+  /* 入力欄の値差し替えボタン（機能1: Claude OCR ⇔ NDL OCR）。NDLの方が
+     そのまま使える／NDLを土台に直す方が楽なセルのための、原本確認を
+     前提としたワンタップ補助（自動修正ではない＝§3.4）。性の閉語彙チップ
+     （牡/牝/騸）も同じ仕組み（data-val を入力欄へ入れるだけ）。 */
+  .fills { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 5px;
+           align-items: center; }
+  button.fill { font-size: 12px; padding: 1px 8px; margin: 0; max-width: 100%;
+                border: 1px solid #7a7; background: #fff; color: #2e6b2e;
+                border-radius: 3px; cursor: pointer; overflow: hidden;
+                text-overflow: ellipsis; white-space: nowrap; }
+  button.fill:hover { background: #2e7d32; color: #fff; }
+  .fills.vocab button.fill { border-color: #b58; color: #843e6b;
+                             font-size: 14px; padding: 2px 12px; }
+  .fills.vocab button.fill:hover { background: #843e6b; color: #fff; }
+  /* セル単位の「確認済み」（選別レビューの進捗管理。フラグが誤検知だった
+     と確認した／修正を済ませたセルの印。値には触れず、CSV出力にも出さない
+     ＝クライアント側のメタ情報のみ）。 */
+  label.reviewed { display: flex; align-items: center; gap: 5px; margin-top: 6px;
+                   font-size: 12px; color: #567; cursor: pointer;
+                   user-select: none; }
+  label.reviewed input { width: 15px; height: 15px; cursor: pointer; }
+  .cellrow.reviewed-done { opacity: .5; }
+  #mode-toggle { font-size: 12px; }
   /* エラッタ（確認済みの原本側誤字の登録。CLAUDE.md §3.15）。
      翻刻の入力欄は原本どおりのまま、「正しくは何か」だけを別レイヤー
      （samples/errata.csv）へ送るための欄。翻刻の修正と混ざらないよう、
@@ -387,6 +489,10 @@ _TEMPLATE = """<!DOCTYPE html>
                 font-size: 16px; padding: 8px; }
     button { padding: 10px 14px; font-size: 14px; margin: 2px 6px 2px 0; }
     button.apply { padding: 6px 12px; font-size: 13px; }
+    button.fill { padding: 8px 12px; font-size: 14px; max-width: 100%; }
+    .fills.vocab button.fill { font-size: 17px; padding: 8px 18px; }
+    label.reviewed { font-size: 14px; padding: 4px 0; }
+    label.reviewed input { width: 20px; height: 20px; }
   }
 </style>
 </head>
@@ -395,6 +501,7 @@ _TEMPLATE = """<!DOCTYPE html>
   <div class="bar">
     <h1>__TITLE__</h1>
     <span id="progress"></span>
+    <a id="mode-toggle" href="#" style="display:none"></a>
     <button id="save-server" style="display:none">サーバに保存</button>
     <button id="menu-toggle" type="button" aria-controls="menu"
             aria-expanded="true">メニュー ▼</button>
@@ -414,7 +521,12 @@ _TEMPLATE = """<!DOCTYPE html>
     <b>原本の印字自体が誤っている</b>と確認できた場合（他巻との突き合わせ等）は、
     上の入力欄は<b>原本どおりのまま</b>にして、そのセルの「エラッタ」欄に
     正しい値と根拠を記入してください（保存時に samples/errata.csv に登録され、
-    以後そのセルのフラグは消えます）。</p>
+    以後そのセルのフラグは消えます）。
+    「NDL不一致」（紫）は国会図書館の独立したOCRと読みが食い違うセルで、
+    どちらかが誤読の可能性が高いため必ず原本画像と見比べてください。
+    「NDL一致」（緑）は独立した2つのOCRが同じ読みをしたセルで、
+    実測の誤り率は約0〜3%です（ただし両方が同じ誤読をする稀な例もあるため
+    確認を完全に省略しない）。</p>
   </div>
 </header>
 __SECTIONS__
@@ -466,10 +578,20 @@ function countModified() {
   return n;
 }
 
+// 確認済み（選別レビューの進捗）。「注目セル」に付いたチェックの済/総を数える。
+function countReviewed() {
+  const cbs = document.querySelectorAll("input.reviewed-cb");
+  let done = 0;
+  cbs.forEach(cb => { if (cb.checked) done++; });
+  return {done: done, total: cbs.length};
+}
+
 function updateProgress() {
   const nx = countExcluded();
+  const rv = countReviewed();
   document.getElementById("progress").textContent =
     "修正済み " + countModified() + " セル ／ フラグ " + FLAG_TOTAL + " 件"
+    + (rv.total ? " ／ 確認 " + rv.done + "/" + rv.total : "")
     + (nx ? " ／ 除外 " + nx + " 列" : "");
 }
 
@@ -719,6 +841,52 @@ for (const btn of document.querySelectorAll("button.apply")) {
     btn.classList.add("applied");
   });
 }
+
+// 値差し替えボタン（機能1: Claude OCR ⇔ NDL OCR、および性の閉語彙チップ）。
+// data-val を入力欄に入れて保存するだけ（辞書候補と同じく手修正扱い）。
+for (const btn of document.querySelectorAll("button.fill")) {
+  btn.addEventListener("click", () => {
+    const inp = btn.closest(".vals").querySelector("input.fix");
+    inp.value = btn.dataset.val;
+    localStorage.setItem(keyOf(inp.dataset.col, inp.dataset.field), inp.value);
+    refreshInput(inp);
+    updateProgress();
+  });
+}
+
+// セル単位の「確認済み」（選別レビューの進捗管理）。状態は localStorage
+// （PREFIX 配下＝「修正をリセット」の対象）に持ち、行を淡くして進捗に数える。
+// 値には触れず、修正版CSV・差分CSVにも出さない（純粋なレビューのメタ情報）。
+for (const cb of document.querySelectorAll("input.reviewed-cb")) {
+  const k = keyOf(cb.dataset.col, "__reviewed__::" + cb.dataset.field);
+  const row = cb.closest(".cellrow");
+  const render = () => row.classList.toggle("reviewed-done", cb.checked);
+  cb.checked = localStorage.getItem(k) === "1";
+  render();
+  cb.addEventListener("change", () => {
+    if (cb.checked) localStorage.setItem(k, "1");
+    else localStorage.removeItem(k);
+    render();
+    updateProgress();
+  });
+}
+
+// 表示モードの切り替え（選別レビュー ⇔ 全項目）。サーバ（http/https）は
+// 既定でフラグ付き等の注目セルだけを出す。?all=1 で全項目に戻せる。
+// file: の事前生成HTMLではトグルしても再生成されないので出さない。
+const modeToggle = document.getElementById("mode-toggle");
+if (location.protocol === "http:" || location.protocol === "https:") {
+  const url = new URL(location.href);
+  if (url.searchParams.get("all") === "1") {
+    url.searchParams.delete("all");
+    modeToggle.textContent = "フラグのみ表示";
+  } else {
+    url.searchParams.set("all", "1");
+    modeToggle.textContent = "全項目表示";
+  }
+  modeToggle.href = url.pathname + url.search;
+  modeToggle.style.display = "";
+}
 updateProgress();
 </script>
 </body>
@@ -738,11 +906,15 @@ def _render_suggestion(sg: dict) -> str:
     """
     label = "辞書候補" if sg["kind"] == "name" else "種別候補"
     if sg.get("raw_ocr") is not None:
+        # 候補には raw_ocr の「／」（折り返し）を同じ位置に再挿入する。
+        # data-to はそのまま入力欄へ入る値、ボタン表示もその値にして
+        # 「何が入るか」を見えるようにする（JSは単純置換のまま無改修）。
         chips = "".join(
             f'<button type="button" class="apply" '
-            f'data-from="{_esc(sg["raw_ocr"])}" data-to="{_esc(cand)}">'
-            f'{_esc(cand)}</button>'
+            f'data-from="{_esc(sg["raw_ocr"])}" data-to="{_esc(applied)}">'
+            f'{_esc(applied)}</button>'
             for cand in sg["candidates"]
+            for applied in (reinsert_breaks(sg["raw_ocr"], cand),)
         )
     else:
         chips = "".join(
@@ -794,16 +966,71 @@ def render_html(
             badges = "".join(
                 f'<span class="badge">{_esc(r)}</span>' for r in cell["reasons"]
             )
+            # NDLの2度読み（§3.16）: 不一致は紫バッジ+NDLの読みを併記
+            # （独立エンジンとの不一致＝どちらかが誤読の強いシグナル）。
+            # 一致は控えめな緑マーク（実測で一致セルの誤り率は約0〜3%）。
+            ndl_cell = cell.get("ndl")
+            ndl_hint = ""
+            if ndl_cell is not None:
+                if ndl_cell["agree"]:
+                    badges += '<span class="ndlok">NDL一致</span>'
+                else:
+                    badges += '<span class="ndlbadge">NDL不一致</span>'
+                    ndl_hint = (
+                        f'<div class="ndlhint">NDLの読み: '
+                        f'<code>{_esc(ndl_cell["text"] or "（なし）")}</code></div>'
+                    )
             suggests = "".join(
                 _render_suggestion(sg) for sg in cell.get("suggestions", [])
             )
+            # 機能1: 入力欄の値を Claude OCR / NDL OCR で切り替えるボタン。
+            # NDLの読みがあり Claude と異なるときだけ出す（同一なら不要）。
+            # Claude 側も出して「NDLにしたが戻したい」を1タップで戻せるように。
+            ndl_text = ndl_cell["text"] if ndl_cell is not None else ""
+            fills = ""
+            if ndl_text and ndl_text != cell["ocr"]:
+                fills = (
+                    f'<div class="fills">'
+                    f'<button type="button" class="fill" '
+                    f'data-val="{_esc(cell["ocr"])}">Claude: '
+                    f'{_esc(cell["ocr"] or "（空）")}</button>'
+                    f'<button type="button" class="fill" '
+                    f'data-val="{_esc(ndl_text)}">NDL: {_esc(ndl_text)}</button>'
+                    f'</div>'
+                )
+            # 閉語彙チップ: 性（牡/牝/騸）のフラグセルに候補ボタン。字形が
+            # 酷似し誤読しやすい牡/牝（CLAUDE.md §3.6）を1タップで直せる。
+            if cell["field"] == "sei" and cell["reasons"]:
+                fills += (
+                    '<div class="fills vocab">'
+                    + "".join(
+                        f'<button type="button" class="fill" data-val="{v}">'
+                        f'{v}</button>' for v in ("牡", "牝", "騸")
+                    )
+                    + '</div>'
+                )
+            # セル単位の「確認済み」チェック（選別レビューの進捗管理）。
+            # フラグ・NDL不一致・提案・エラッタのある「注目セル」にだけ出す。
+            attention = bool(
+                cell["reasons"] or cell.get("suggestions")
+                or (ndl_cell is not None and not ndl_cell["agree"])
+                or cell.get("errata")
+            )
+            reviewed_html = (
+                f'<label class="reviewed"><input type="checkbox" '
+                f'class="reviewed-cb" data-col="{_esc(idx)}" '
+                f'data-field="{_esc(cell["field"])}">'
+                f'確認済み（フラグは誤検知／対応済み）</label>'
+            ) if attention else ""
             img = (
                 f'<img src="{cell["img_uri"]}" alt="{_esc(cell["label"])}">'
                 if cell["img_uri"] else "（画像なし）"
             )
-            # フラグを優先し、フラグが無く提案だけあるセルは淡く強調する
+            # フラグ > NDL不一致 > 辞書提案 の順に強調する
             if cell["reasons"]:
                 rowcls = " flagged"
+            elif ndl_cell is not None and not ndl_cell["agree"]:
+                rowcls = " ndl-dis"
             elif cell.get("suggestions"):
                 rowcls = " suggested"
             else:
@@ -849,9 +1076,12 @@ def render_html(
                 f'<input class="fix" data-col="{_esc(idx)}" '
                 f'data-field="{_esc(cell["field"])}" '
                 f'data-ocr="{_esc(cell["ocr"])}" value="{_esc(cell["ocr"])}">'
+                f'{fills}'
                 f'<div class="badges">{badges}</div>'
+                f'{ndl_hint}'
                 f'{suggests}'
                 f'{errata_html}'
+                f'{reviewed_html}'
                 f'</div></div>'
             )
         # 除外チェックの初期状態は localStorage にしか無い（サーバ／生成側は
@@ -951,13 +1181,18 @@ def build_html(
         sgs = nd.find_suggestions(rows, names, tokens, vocab)
         suggest_index = build_suggestion_index(sgs, rows)
 
-    page_bgr = cv2.imread(str(image_path))
-    if page_bgr is None:
+    spread_bgr = cv2.imread(str(image_path))
+    if spread_bgr is None:
         raise FileNotFoundError(f"画像を読み込めませんでした: {image_path}")
     if page in ("right", "left"):
-        right, left = segment.split_spread(page_bgr)
+        right, left = segment.split_spread(spread_bgr)
         page_bgr = right if page == "right" else left
-    columns = segment.segment_page(page_bgr, header_band_frac=header_band)
+    else:
+        page_bgr = spread_bgr
+    # segment_page 相当を bounds を手元に残す形で行う（NDLの2度読みの
+    # セル割当に列境界・湾曲シフトが要るため。§3.16）
+    bounds = segment.build_column_bounds(page_bgr, header_band_frac=header_band)
+    columns = [segment.crop_column_dewarped(page_bgr, b) for b in bounds]
 
     layout = build_cell_layout()
     # header_band を渡すと、最上段罫線が薄いページ（page09_left型）でも
@@ -966,9 +1201,31 @@ def build_html(
         columns, len(layout), header_band_frac=header_band
     )
 
+    # NDLの2度読み（CLAUDE.md §3.16）。samples/ndl/ にキャッシュがある
+    # ページだけ有効（無ければ None ＝ 表示なし。ネットワークは使わない）
+    ndl_index: dict[tuple[str, str], dict] | None = None
+    if page in ("right", "left"):
+        ndl_cells = ndl.page_cell_texts(
+            image_path, page, bounds, cell_grid,
+            page_w=page_bgr.shape[1], page_h=page_bgr.shape[0],
+            full_w=spread_bgr.shape[1],
+        )
+        if ndl_cells is not None:
+            ndl_index = {}
+            field_of = {j: c["keys"][0] for j, c in enumerate(layout)}
+            for row in rows:
+                idx = str(row.get("column_index", ""))
+                for j, field in field_of.items():
+                    ntext = ndl_cells.get((idx, j), "")
+                    ov = row.get(field, "") or ""
+                    agree = (eval_normalize(ntext, fold_variants=True)
+                             == eval_normalize(ov, fold_variants=True))
+                    ndl_index[(idx, field)] = {"text": ntext, "agree": agree}
+
     data = build_review_data(rows, layout, flag_index, flagged_only=flagged_only,
                              suggest_index=suggest_index,
-                             errata_index=errata_index)
+                             errata_index=errata_index,
+                             ndl_index=ndl_index)
     attach_images(data, columns, cell_grid, layout)
 
     header = list(rows[0].keys()) if rows else ["column_index"]
@@ -978,8 +1235,10 @@ def build_html(
     )
     n_cells = sum(len(c["cells"]) for c in data)
     n_suggest = sum(len(c["suggestions"]) for col in data for c in col["cells"])
+    n_ndl_dis = (sum(1 for e in ndl_index.values() if not e["agree"])
+                 if ndl_index is not None else None)
     stats = {"columns": len(data), "cells": n_cells, "flags": len(flags),
-             "suggestions": n_suggest}
+             "suggestions": n_suggest, "ndl_disagree": n_ndl_dis}
     return html_text, stats
 
 
@@ -1001,8 +1260,11 @@ def run(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html_text, encoding="utf-8")
 
+    ndl_note = (f" / NDL不一致 {stats['ndl_disagree']} 件"
+                if stats.get("ndl_disagree") is not None else "")
     print(f"[review] 列 {stats['columns']} / セル {stats['cells']}"
           f" / フラグ {stats['flags']} 件 / 提案 {stats['suggestions']} 件"
+          f"{ndl_note}"
           f" -> {out_path}（{out_path.stat().st_size / 1e6:.1f} MB）")
     return stats
 

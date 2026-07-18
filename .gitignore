@@ -4,5 +4,7 @@ __pycache__/
 output/
 samples/*.jpg
 samples/*.png
+samples/ndl/*.json
 !samples/.gitkeep
 .env
+.review_token

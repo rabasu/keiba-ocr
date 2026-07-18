@@ -47,6 +47,14 @@ from .prompts import (
 #   の配列規約の遵守が悪化する（字単位分割・要素脱落・空返答）。また thinking
 #   未指定だと adaptive thinking が既定で有効になり max_tokens を食い潰す
 #   （_EXTRA_KW 参照）。
+# sonnet-4-6 への回帰を再検討し、Opus 継続を再確認（2026-07-18）: NDL 2度読み
+#   （§3.16）併用で検知recallは sonnet でも opus でも実測 約99%（すり抜けは各
+#   1件/2ページ、モデル依存でセルが入れ替わるが量は同等）。ただし翻刻の実質誤り
+#   総数は sonnet 72 / opus 45（2ページ）で、opus に替えると人手修正が約25回/2ページ
+#   減る。うち sonnet 固有の系統誤差（牡↔牝8件・長音「丨」化）を opus は出さない。
+#   価格差は約$0.09/ページ（Batch後 $0.05）で、追加修正の手間に対する損益分岐は
+#   時給 約$1.5〜3。品質最優先（§3.15）と合わせて opus 継続。sonnet に戻す条件は
+#   「絶対額の出費そのものを抑えたい」場合のみ。
 MODEL = os.environ.get("KEIBA_OCR_MODEL", "claude-opus-4-8")
 
 # claude-sonnet-5 以降は thinking 未指定だと adaptive thinking が既定で有効になり、

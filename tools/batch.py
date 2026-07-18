@@ -253,7 +253,19 @@ def _ensure_image(koma: int) -> Path:
         time.sleep(FETCH_DELAY_SEC)
         size = fetch_koma(PID, koma, dest)
         print(f"[fetch] コマ {koma} -> {dest.name}（{size / 1024:.0f} KB）")
+    _ensure_ndl(koma)
     return dest
+
+
+def _ensure_ndl(koma: int) -> None:
+    """NDLのOCRテキストをベストエフォートで取得（レビューUIの2度読み表示用。
+    CLAUDE.md §3.16）。失敗してもOCRは止めない: NDL側の欠落・障害は
+    そのページのレビューにNDL表示が出ないだけで、翻刻フローには影響しない。"""
+    from tools import ndl_text  # 遅延import（statusをネットワーク無しで動かす）
+    try:
+        ndl_text.fetch_koma(koma, pid=PID)
+    except Exception as e:  # noqa: BLE001 — 何が起きても本流を止めない
+        print(f"  ! NDLテキスト取得失敗（続行）: koma{koma}: {e}")
 
 
 def _ocr_one_page(entry: dict, page_bgr, redo: bool = False) -> bool:

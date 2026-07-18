@@ -48,6 +48,15 @@ def binarize(gray: np.ndarray, block_size: int = 25, c: int = 10) -> np.ndarray:
 # 「行間2〜3pxの詰め組版」はセル内の行分割（§3.1）と同じ資料の性質。
 COLUMN_LINE_GAP_PX = 20
 
+# 綴じ（ノド）側の影が、たまたま列の格子位置に乗って偽の最内列として検出される
+# ことがある（実測 koma125 左: 画像幅1791 に対し中心 x=1765 の「列」。実体は綴じの
+# 影で、25〜31本の偽罫線を出して行グリッドの合意を壊す。§3.13 の綴じ際偽列と同型）。
+# 端の列で、切り出し窓が画像端をこの px 数より大きくはみ出すものは本文列ではない
+# とみなして落とす。コマ111〜125 の全ページで本物の列のはみ出しは 0px、綴じ影だけ
+# 27.8px と明確に分離することを確認済み（内側の列は原理的にクリップされないので
+# 端の列にのみ適用する）。
+EDGE_CLIP_DROP_PX = 15
+
 
 def _lattice_centers(centers_asc: list[float], tol: float = 6.0) -> list[float]:
     """
@@ -412,6 +421,17 @@ def build_column_bounds(page_bgr: np.ndarray,
     pitch = estimate_pitch(centers)
     half_width = pitch / 2 + margin_px
 
+    # 綴じ側の影の偽列（EDGE_CLIP_DROP_PX 参照）を端から落とす。格子に乗るため
+    # _lattice_centers では除けない。窓が画像端を大きくはみ出す端の列のみが対象で、
+    # 内側の列はクリップされないので本物の列は落ちない。pitch は格子上の偽列を
+    # 除いても median は不変なので再計算不要。
+    def _edge_clip(cx: float) -> float:
+        return max(half_width - cx, (cx + half_width) - (w - 1))
+    while len(centers) > 2 and _edge_clip(centers[0]) > EDGE_CLIP_DROP_PX:
+        centers = centers[1:]
+    while len(centers) > 2 and _edge_clip(centers[-1]) > EDGE_CLIP_DROP_PX:
+        centers = centers[:-1]
+
     # 資料は右から左に読むため、右端の列を index=0 にする
     # （ピッチ推定は昇順のまま行う必要があるため、この位置で反転する）
     centers = centers[::-1]
@@ -739,11 +759,23 @@ def _consensus_template(
         if (len(ys) == expected - 1 and band_y is not None
                 and (not ys or ys[0] > band_y[0])):
             cand = _rescue_top_rules(column_images, band_y[0])
-            if sum(v is not None for v in cand) >= n_cols / 2:
-                y = float(np.median([v for v in cand if v is not None]))
-                ys.append(y)
+            found = [v for v in cand if v is not None]
+            top_y = None
+            if len(found) >= n_cols / 2:
+                top_y = float(np.median(found))
+            elif (len(found) >= 2
+                  and max(found) - min(found) <= RULE_CLUSTER_GAP_PX):
+                # 最上枠が極端に薄く、過半列で検出できないページの救済
+                # （実測 koma125左: per-col 3/14・ドリフト整列プーリングでも
+                # ピーク0.06 と検出限界以下。成功ページは 0.10〜0.29）。上端窓
+                # （見出し帯より上）には本文が無いので、少数でも近接一致した
+                # 候補は本物の最上枠とみなせる（偽陽性になりにくい）。最上枠の
+                # y位置は馬名セルに余白が乗るだけでOCRに影響しない。
+                top_y = float(np.median(found))
+            if top_y is not None:
+                ys.append(top_y)
                 ys.sort()
-                overrides[y] = cand
+                overrides[top_y] = cand
 
         if len(ys) != expected:
             continue

@@ -37,13 +37,18 @@ import datetime
 import html
 import io
 import json
+import os
 import re
 import secrets
+import signal
 import socket
+import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -346,6 +351,8 @@ def cache_key(entry: dict, root: Path) -> tuple:
     - config/validation.yaml のmtime（Layer 2 のフラグが変わる）
     - samples/errata.csv のmtime（エラッタ登録でフラグ免除とプリフィルが
       変わる。保存直後のリロードに最新の登録を反映させるため）
+    - samples/ndl/*.json の最大mtime（NDLの2度読み表示。§3.16。取得後の
+      リロードでバッジが出るようにする）
     """
     csv_m = (root / entry["csv"]).stat().st_mtime_ns
     manual_m = max(
@@ -355,20 +362,28 @@ def cache_key(entry: dict, root: Path) -> tuple:
     rules_m = (root / "config" / "validation.yaml").stat().st_mtime_ns
     errata_path = root / "samples" / "errata.csv"
     errata_m = errata_path.stat().st_mtime_ns if errata_path.exists() else 0
-    return (entry["page_id"], csv_m, manual_m, rules_m, errata_m)
+    ndl_m = max(
+        (p.stat().st_mtime_ns for p in (root / "samples" / "ndl").glob("*.json")),
+        default=0,
+    )
+    return (entry["page_id"], csv_m, manual_m, rules_m, errata_m, ndl_m)
 
 
 class ReviewCache:
     """page_id → (cache_key, html) のメモリキャッシュ（スレッドセーフ）。"""
 
     def __init__(self):
-        self._store: dict[str, tuple[tuple, str]] = {}
+        # キーは (page_id, flagged_only)。選別レビュー（フラグのみ）と全項目
+        # 表示は別のHTMLなので、モードごとに独立してキャッシュする。
+        self._store: dict[tuple[str, bool], tuple[tuple, str]] = {}
         self._lock = threading.Lock()
 
-    def get_or_build(self, entry: dict, root: Path) -> str:
+    def get_or_build(self, entry: dict, root: Path,
+                     flagged_only: bool = True) -> str:
         key = cache_key(entry, root)
+        store_key = (entry["page_id"], flagged_only)
         with self._lock:
-            hit = self._store.get(entry["page_id"])
+            hit = self._store.get(store_key)
             if hit is not None and hit[0] == key:
                 return hit[1]
         # 生成（数秒）はロックの外で行う。同一ページへの同時アクセスで
@@ -376,9 +391,10 @@ class ReviewCache:
         html_text, _stats = review.build_html(
             root / entry["image"], root / entry["csv"],
             page=entry["side"], header_band=batch.HEADER_BAND,
+            flagged_only=flagged_only,
         )
         with self._lock:
-            self._store[entry["page_id"]] = (key, html_text)
+            self._store[store_key] = (key, html_text)
         return html_text
 
 
@@ -400,6 +416,9 @@ class ReviewServer(ThreadingHTTPServer):
     """
 
     daemon_threads = True
+    # 直前のインスタンスが TIME_WAIT でポートを掴んでいても再バインドできる
+    # （生きているプロセスの奪取は _free_port が担当。こちらは残骸対策）。
+    allow_reuse_address = True
 
     def __init__(self, addr, token: str,
                  root: Path | None = None, manifest_loader=None):
@@ -443,18 +462,23 @@ class ReviewHandler(BaseHTTPRequestHandler):
             body = render_index(entries, self.server.token).encode("utf-8")
             self._send(200, body)
         elif action == "review":
-            self._get_review(page_id)
+            # 既定は選別レビュー（フラグ・NDL不一致・提案・エラッタのある
+            # 注目セルのみ）。?all=1 で全項目表示に戻す（HTML側のトグルリンクと対）。
+            q = parse_qs(urlparse(self.path).query)
+            show_all = q.get("all", ["0"])[0] == "1"
+            self._get_review(page_id, flagged_only=not show_all)
         else:  # save への GET は無効（POSTのみ）
             self._send(404, _NOT_FOUND)
 
-    def _get_review(self, page_id: str) -> None:
+    def _get_review(self, page_id: str, flagged_only: bool = True) -> None:
         entries = self.server.manifest_loader()
         entry = batch.find_entry(entries, page_id)
         if entry is None or not entry["ocr_at"]:
             self._send(404, _NOT_FOUND)
             return
         try:
-            html_text = self.server.cache.get_or_build(entry, self.server.root)
+            html_text = self.server.cache.get_or_build(
+                entry, self.server.root, flagged_only=flagged_only)
         except Exception as e:  # noqa: BLE001 — 画像欠落等。サーバは止めない
             msg = (f"<p>レビューHTMLの生成に失敗しました: "
                    f"{type(e).__name__}: {e}</p>")
@@ -509,6 +533,63 @@ def lan_ip() -> str | None:
         return None
 
 
+TOKEN_FILE = ".review_token"
+
+
+def persistent_token() -> str:
+    """トークンをリポジトリ直下の .review_token に永続化する。
+
+    毎起動でランダム生成すると URL が変わりスマホのブックマークが切れる。
+    ファイルに保存して再利用し、無ければ生成して書く（gitignore 済み）。
+    """
+    p = batch.ROOT / TOKEN_FILE
+    if p.exists():
+        tok = p.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    tok = secrets.token_urlsafe(9)
+    p.write_text(tok, encoding="utf-8")
+    return tok
+
+
+def _free_port(port: int) -> None:
+    """port を LISTEN しているプロセス（＝前回の自分のサーバ）を止める。
+
+    毎ウェーブ、確認や手動 kill 無しで `python -m tools.review_server` を
+    打ち直すだけで建て直せるようにするための自己復旧。ポートの占有者だけを
+    狙って止めるので、無関係なプロセスは触らない。
+    """
+    pids: set[str] = set()
+    if sys.platform == "win32":
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
+                             capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if (len(parts) >= 5 and parts[-2].upper() == "LISTENING"
+                    and parts[1].endswith(f":{port}")):
+                pids.add(parts[-1])
+        for pid in pids:
+            subprocess.run(["taskkill", "/PID", pid, "/F"],
+                           capture_output=True)
+    else:
+        try:
+            out = subprocess.run(
+                ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+                capture_output=True, text=True).stdout
+        except FileNotFoundError:
+            return
+        for pid in out.split():
+            pids.add(pid)
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+    if pids:
+        print(f"[server] ポート{port}の既存サーバ(PID {', '.join(sorted(pids))})"
+              "を停止しました", flush=True)
+        time.sleep(0.8)  # ソケットが解放されるまで少し待つ
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="スマホからのOCRレビュー用ローカルHTTPサーバ（Layer 4）")
@@ -516,10 +597,12 @@ def main():
     parser.add_argument("--host", default="0.0.0.0",
                         help="待ち受けアドレス（既定: 全インタフェース）")
     parser.add_argument("--token", default=None,
-                        help="URLパスに埋めるトークン（省略時は自動生成）")
+                        help="URLパスに埋めるトークン"
+                             "（省略時は .review_token を再利用/生成）")
     args = parser.parse_args()
 
-    token = args.token or secrets.token_urlsafe(9)
+    token = args.token or persistent_token()
+    _free_port(args.port)
     server = ReviewServer((args.host, args.port), token)
     port = server.server_address[1]
 
@@ -529,6 +612,7 @@ def main():
     ip = lan_ip()
     if ip:
         print(f"  http://{ip}:{port}/t/{token}/  （LAN / Tailscale から）")
+    sys.stdout.flush()  # バックグラウンド起動でも URL を即表示する
     try:
         server.serve_forever()
     except KeyboardInterrupt:

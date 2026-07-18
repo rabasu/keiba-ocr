@@ -181,6 +181,43 @@ def test_render_html_errata_suitei_prefill():
         in html_text
 
 
+def test_build_review_data_attaches_ndl_and_flagged_only_keeps_disagree():
+    """NDLの2度読み（§3.16）: 不一致セルは flagged_only でも残り、
+    一致セルは落ちる。ndl_index=None（NDL非対応ページ）ではセルの ndl も
+    None になる。"""
+    layout = build_cell_layout()
+    ndl_index = {("1", "uma_mei"): {"text": "イボア", "agree": False},
+                 ("1", "keiro"): {"text": "鹿", "agree": True}}
+    rows = [_fake_row("1")]
+    data = m.build_review_data(rows, layout, {}, ndl_index=ndl_index)
+    by_field = {c["field"]: c for c in data[0]["cells"]}
+    assert by_field["uma_mei"]["ndl"] == {"text": "イボア", "agree": False}
+    assert by_field["keiro"]["ndl"]["agree"] is True
+    data2 = m.build_review_data(rows, layout, {}, flagged_only=True,
+                                ndl_index=ndl_index)
+    assert [c["field"] for c in data2[0]["cells"]] == ["uma_mei"]
+    # NDL非対応ページ
+    data3 = m.build_review_data(rows, layout, {}, ndl_index=None)
+    assert {c["field"]: c for c in data3[0]["cells"]}["uma_mei"]["ndl"] is None
+
+
+def test_render_html_emits_ndl_badges():
+    """不一致セルには紫バッジ+NDLの読み、一致セルには緑マークが出ること。"""
+    layout = build_cell_layout()
+    ndl_index = {("1", "uma_mei"): {"text": "イボア", "agree": False},
+                 ("1", "keiro"): {"text": "鹿", "agree": True}}
+    row = _fake_row("1")
+    data = m.build_review_data([row], layout, {}, ndl_index=ndl_index)
+    for col in data:
+        for c in col["cells"]:
+            c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="ndlbadge"' in html_text
+    assert "NDLの読み" in html_text and "イボア" in html_text
+    assert 'class="ndlok"' in html_text
+    assert 'class="cellrow ndl-dis"' in html_text
+
+
 def test_build_flag_index():
     flags = [{"column_index": 3, "field": "taikou",
               "value": "一、三五、三七", "reasons": ["體高は「一、五三」型のはず"]}]
@@ -497,3 +534,142 @@ def test_manual_base_name():
     assert m.manual_base_name("page02_right_cells.csv") == "page02_right"
     assert m.manual_base_name("page04_right.csv") == "page04_right"
     assert m.manual_base_name("page05_left.csv") == "page05_left"
+
+
+# ---------------------------------------------------------------------------
+# 機能2: コーパス提案の適用に折り返し（／）を反映（reinsert_breaks）
+# ---------------------------------------------------------------------------
+
+def test_reinsert_breaks_basic():
+    """「インタ／ダリオ」に「インタグリオー」を適用すると折り返しが保たれる
+    （辞書の名前は「／」を除いて保持されるため素の候補では折り返しが消える）。"""
+    assert m.reinsert_breaks("インタ／ダリオ", "インタグリオー") == "インタ／グリオー"
+
+
+def test_reinsert_breaks_no_slash():
+    """「／」の無い生値ではそのまま（既存の種別トークン置換に影響しない）。"""
+    assert m.reinsert_breaks("漢洋", "濠洋") == "濠洋"
+
+
+def test_reinsert_breaks_multiple():
+    """複数の「／」も各正規化位置で候補に再挿入される。"""
+    assert m.reinsert_breaks("ア／イ／ウ", "アイウ") == "ア／イ／ウ"
+
+
+def test_reinsert_breaks_out_of_range_offset_dropped():
+    """候補が短く「／」位置が範囲外なら、空セグメントを作らないよう落とす。"""
+    assert m.reinsert_breaks("アルビ／オン", "アル") == "アル"
+
+
+def test_reinsert_breaks_wildcard_counts_one():
+    """"[不明]" は正規化1文字ぶんとして「／」位置を数える。"""
+    assert m.reinsert_breaks("イ[不明]／オン", "イロハオン") == "イロ／ハオン"
+
+
+def test_render_suggestion_reinserts_break():
+    """提案ボタンの data-to（＝入力欄に入る値）に折り返しが入ること。"""
+    sg = {"kind": "name", "ocr_text": "インタダリオ",
+          "raw_ocr": "インタ／ダリオ", "candidates": ["インタグリオー"],
+          "distance": 2, "dict_freq": 3}
+    h = m._render_suggestion(sg)
+    assert 'data-from="インタ／ダリオ"' in h
+    assert 'data-to="インタ／グリオー"' in h
+    assert ">インタ／グリオー</button>" in h   # ボタン表示も適用後の値
+
+
+# ---------------------------------------------------------------------------
+# 機能1: 入力欄の値を Claude OCR / NDL OCR で切り替えるボタン
+# ---------------------------------------------------------------------------
+
+def test_render_html_emits_fill_buttons():
+    """NDLの読みがあり Claude と異なるセルに、Claude/NDL の値差し替えボタンが
+    出ること（NDL値と、戻すための Claude値の両方）。"""
+    layout = build_cell_layout()
+    ndl_index = {("1", "uma_mei"): {"text": "イボア", "agree": False}}
+    row = _fake_row("1", uma_mei="イボル")
+    data = m.build_review_data([row], layout, {}, ndl_index=ndl_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="fill"' in html_text
+    assert 'data-val="イボア"' in html_text      # NDL値
+    assert 'data-val="イボル"' in html_text      # Claude値（戻す用）
+    assert "NDL: イボア" in html_text
+    assert 'button.fill' in html_text            # クリックで入力欄へ入れるJS
+
+
+def test_render_html_no_fill_when_ndl_agrees():
+    """NDLが一致（agree）するセルには値差し替えボタンを出さないこと。"""
+    layout = build_cell_layout()
+    ndl_index = {("1", "keiro"): {"text": "鹿", "agree": True}}
+    row = _fake_row("1", keiro="鹿")
+    data = m.build_review_data([row], layout, {}, ndl_index=ndl_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="fill"' not in html_text
+
+
+def test_render_html_emits_sei_vocab_chips():
+    """性（sei）のフラグセルに 牡/牝/騸 の閉語彙チップが出ること（§3.6）。"""
+    layout = build_cell_layout()
+    flag_index = {("1", "sei"): ["性は 牡／牝／騸 のいずれかのはず"]}
+    row = _fake_row("1", sei="牝?")
+    data = m.build_review_data([row], layout, flag_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="fills vocab"' in html_text
+    assert 'class="fill" data-val="牡">牡</button>' in html_text
+    assert 'data-val="騸"' in html_text
+
+
+def test_render_html_no_sei_chips_without_flag():
+    """フラグの無い性セルには閉語彙チップを出さないこと（選別レビューでは
+    そもそも表示されないが、全項目表示でも出さない）。"""
+    layout = build_cell_layout()
+    row = _fake_row("1", sei="牡")
+    data = m.build_review_data([row], layout, {})
+    for c in data[0]["cells"]:
+        c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="fills vocab"' not in html_text
+
+
+# ---------------------------------------------------------------------------
+# セル単位の「確認済み」（選別レビューの進捗管理）・表示モードトグル
+# ---------------------------------------------------------------------------
+
+def test_render_html_emits_reviewed_checkbox_on_attention_cells():
+    """注目セル（フラグ等）にだけ確認済みチェックが出て、進捗JSが載ること。"""
+    layout = build_cell_layout()
+    flag_index = {("1", "sei"): ["低信頼（? 付き）"]}
+    row = _fake_row("1", sei="牡?")
+    data = m.build_review_data([row], layout, flag_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    # フラグ付きの sei セル1つだけに出る（他セルはフラグ無しで出ない）
+    assert html_text.count('class="reviewed-cb"') == 1
+    assert "確認済み" in html_text
+    assert "__reviewed__::" in html_text     # localStorage キー（PREFIX 配下）
+    assert "function countReviewed()" in html_text
+
+
+def test_render_html_reviewed_not_in_csv_builders():
+    """確認済みはレビューのメタ情報で、修正版CSV・差分CSVには出さないこと。"""
+    html_text, _row, _layout = _render_small()
+    # buildCorrectedCsv / buildDiffCsv は HEADER のフィールドだけを回すので
+    # __reviewed__ を出さない。念のため CSV 構築部に混入していないこと。
+    corrected = html_text.split("function buildCorrectedCsv()")[1] \
+                         .split("function buildDiffCsv()")[0]
+    assert "__reviewed__" not in corrected
+
+
+def test_render_html_emits_mode_toggle():
+    """全項目 ⇔ フラグのみ の表示モードトグルリンクが出ること。"""
+    html_text, _row, _layout = _render_small()
+    assert 'id="mode-toggle"' in html_text
+    assert "全項目表示" in html_text
+    assert "フラグのみ表示" in html_text
+    assert 'searchParams.get("all")' in html_text

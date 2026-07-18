@@ -242,13 +242,23 @@ def _match_name(name: str, names: Counter) -> dict | None:
         return None
     wildcards = name.count(WILDCARD)
     threshold = max(1, len(name) // 4) + wildcards
+    # 候補選別の第2キー = 実文字（非ワイルドカード）の共有数。
+    # [不明] を含む名前（例「函〓〓」）は、〓が任意の字に置換コスト0で合う
+    # ため、辞書が育つほど距離1で合う候補が大量に出る（〓〓が任意2字に合致し
+    # 「函」を1字削るだけで、あらゆる2字名と距離1になる）。頻度だけで選ぶと
+    # 実文字「函」を含まない高頻度の別名（イボア・不詳…）に本来の「函館」が
+    # 埋もれる。実文字の一致を頻度より優先して、復元候補を候補群に残す。
+    real = {c for c in name if c != WILDCARD}
     scored = sorted(
-        (levenshtein(name, cand), -names[cand], cand) for cand in names
+        (levenshtein(name, cand),
+         -sum(ch in cand for ch in real),
+         -names[cand], cand)
+        for cand in names
     )
     if not scored or scored[0][0] > threshold:
         return None
     best = scored[0][0]
-    cands = [c for d, _, c in scored if d == best][:3]
+    cands = [c for d, _s, _f, c in scored if d == best][:3]
     return {
         "kind": "name",
         "ocr_text": name,
