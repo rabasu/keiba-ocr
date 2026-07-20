@@ -211,6 +211,33 @@ def _upscale(img: np.ndarray) -> np.ndarray:
     )
 
 
+def _prepare_cell_request(
+    cell_line_images: list[list[np.ndarray]], ext: str = ".png",
+) -> tuple[str, list[dict], dict[str, int]]:
+    """
+    1列分のセル・行画像から (system_prompt, user_content, expected_counts) を作る。
+    sync（transcribe_column_cells）と batch（transcribe_columns_batch）で共有。
+
+    expected_counts は「項目→送った行画像の枚数」。「／」区切りをモデルに任せると
+    行の途中に余計な／を挿す誤りが頻発したため、値を行画像1枚=1要素の配列で
+    返させ、要素数が送った枚数と一致することを機械検証した上で結合する
+    （§3.1。母ノ父母の whole_cell は「画像1枚→要素1個」で／は文字列内＝この
+    枚数一致検証は 1==1 で通る。§3.5）。
+    """
+    cell_b64 = [
+        [encode_image_b64(_upscale(img), ext) for img in lines]
+        for lines in cell_line_images
+    ]
+    system_prompt = build_cell_system_prompt()
+    content = build_cell_user_content(cell_b64, _media_type(ext))
+    layout = build_cell_layout()
+    expected_counts = {
+        c["keys"][0]: len(lines)
+        for c, lines in zip(layout, cell_line_images)
+    }
+    return system_prompt, content, expected_counts
+
+
 def transcribe_column_cells(
     client: "anthropic.Anthropic",
     cell_line_images: list[list[np.ndarray]],
@@ -227,22 +254,8 @@ def transcribe_column_cells(
     列ごとに独立した単発リクエストである点は transcribe_column と同じ
     （他の列の情報は一切含めない。CLAUDE.md §3.3）。
     """
-    cell_b64 = [
-        [encode_image_b64(_upscale(img), ext) for img in lines]
-        for lines in cell_line_images
-    ]
-    system_prompt = build_cell_system_prompt()
-    content = build_cell_user_content(cell_b64, _media_type(ext))
-
-    # 「／」区切りをモデルに任せると行の途中に余計な／を挿す・末尾に付ける
-    # 誤りが実データで頻発した（例: 「石狩」→「石／狩」）。そこで値を
-    # 行画像1枚=1要素の配列で返させ、要素数が送った行画像の枚数と一致する
-    # ことを機械検証した上で、結合はコード側で行う。
-    layout = build_cell_layout()
-    expected_counts = {
-        c["keys"][0]: len(lines)
-        for c, lines in zip(layout, cell_line_images)
-    }
+    system_prompt, content, expected_counts = _prepare_cell_request(
+        cell_line_images, ext)
 
     last_error = None
     raw_text = ""
@@ -286,6 +299,124 @@ def transcribe_column_cells(
     return ColumnOcrResult(
         column_index=column_index, data={}, raw_response="", error=last_error
     )
+
+
+# ---------------------------------------------------------------------------
+# Message Batches API 版（全トークン50%引き。CLAUDE.md §4-0）
+#
+# §3.3 との両立: バッチ内の各リクエストは独自の system・独自の messages を持つ
+# 完全に独立した呼び出しで、会話履歴は共有されない（1列=1リクエスト）。禁じられて
+# いるのは文脈の共有であって、リクエストのまとめ送信ではない。
+#
+# リトライ（要素数検証→再送）はバッチ内でインラインに回せないので、
+# 「バッチ投入→パース→不一致列だけ次ラウンドで再投入（最終ラウンドは寛容
+# パース）」の複数ラウンド構成にする。要素数=行画像の枚数 の機械検証は
+# 各ラウンドで死守（§3.1。緩めると「／」の保証が崩れる）。結果は順不同で
+# 返るので custom_id で引く（位置で引かない）。
+# ---------------------------------------------------------------------------
+BATCH_POLL_INTERVAL = 15   # 秒。バッチ完了ポーリング間隔
+BATCH_MAX_ROUNDS = 3       # sync の MAX_RETRIES=3 に対応（2ラウンド厳格＋最終寛容）
+
+
+# バッチでは prompt caching を使わない（cache_control を付けない）。理由（実測
+# 2026-07-20、page06右）: バッチは各リクエストを並行処理するため、キャッシュが
+# 冷えた状態で多数の列が同時に system を**書き込み**（1.25倍課金）、キャッシュの
+# 節約が打ち消される。投入前に同期でウォームアップしても改善せず（書き込みが
+# 9→11列に増え悪化）＝Anthropic 公式どおりバッチのキャッシュヒットはベスト
+# エフォート。cache_control を外すと system はキャッシュ無しの通常入力（バッチ
+# 50%引きは効く）になり、1.25倍の重複書き込みが消える分こちらが安い:
+#   sync+cache $0.213/page ＞ batch+cache $0.20 ＞ **batch(キャッシュ無) $0.168**
+# （opus 実測。§3.14/§4-0）。sync 経路は従来どおり cache_control を使う。
+
+
+def transcribe_columns_batch(
+    client: "anthropic.Anthropic",
+    columns: list[tuple[str, list[list[np.ndarray]]]],
+    ext: str = ".png",
+    poll_interval: float = BATCH_POLL_INTERVAL,
+    max_rounds: int = BATCH_MAX_ROUNDS,
+    log=print,
+) -> dict[str, "ColumnOcrResult"]:
+    """
+    複数列（1ページ分〜1ウェーブ分）をまとめて Message Batches API で書き起こす。
+
+    columns: [(custom_id, cell_line_images), ...]。custom_id は列を一意に識別する
+             文字列（英数字・_・- のみ、64字以内）。返り値は {custom_id: 結果}。
+    各列の params は sync 経路と完全に同一（同じ system・同じ messages・同じ
+    _cached_system のキャッシュ設定）。異なるのはまとめ送信するかどうかだけ。
+    """
+    # 列ごとの params と expected_counts を1度だけ作る（再投入で使い回す）
+    prep: dict[str, tuple[dict, dict[str, int]]] = {}
+    for cid, cell_lines in columns:
+        system_prompt, content, expected = _prepare_cell_request(cell_lines, ext)
+        params = {
+            "model": MODEL,
+            "max_tokens": 1024,
+            # cache_control は付けない（上のコメント参照。バッチでは重複書き込みで
+            # 逆に高くつく）。system は素の文字列で渡す＝キャッシュ無しの通常入力。
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": content}],
+            **_EXTRA_KW,
+        }
+        prep[cid] = (params, expected)
+
+    results: dict[str, ColumnOcrResult] = {}
+    pending = [cid for cid, _ in columns]
+    for rnd in range(1, max_rounds + 1):
+        if not pending:
+            break
+        lenient = (rnd == max_rounds)
+        log(f"[batch] ラウンド{rnd}: {len(pending)} 列を投入"
+            f"{'（最終・寛容パース）' if lenient else ''}")
+        batch = client.messages.batches.create(
+            requests=[{"custom_id": cid, "params": prep[cid][0]} for cid in pending]
+        )
+        # 完了までポーリング（バッチは通常1時間以内・最大24時間。§4-0）
+        while True:
+            b = client.messages.batches.retrieve(batch.id)
+            if b.processing_status == "ended":
+                break
+            time.sleep(poll_interval)
+        # 結果を custom_id で回収（順不同で返る）
+        entries = {e.custom_id: e for e in client.messages.batches.results(batch.id)}
+        next_pending: list[str] = []
+        for cid in pending:
+            entry = entries.get(cid)
+            expected = prep[cid][1]
+            if entry is None or entry.result.type != "succeeded":
+                err = (f"batch result {entry.result.type}" if entry
+                       else "batch result missing")
+                if lenient:
+                    results[cid] = ColumnOcrResult(
+                        column_index=-1, data={}, raw_response="", error=err)
+                else:
+                    next_pending.append(cid)
+                continue
+            msg = entry.result.message
+            raw = "".join(bl.text for bl in msg.content if bl.type == "text")
+            try:
+                data, warnings = _parse_cell_json_response(
+                    raw, expected, lenient=lenient)
+            except (json.JSONDecodeError, ValueError) as e:
+                if lenient:
+                    results[cid] = ColumnOcrResult(
+                        column_index=-1, data={}, raw_response=raw,
+                        error=f"{e} | raw: {raw[:120]}")
+                else:
+                    next_pending.append(cid)
+                continue
+            results[cid] = ColumnOcrResult(
+                column_index=-1,
+                data=data,
+                raw_response=raw,
+                input_tokens=msg.usage.input_tokens,
+                output_tokens=msg.usage.output_tokens,
+                cache_write_tokens=msg.usage.cache_creation_input_tokens or 0,
+                cache_read_tokens=msg.usage.cache_read_input_tokens or 0,
+                warnings=warnings or None,
+            )
+        pending = next_pending
+    return results
 
 
 def _parse_cell_json_response(

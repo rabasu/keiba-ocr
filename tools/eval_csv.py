@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.prompts import load_field_schema  # noqa: E402
+from src.normalize import KOGAKI_FOLD as _KOGAKI_FOLD  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
 
 # 優先度の低い項目（参考値として別掲する）
@@ -40,13 +41,26 @@ MANUAL_COLUMNS = [
 
 # 新旧字体・小書き仮名の表記揺れ（原本は旧字体・並字で組まれており、
 # 人手正解データ側も表記が揺れているため、「実質的な読み取り精度」の
-# 測定時はこれらを同一視する）
-_GLYPH_VARIANTS = str.maketrans(
-    "雜縣兒體齡眞廣濱擧內靜"
-    "ァィゥェォッャュョヮ()",
-    "雑県児体齢真広浜挙内静"
-    "アイウエオツヤユヨワ（）",
-)
+# 測定時・NDL2度読みの突き合わせ時（make_review_html の agree 判定）は
+# これらを同一視する）。
+#
+# 旧字体→新字体・小書き→大書きの対応表は config/validation.yaml を
+# **唯一の情報源**とする（コード側と二重管理して drift させないため）:
+#   - 旧字体 fold_variants: validate_csv と共有（検証層も新字体で照合する）
+#   - 小書き kogaki_fold: src/normalize.py（(1)データ更新）と共有（_KOGAKI_FOLD
+#     として import）。検証層は小書きを畳まず global の kogaki_kana ルールで
+#     「誤り」として拾う（(2)では検知、(3)evalでは同一視）。
+# 丸括弧の畳み込みは eval / NDL照合に固有なのでここで足す。
+_PAREN_FOLD = {"(": "（", ")": "）"}
+
+
+def _build_glyph_variants() -> dict:
+    old_forms = (vcsv.load_rules().get("normalize") or {}).get("fold_variants") or {}
+    return str.maketrans({**old_forms, **_KOGAKI_FOLD, **_PAREN_FOLD})
+
+
+# str.maketrans の戻り値（ordinal→置換文字列の dict）。.translate() でそのまま使える。
+_GLYPH_VARIANTS = _build_glyph_variants()
 
 
 def normalize(value: str, fold_variants: bool = False) -> str:

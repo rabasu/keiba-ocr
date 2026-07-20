@@ -60,11 +60,14 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src import segment  # noqa: E402
 from src import ocr  # noqa: E402  拡大・エンコード規則をOCRと共有するため
+from src import normalize as src_normalize  # noqa: E402  NDL側の(1)機械変換
 from src.prompts import build_cell_layout  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
 from tools import ndl_text as ndl  # noqa: E402
 from tools.eval_csv import normalize as eval_normalize  # noqa: E402
 from tools import name_dict as nd  # noqa: E402  Layer 3 の提案をレビューに統合
+from tools import misreadings as mr  # noqa: E402  実観測誤読＋字形表（提案の質）
+from tools import repair as rpr  # noqa: E402  機能3: フラグ解消リペア提案
 from tools.eval_csv import _GLYPH_VARIANTS  # noqa: E402  字体正規化を提案照合と共有
 
 # 行枠のオーバーレイ色（BGR）。読み順（右→左）に 1, 2, ... と循環して使う。
@@ -123,6 +126,34 @@ def build_flag_index(flags: list[dict]) -> dict[tuple[str, str], list[str]]:
     return {
         (str(fl["column_index"]), fl["field"]): fl["reasons"] for fl in flags
     }
+
+
+# 牛耕式スクランブルが起きやすいフィールド（2列セルで NDL が上段の左右2字を
+# 横に融合して返し、改行を失う。CLAUDE.md §3.16）。ユーザー指摘の実例は
+# 登録区分・産地に限られる。ここ以外には敷衍しない（勝手に広げない方針）。
+_BOUSTRO_FIELDS = {"kubun_touroku", "sanchi"}
+
+
+def _is_boustrophedon_scramble(claude: str, ndl: str) -> bool:
+    """NDLが2列セルの改行を失い牛耕式に字を並べ替えた「同内容・順序違い」か。
+
+    条件（実例 page28_right の登録区分・産地で確認、2026-07-20）:
+    - Claude に「／」(改行) があり、NDL に「／」が無い（NDLは上段を横に融合し
+      改行を失っている）。**NDLが改行を検知している(／を持つ)なら独立した読みとして
+      従来どおり比較する**（NDLが正しくClaude誤りの可能性を残す。ユーザー方針）。
+    - 正規化後（／・空白除去・旧字体/小書き/括弧fold）の**文字集合が一致**し、
+      文字列としては異なる（＝順序だけ違う）。NDLの上段融合トークンは分割不能で
+      正しい列順に戻せないため、厳密な牛耕式並びの生成ではなく**文字集合の一致**で
+      検知する（再構成のタイブレイク差に不変。§3.16 の議論）。
+    - 集合が違えば（＝別の誤読）False＝従来どおりフラグ。牛耕式以外に敷衍しない。
+    """
+    if "／" not in claude or "／" in ndl:
+        return False
+    c = eval_normalize(claude, fold_variants=True)
+    n = eval_normalize(ndl, fold_variants=True)
+    if len(c) < 3 or c == n:
+        return False
+    return sorted(c) == sorted(n)
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +289,67 @@ def build_suggestion_index(
     return index
 
 
+def _suggestion_applied_values(
+    value: str, suggestions: list[dict]
+) -> set[str]:
+    """
+    機能2（辞書候補ボタン）を value に適用した結果の集合。機能3のリペア候補が
+    これと同じ値になるなら二重表示になるので、除外集合として使う。
+    ボタンは data-from（raw_ocr）を data-to（reinsert_breaks 済み候補）で
+    1回置換する＝JS側と同じ計算をここで再現する。
+    """
+    out: set[str] = set()
+    for sg in suggestions:
+        raw = sg.get("raw_ocr")
+        if not raw:
+            continue
+        for cand in sg.get("candidates", []):
+            out.add(value.replace(raw, reinsert_breaks(raw, cand), 1))
+    return out
+
+
+def build_repair_index(
+    rows: list[dict],
+    layout: list[dict],
+    flag_index: dict[tuple[str, str], list[str]],
+    rules: dict,
+    vocab: list[str],
+    names=None,
+    tokens=None,
+    conf_pairs: set[tuple[str, str]] | None = None,
+    suggest_index: dict[tuple[str, str], list[dict]] | None = None,
+    ndl_index: dict[tuple[str, str], dict] | None = None,
+) -> dict[tuple[str, str], list[dict]]:
+    """
+    フラグの立ったセルごとに機能3のリペア候補（tools/repair.propose_repairs）を
+    集めて (column_index, field) 引きの辞書にする。フラグの無いセルは対象外。
+
+    NDL値（機能1で一撃なので除外）と、機能2の辞書候補適用結果（二重表示回避）を
+    propose_repairs に渡して重複を抑える。
+    """
+    suggest_index = suggest_index or {}
+    field_of = {j: c["keys"][0] for j, c in enumerate(layout)}
+    index: dict[tuple[str, str], list[dict]] = {}
+    for row in rows:
+        idx = str(row.get("column_index", ""))
+        for field in field_of.values():
+            reasons = flag_index.get((idx, field))
+            if not reasons:
+                continue
+            value = row.get(field, "") or ""
+            ndl_cell = (ndl_index or {}).get((idx, field))
+            ndl_val = ndl_cell["text"] if ndl_cell else ""
+            exclude = _suggestion_applied_values(
+                value, suggest_index.get((idx, field), []))
+            reps = rpr.propose_repairs(
+                field, value, rules, reasons=reasons, ndl_value=ndl_val,
+                names=names, tokens=tokens, vocab=vocab, conf_pairs=conf_pairs,
+                row=row, exclude_values=frozenset(exclude))
+            if reps:
+                index[(idx, field)] = reps
+    return index
+
+
 def build_review_data(
     rows: list[dict],
     layout: list[dict],
@@ -266,18 +358,24 @@ def build_review_data(
     suggest_index: dict[tuple[str, str], list[dict]] | None = None,
     errata_index: dict[tuple[str, str], dict] | None = None,
     ndl_index: dict[tuple[str, str], dict] | None = None,
+    repair_index: dict[tuple[str, str], list[dict]] | None = None,
 ) -> list[dict]:
     """
     CSVの行（現行キー）とフラグ・Layer 3 の提案を、HTML描画用の列ごとの
     構造にまとめる。
 
     cell_pos はセル画像リスト（crop_cells の結果）への添字。
-    --flagged-only ではフラグ付き**または提案付き**のセルだけを残し、
-    どちらも無い列はセクションごと落とす（軽量レビュー用）。提案も
-    レビューすべき箇所なので、フラグと同格で残す。
+    --flagged-only では**フラグ（validation違反）・NDL不一致・エラッタのある
+    セルだけ**を残し、注目セルの無い列はセクションごと落とす（選別レビュー）。
+    **辞書提案「だけ」のセルは残さない**（ユーザー方針 2026-07-19）: 何万頭も
+    いる競走馬の名前は辞書に無いだけで距離1提案が必ず出るため、それをフラグ
+    扱いすると選別の意味が薄れる。Claude と NDL の2度読み（§3.16）で十分な
+    検知recallが出ている。辞書提案は、フラグ／NDL不一致で残ったセルには
+    併記される（全項目表示 ?all=1 では従来どおり提案だけのセルも見える）。
     """
     suggest_index = suggest_index or {}
     errata_index = errata_index or {}
+    repair_index = repair_index or {}
     data = []
     for row in rows:
         idx = str(row.get("column_index", ""))
@@ -286,6 +384,7 @@ def build_review_data(
             field = cell_def["keys"][0]
             reasons = flag_index.get((idx, field), [])
             suggestions = suggest_index.get((idx, field), [])
+            repairs = repair_index.get((idx, field), [])
             errata = errata_index.get((idx, field))
             # NDLの2度読み（§3.16）。ndl_index が None のページは非対応
             # （キャッシュ無し等）なので、セルにも None を入れて表示なしにする
@@ -293,9 +392,11 @@ def build_review_data(
                 if ndl_index is not None else None
             ndl_disagree = ndl_cell is not None and not ndl_cell["agree"]
             # 登録済みエラッタのあるセル・NDL不一致セルは flagged_only でも
-            # 残す（どちらもレビューで見るべき箇所）
-            if flagged_only and not reasons and not suggestions \
-                    and not errata and not ndl_disagree:
+            # 残す（どちらもレビューで見るべき箇所）。辞書提案「だけ」のセルは
+            # 残さない（何万頭の馬名で必ず距離1提案が出るため。Claude と NDL の
+            # 2度読みで十分なrecall。docstring / §6 参照）。提案は、フラグ・
+            # NDL不一致で残ったセルには併記される（下で cell に載る）。
+            if flagged_only and not reasons and not errata and not ndl_disagree:
                 continue
             cells.append({
                 "cell_pos": j,
@@ -305,6 +406,9 @@ def build_review_data(
                 "ocr": row.get(field, "") or "",
                 "reasons": reasons,
                 "suggestions": suggestions,
+                # 機能3: フラグ解消リペア候補（検証層を通る＝フラグを消すもの
+                # だけ。tools/repair.py）。フラグの無いセルには積まれない。
+                "repairs": repairs,
                 # サーバ側（samples/errata.csv）の登録内容。入力欄のプリフィルに
                 # 使う（localStorage の値があればJS側でそちらが勝つ）
                 "errata": ({"corrected": errata.get("corrected", ""),
@@ -399,9 +503,6 @@ _TEMPLATE = """<!DOCTYPE html>
   .ndlok { display: inline-block; font-size: 11px; color: #2e7d32;
            border: 1px solid #bcd8bc; border-radius: 3px; padding: 0 5px;
            margin: 1px 4px 1px 0; }
-  .ndlhint { margin-top: 4px; font-size: 12px; color: #5a4a80;
-             word-break: break-all; }
-  .ndlhint code { background: #f0ecf7; padding: 0 3px; border-radius: 2px; }
   /* Layer 3（血統名辞書）の修正提案。候補ボタンをクリックで入力欄に個別適用 */
   .suggest { margin-top: 5px; font-size: 12px; color: #34506e;
              display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
@@ -435,6 +536,13 @@ _TEMPLATE = """<!DOCTYPE html>
   .fills.vocab button.fill { border-color: #b58; color: #843e6b;
                              font-size: 14px; padding: 2px 12px; }
   .fills.vocab button.fill:hover { background: #843e6b; color: #fff; }
+  /* 機能3: フラグ解消リペアの「推奨」（検証層を通る候補のみ）。最も目立たせる。 */
+  .fills.recommend-row { margin-top: 6px; }
+  .rectag { background: #1b7f2e; color: #fff; border-radius: 3px;
+            padding: 1px 7px; font-size: 11px; font-weight: bold; }
+  button.fill.recommend { border-color: #1b7f2e; background: #e7f6ea;
+                          color: #145a20; font-weight: bold; }
+  button.fill.recommend:hover { background: #1b7f2e; color: #fff; }
   /* セル単位の「確認済み」（選別レビューの進捗管理。フラグが誤検知だった
      と確認した／修正を済ませたセルの印。値には触れず、CSV出力にも出さない
      ＝クライアント側のメタ情報のみ）。 */
@@ -444,6 +552,11 @@ _TEMPLATE = """<!DOCTYPE html>
   label.reviewed input { width: 15px; height: 15px; cursor: pointer; }
   .cellrow.reviewed-done { opacity: .5; }
   #mode-toggle { font-size: 12px; }
+  #next-unreviewed { background: #1b7f2e; color: #fff; border-color: #145a20; }
+  /* 「次の未確認へ」でジャンプしたセルを一時的に強調（見失わないように） */
+  .cellrow.jump-focus { outline: 3px solid #1b7f2e; outline-offset: -2px;
+                        animation: jumpflash 1.6s ease-out; }
+  @keyframes jumpflash { from { background: #d3efd9; } }
   /* エラッタ（確認済みの原本側誤字の登録。CLAUDE.md §3.15）。
      翻刻の入力欄は原本どおりのまま、「正しくは何か」だけを別レイヤー
      （samples/errata.csv）へ送るための欄。翻刻の修正と混ざらないよう、
@@ -502,6 +615,7 @@ _TEMPLATE = """<!DOCTYPE html>
     <h1>__TITLE__</h1>
     <span id="progress"></span>
     <a id="mode-toggle" href="#" style="display:none"></a>
+    <button id="next-unreviewed" type="button" style="display:none">次の未確認 ▶</button>
     <button id="save-server" style="display:none">サーバに保存</button>
     <button id="menu-toggle" type="button" aria-controls="menu"
             aria-expanded="true">メニュー ▼</button>
@@ -871,6 +985,32 @@ for (const cb of document.querySelectorAll("input.reviewed-cb")) {
   });
 }
 
+// 「次の未確認へ」ジャンプ（選別レビューの確認漏れを潰す）。注目セル
+// （reviewed-cb を持つ行）が1つでもあればボタンを出す。押すたびに現在の
+// スクロール位置より下の最初の未確認へ、末尾まで来たら先頭へ循環する。
+const nextBtn = document.getElementById("next-unreviewed");
+function attentionRows() {
+  return Array.from(document.querySelectorAll(".cellrow"))
+    .filter(r => r.querySelector("input.reviewed-cb"));
+}
+if (attentionRows().length) {
+  nextBtn.style.display = "";
+  nextBtn.addEventListener("click", () => {
+    const pending = attentionRows()
+      .filter(r => !r.querySelector("input.reviewed-cb").checked);
+    if (!pending.length) { showToast("すべて確認済みです", true); return; }
+    const y = window.scrollY + 90;   // sticky ヘッダのぶんだけ下げて判定
+    const below = pending.filter(
+      r => r.getBoundingClientRect().top + window.scrollY > y);
+    const target = below.length ? below[0] : pending[0];  // 末尾で先頭へ循環
+    target.scrollIntoView({behavior: "smooth", block: "center"});
+    target.classList.remove("jump-focus");
+    void target.offsetWidth;         // reflow でハイライトのアニメを再発火
+    target.classList.add("jump-focus");
+    setTimeout(() => target.classList.remove("jump-focus"), 1600);
+  });
+}
+
 // 表示モードの切り替え（選別レビュー ⇔ 全項目）。サーバ（http/https）は
 // 既定でフラグ付き等の注目セルだけを出す。?all=1 で全項目に戻せる。
 // file: の事前生成HTMLではトグルしても再生成されないので出さない。
@@ -970,16 +1110,13 @@ def render_html(
             # （独立エンジンとの不一致＝どちらかが誤読の強いシグナル）。
             # 一致は控えめな緑マーク（実測で一致セルの誤り率は約0〜3%）。
             ndl_cell = cell.get("ndl")
-            ndl_hint = ""
             if ndl_cell is not None:
                 if ndl_cell["agree"]:
                     badges += '<span class="ndlok">NDL一致</span>'
                 else:
+                    # NDLの読みは機能1の「NDL: …」切替ボタンで確認・採用できる
+                    # ので、バッジだけ出して本文の併記（旧 ndl_hint）は省く
                     badges += '<span class="ndlbadge">NDL不一致</span>'
-                    ndl_hint = (
-                        f'<div class="ndlhint">NDLの読み: '
-                        f'<code>{_esc(ndl_cell["text"] or "（なし）")}</code></div>'
-                    )
             suggests = "".join(
                 _render_suggestion(sg) for sg in cell.get("suggestions", [])
             )
@@ -1008,6 +1145,25 @@ def render_html(
                         f'{v}</button>' for v in ("牡", "牝", "騸")
                     )
                     + '</div>'
+                )
+            # 機能3: フラグ解消リペアの「推奨」チップ。検証層を通る（＝この
+            # セルのフラグを消す）候補だけが積まれている。辞書（コーパス）で
+            # 裏付けの取れた候補は「辞書一致」を併記する。button.fill 機構で
+            # 値全体を差し替える（手修正扱い。自動修正ではない。§3.4）。
+            repair_html = ""
+            reps = cell.get("repairs") or []
+            if reps:
+                chips = "".join(
+                    f'<button type="button" class="fill recommend" '
+                    f'data-val="{_esc(r["value"])}">'
+                    f'{_esc(r["kind"])}'
+                    f'{"・辞書一致" if r.get("corpus") else ""}: '
+                    f'{_esc(r["value"])}</button>'
+                    for r in reps
+                )
+                repair_html = (
+                    f'<div class="fills recommend-row">'
+                    f'<span class="rectag">推奨</span>{chips}</div>'
                 )
             # セル単位の「確認済み」チェック（選別レビューの進捗管理）。
             # フラグ・NDL不一致・提案・エラッタのある「注目セル」にだけ出す。
@@ -1076,9 +1232,9 @@ def render_html(
                 f'<input class="fix" data-col="{_esc(idx)}" '
                 f'data-field="{_esc(cell["field"])}" '
                 f'data-ocr="{_esc(cell["ocr"])}" value="{_esc(cell["ocr"])}">'
+                f'{repair_html}'
                 f'{fills}'
                 f'<div class="badges">{badges}</div>'
-                f'{ndl_hint}'
                 f'{suggests}'
                 f'{errata_html}'
                 f'{reviewed_html}'
@@ -1174,11 +1330,21 @@ def build_html(
 
     # Layer 3（血統名辞書）の修正提案を samples/*_manual.csv から生成して統合。
     # 正解データが無い等で辞書が空でも提案ゼロで動く（HTML生成は止めない）。
+    # vocab（種類トークンの閉語彙）は rules 由来で常に用意する（機能3の
+    # トークン補完に使う。辞書 names/tokens は正解データ由来なので suggest 時のみ）。
+    vocab = nd.load_breed_vocab(rules)
+    # 実観測誤読＋字形表（提案・NDL品種マージの字形類似の裏付け。§3.15）。
+    # 機能3のリペアでも使うので suggest の有無に依らず用意する。
+    conf_pairs = mr.build_confusable_pairs(rules)
+    names = tokens = None
     suggest_index: dict[tuple[str, str], list[dict]] = {}
     if suggest:
-        vocab = nd.load_breed_vocab(rules)
         names, tokens = nd.build_dictionary(vocab=vocab)
-        sgs = nd.find_suggestions(rows, names, tokens, vocab)
+        # 名前の照合は種牡馬辞書（父馬・母の父）に絞り、実観測誤読＋字形表で
+        # 「あり得る誤読」だけを提案する（§3.10。繁殖牝馬は名寄せしない）。
+        sires = nd.build_sire_dictionary(vocab=vocab)
+        sgs = nd.find_suggestions(rows, sires, tokens, vocab,
+                                  conf_pairs=conf_pairs)
         suggest_index = build_suggestion_index(sgs, rows)
 
     spread_bgr = cv2.imread(str(image_path))
@@ -1216,16 +1382,36 @@ def build_html(
             for row in rows:
                 idx = str(row.get("column_index", ""))
                 for j, field in field_of.items():
-                    ntext = ndl_cells.get((idx, j), "")
+                    # NDL固有の明白な誤読を比較前に機械変換する（§3.16/§3.17）:
+                    # 小書き→大書き（全セル）＋ 縦棒/横棒/ホモグリフのフィールド
+                    # 依存変換。Claude値は参照しないので独立性は保たれる。
+                    ntext = src_normalize.normalize_ndl(
+                        src_normalize.fold_kogaki(ndl_cells.get((idx, j), "")),
+                        field)
                     ov = row.get(field, "") or ""
                     agree = (eval_normalize(ntext, fold_variants=True)
                              == eval_normalize(ov, fold_variants=True))
+                    # 牛耕式スクランブル（NDLが2列の改行を失い字を並べ替えただけ）は
+                    # 誤読ではなく同内容なので、NDL不一致の誤検知を抑制する（§3.16）。
+                    if (not agree and field in _BOUSTRO_FIELDS
+                            and _is_boustrophedon_scramble(ov, ntext)):
+                        agree = True
                     ndl_index[(idx, field)] = {"text": ntext, "agree": agree}
+
+    # 機能3（フラグ解消リペア提案。tools/repair.py）。フラグの立ったセルにだけ
+    # 「validation を通る（＝フラグを消す）候補」を作る。NDLそのまま（機能1）・
+    # 機能2の辞書候補適用結果は除外して二重表示を避ける。
+    repair_index = build_repair_index(
+        rows, layout, flag_index, rules, vocab,
+        names=names, tokens=tokens, conf_pairs=conf_pairs,
+        suggest_index=suggest_index, ndl_index=ndl_index,
+    )
 
     data = build_review_data(rows, layout, flag_index, flagged_only=flagged_only,
                              suggest_index=suggest_index,
                              errata_index=errata_index,
-                             ndl_index=ndl_index)
+                             ndl_index=ndl_index,
+                             repair_index=repair_index)
     attach_images(data, columns, cell_grid, layout)
 
     header = list(rows[0].keys()) if rows else ["column_index"]
@@ -1235,10 +1421,13 @@ def build_html(
     )
     n_cells = sum(len(c["cells"]) for c in data)
     n_suggest = sum(len(c["suggestions"]) for col in data for c in col["cells"])
+    n_repair = sum(len(c.get("repairs") or [])
+                   for col in data for c in col["cells"])
     n_ndl_dis = (sum(1 for e in ndl_index.values() if not e["agree"])
                  if ndl_index is not None else None)
     stats = {"columns": len(data), "cells": n_cells, "flags": len(flags),
-             "suggestions": n_suggest, "ndl_disagree": n_ndl_dis}
+             "suggestions": n_suggest, "repairs": n_repair,
+             "ndl_disagree": n_ndl_dis}
     return html_text, stats
 
 
@@ -1264,6 +1453,7 @@ def run(
                 if stats.get("ndl_disagree") is not None else "")
     print(f"[review] 列 {stats['columns']} / セル {stats['cells']}"
           f" / フラグ {stats['flags']} 件 / 提案 {stats['suggestions']} 件"
+          f" / 推奨 {stats.get('repairs', 0)} 件"
           f"{ndl_note}"
           f" -> {out_path}（{out_path.stat().st_size / 1e6:.1f} MB）")
     return stats

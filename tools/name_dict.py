@@ -229,12 +229,33 @@ def build_dictionary(paths: list[Path] | None = None,
 # 照合・提案（suggest）
 # ---------------------------------------------------------------------------
 
-def _match_name(name: str, names: Counter) -> dict | None:
+def _plausible_cand(name: str, cand: str,
+                    conf_pairs: set[tuple[str, str]] | None) -> bool:
+    """name→cand の置換が「誤読としてあり得るか」（tools/misreadings の
+    実観測誤読＋手作り字形表 conf_pairs で判定）。
+
+    - conf_pairs が None なら常に許可（フィルタ無効＝従来動作）。
+    - 長さが違う（挿入・削除）候補はこのフィルタの対象外＝許可（星旗/波旗の
+      ような1字置換だけを字形で選別する。長音欠落などの挿入削除は別種）。
+    - 〓（[不明]＝判読不能）の位置は誤読でなく欠損なので免除。〓以外の実置換が
+      すべて conf_pairs にあるときだけ「あり得る誤読」とみなす。
+    """
+    if conf_pairs is None or len(name) != len(cand):
+        return True
+    subs = [(a, b) for a, b in zip(name, cand) if a != b and a != WILDCARD]
+    return all((a, b) in conf_pairs for a, b in subs)
+
+
+def _match_name(name: str, names: Counter,
+                conf_pairs: set[tuple[str, str]] | None = None) -> dict | None:
     """
     名前1つを辞書と照合し、修正候補（提案dict）または None を返す。
     完全一致は提案不要。閾値は max(1, len//4) + ワイルドカード数
     （[不明]1つは複数文字に相当しうるため上乗せ。過剰提案よりも
     取りこぼし気味でよい: 提案はレビューの補助であり自動修正はしない）。
+
+    conf_pairs を渡すと、同長1字差の候補を「字形が近い＝あり得る誤読」だけに
+    絞る（星旗/波旗は残し・グリオー/ダリオは直す。ユーザー方針 2026-07-19）。
     """
     if not name or not name.strip(WILDCARD):
         return None  # 全部ワイルドカード（例: "〓〓"）は何にでも合うので無意味
@@ -258,7 +279,11 @@ def _match_name(name: str, names: Counter) -> dict | None:
     if not scored or scored[0][0] > threshold:
         return None
     best = scored[0][0]
-    cands = [c for d, _s, _f, c in scored if d == best][:3]
+    cands = [c for d, _s, _f, c in scored if d == best]
+    # 「あり得る誤読」だけに絞る（字形の遠い別物への寄せを出さない）。
+    cands = [c for c in cands if _plausible_cand(name, c, conf_pairs)][:3]
+    if not cands:
+        return None
     return {
         "kind": "name",
         "ocr_text": name,
@@ -312,9 +337,57 @@ def _match_unknown_token(kind: str, text: str, tokens: Counter) -> dict | None:
     }
 
 
+def _is_sire_field(field: str) -> bool:
+    """種牡馬名が現れうるフィールドか（父馬・母ノ父母）。繁殖牝馬（母馬）は
+    馬名だけでの推定が困難なのでコーパス名寄せの対象にしない（ユーザー方針
+    2026-07-19。§3.10 の「種牡馬に絞れば馬名だけで精度が出る」）。"""
+    return field in ("chichi_uma", "haha_no_fubo")
+
+
+def _is_sire_entry(field: str, entry_index: int) -> bool:
+    """そのエントリが種牡馬か。父馬は全体、母ノ父母は先頭エントリ（＝母の父）が
+    種牡馬で、以降（母の母）は繁殖牝馬。"""
+    if field == "chichi_uma":
+        return True
+    if field == "haha_no_fubo" and entry_index == 0:
+        return True
+    return False
+
+
+def build_sire_dictionary(paths: list[Path] | None = None,
+                          vocab: list[str] | None = None) -> Counter:
+    """種牡馬名（父馬の全エントリ＋母ノ父母の先頭エントリ＝母の父）の頻度辞書。
+    繁殖牝馬名を混ぜない分、馬名だけでの照合精度が上がる。"""
+    vocab = vocab or load_breed_vocab()
+    if paths is None:
+        paths = sorted(SAMPLES_DIR.glob("*_manual.csv"))
+    sires: Counter = Counter()
+    for path in paths:
+        for row in vcsv.load_ocr_csv(path):
+            entries, _ = split_pedigree(row.get("chichi_uma", "") or "", vocab)
+            for _tok, name in entries:
+                if name:
+                    sires[name] += 1
+            entries, _ = split_pedigree(
+                row.get("haha_no_fubo", "") or "", vocab)
+            if entries and entries[0][1]:
+                sires[entries[0][1]] += 1
+    return sires
+
+
 def find_suggestions(rows: list[dict], names: Counter, tokens: Counter,
-                     vocab: list[str]) -> list[dict]:
-    """OCR出力の行リストから修正候補（提案のみ・修正はしない）を集める。"""
+                     vocab: list[str],
+                     conf_pairs: set[tuple[str, str]] | None = None
+                     ) -> list[dict]:
+    """OCR出力の行リストから修正候補（提案のみ・修正はしない）を集める。
+
+    - `names` は種牡馬辞書（build_sire_dictionary）を渡す想定。名前の照合は
+      種牡馬エントリ（父馬・母の父）だけに絞る（繁殖牝馬は提案しない）。
+    - `conf_pairs`（tools/misreadings）を渡すと、名前の距離1提案を「字形が近い＝
+      あり得る誤読」だけに絞る（星旗/波旗は残す）。
+    - トークン（品種）の照合は父母を問わず全フィールドで行う（品種の誤読は
+      名前と違い母集団が閉語彙で限られ、フィールドに依らないため）。
+    """
     suggestions = []
     for row in rows:
         idx = row.get("column_index", "")
@@ -330,17 +403,22 @@ def find_suggestions(rows: list[dict], names: Counter, tokens: Counter,
                     suggestions.append(
                         {"column_index": idx, "field": field, **sugg})
                     # 融合片からトークンを取り除いた残り（=名前）も照合する
+                    # （種牡馬フィールドのみ。母馬の融合名は提案しない）
                     if kind == "fused":
                         resolved_fused.add(text)
-                        rest = text[: -len(sugg["ocr_text"])]
-                        nsugg = _match_name(rest, names)
-                        if nsugg:
-                            suggestions.append(
-                                {"column_index": idx, "field": field, **nsugg})
-            for tok, name in entries:
+                        if _is_sire_field(field):
+                            rest = text[: -len(sugg["ocr_text"])]
+                            nsugg = _match_name(rest, names, conf_pairs)
+                            if nsugg:
+                                suggestions.append(
+                                    {"column_index": idx, "field": field,
+                                     **nsugg})
+            for entry_index, (tok, name) in enumerate(entries):
                 if name in resolved_fused:
                     continue
-                sugg = _match_name(name, names)
+                if not _is_sire_entry(field, entry_index):
+                    continue  # 繁殖牝馬（母馬・母の母）は名寄せしない
+                sugg = _match_name(name, names, conf_pairs)
                 if sugg:
                     suggestions.append(
                         {"column_index": idx, "field": field, **sugg})

@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from tools import name_dict as nd  # noqa: E402
+from tools import misreadings as mr  # noqa: E402
 
 VOCAB = nd.load_breed_vocab()
 
@@ -144,9 +145,12 @@ def test_build_dictionary_from_samples():
 # ---------------------------------------------------------------------------
 
 def _suggest_one(field: str, value: str):
-    names, tokens = nd.build_dictionary()
+    # 本番と同じく、名前は種牡馬辞書＋実観測誤読/字形フィルタで照合する
+    sires = nd.build_sire_dictionary()
+    _names, tokens = nd.build_dictionary()
+    conf = mr.build_confusable_pairs()
     rows = [{"column_index": "0", field: value}]
-    return nd.find_suggestions(rows, names, tokens, VOCAB)
+    return nd.find_suggestions(rows, sires, tokens, VOCAB, conf_pairs=conf)
 
 
 def test_suggest_exact_match_is_silent():
@@ -174,11 +178,36 @@ def test_suggest_token_kanyou_fused():
     assert "濠洋" in token_suggs[0]["suggestion"].split("|")
 
 
-def test_suggest_wildcard_name_recovery():
-    # [不明] を含む名前の復元候補（〓は置換コスト0 + 閾値に個数分上乗せ）
-    suggs = _suggest_one("haha_no_fubo", "サラ、ダルゲチー／内洋、函[不明][不明]")
+def test_suggest_wildcard_name_recovery_sire_side():
+    # 母の父（種牡馬・先頭エントリ）の [不明] は復元候補を出す
+    # （〓は置換コスト0 + 閾値に個数分上乗せ。長さ違いは字形フィルタ免除）
+    suggs = _suggest_one("haha_no_fubo", "内サラ、ダルゲチ[不明][不明]／内洋、函館")
     name_suggs = [s for s in suggs if s["kind"] == "name"]
-    assert any("函館" in s["suggestion"].split("|") for s in name_suggs)
+    assert any("ダルゲチー" in s["suggestion"].split("|") for s in name_suggs)
+
+
+def test_suggest_mare_side_not_offered():
+    # 母の母（繁殖牝馬・2番目以降のエントリ）は名寄せしない（種牡馬に絞る方針）
+    suggs = _suggest_one("haha_no_fubo", "サラ、ダルゲチー／内洋、函[不明][不明]")
+    assert [s for s in suggs if s["kind"] == "name"] == []
+
+
+def test_suggest_haha_uma_field_not_offered():
+    # 母馬（繁殖牝馬）フィールドは名寄せの対象外
+    suggs = _suggest_one("haha_uma", "内洋、函[不明][不明]")
+    assert [s for s in suggs if s["kind"] == "name"] == []
+
+
+def test_match_name_plausibility_filter():
+    """距離1でも字形が遠い置換（波→星）は提案せず、conf_pairs にあれば提案する。
+    conf_pairs=None なら従来どおりフィルタ無効（星旗/波旗の分離＝ユーザー方針）。"""
+    names = Counter({"星旗": 5})
+    conf = {("洋", "祥"), ("祥", "洋")}          # 波↔星 を含まない
+    assert nd._match_name("波旗", names, conf) is None
+    conf2 = conf | {("波", "星"), ("星", "波")}
+    r = nd._match_name("波旗", names, conf2)
+    assert r and "星旗" in r["suggestion"].split("|")
+    assert nd._match_name("波旗", names, None) is not None  # フィルタ無効
 
 
 def test_suggest_no_wildcard_only_match():

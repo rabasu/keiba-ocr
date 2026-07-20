@@ -202,7 +202,9 @@ def test_build_review_data_attaches_ndl_and_flagged_only_keeps_disagree():
 
 
 def test_render_html_emits_ndl_badges():
-    """不一致セルには紫バッジ+NDLの読み、一致セルには緑マークが出ること。"""
+    """不一致セルには紫バッジ、一致セルには緑マークが出ること。NDLの読みは
+    本文に併記せず（機能1の切替ボタンで確認できるため。2026-07-19）、
+    NDL値は fill ボタンの data-val で参照できる。"""
     layout = build_cell_layout()
     ndl_index = {("1", "uma_mei"): {"text": "イボア", "agree": False},
                  ("1", "keiro"): {"text": "鹿", "agree": True}}
@@ -213,9 +215,46 @@ def test_render_html_emits_ndl_badges():
             c["img_uri"] = ""
     html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
     assert 'class="ndlbadge"' in html_text
-    assert "NDLの読み" in html_text and "イボア" in html_text
+    assert "NDLの読み" not in html_text           # 本文併記は廃止
+    assert 'class="ndlhint"' not in html_text
+    assert 'data-val="イボア"' in html_text        # NDL値は切替ボタンで確認
     assert 'class="ndlok"' in html_text
     assert 'class="cellrow ndl-dis"' in html_text
+
+
+def test_render_html_emits_next_unreviewed_button():
+    """未確認セルへ順にジャンプするボタンとそのJSが出ること。"""
+    layout = build_cell_layout()
+    flag_index = {("1", "sei"): ["低信頼（? 付き）"]}
+    row = _fake_row("1", sei="牡?")
+    data = m.build_review_data([row], layout, flag_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'id="next-unreviewed"' in html_text
+    assert "次の未確認" in html_text
+    assert "function attentionRows()" in html_text
+    assert "jump-focus" in html_text
+
+
+def test_is_boustrophedon_scramble():
+    """牛耕式スクランブル（NDLが改行を失い同じ字を並べ替えた）を検知する。
+    実例 page28_right の登録区分・産地。"""
+    # 実例4件（Claude正 / NDL牛耕）: 文字集合一致・順序違い → 検知
+    assert m._is_boustrophedon_scramble("四秋／宮呼", "宮四秋呼")
+    assert m._is_boustrophedon_scramble("十勝／大津村", "大十津村勝")
+    assert m._is_boustrophedon_scramble("岩手縣／盛岡市", "盛岩手岡縣市")
+    assert m._is_boustrophedon_scramble("五春／東呼", "東五春呼")
+    # NDLが改行(／)を検知していれば独立した読み＝抑制しない
+    assert not m._is_boustrophedon_scramble("四秋／宮呼", "四秋／宮呼")
+    assert not m._is_boustrophedon_scramble("四秋／宮呼", "宮呼／四秋")
+    # Claudeに改行が無ければ対象外
+    assert not m._is_boustrophedon_scramble("四秋宮呼", "宮四秋呼")
+    # 文字集合が違う（＝別の誤読）→ 検知しない（従来どおりフラグ）
+    assert not m._is_boustrophedon_scramble("四秋／宮呼", "宮四秋号")
+    # NDLが／を落としただけで順序は同じ（正規化後に一致）→ 通常の agree で処理。
+    # ここは c==n ガードで False（スクランブル扱いにしない）
+    assert not m._is_boustrophedon_scramble("五春／東呼", "五春東呼")
 
 
 def test_build_flag_index():
@@ -285,8 +324,10 @@ def test_build_review_data_attaches_suggestions():
     assert by_field["keiro"]["suggestions"] == []
 
 
-def test_build_review_data_flagged_only_keeps_suggested_cells():
-    """--flagged-only でも、提案付きセルはフラグと同格でレビューに残ること。"""
+def test_build_review_data_flagged_only_drops_suggestion_only_cells():
+    """--flagged-only では辞書提案「だけ」のセルは選別レビューに出さないこと
+    （ユーザー方針 2026-07-19: 何万頭の馬名で距離1提案が必ず出るため、それを
+    フラグ扱いしない。Claude と NDL の2度読みで十分なrecall。§6）。"""
     layout = build_cell_layout()
     row = _fake_row(haha_no_fubo="内サラ、インタグリオー漢洋")
     suggest_index = {("1", "haha_no_fubo"): [{
@@ -295,8 +336,23 @@ def test_build_review_data_flagged_only_keeps_suggested_cells():
     }]}
     data = m.build_review_data([row], layout, {}, flagged_only=True,
                                suggest_index=suggest_index)
-    assert len(data) == 1
+    assert data == []  # フラグ・NDL不一致・エラッタが無ければ提案があっても落ちる
+
+
+def test_build_review_data_flagged_only_keeps_suggestion_on_flagged_cell():
+    """フラグ（や NDL不一致）で残ったセルには、辞書提案が併記されること。"""
+    layout = build_cell_layout()
+    flag_index = {("1", "haha_no_fubo"): ["「種類、名前」の読点がない"]}
+    row = _fake_row(haha_no_fubo="内サラ、インタグリオー漢洋")
+    suggest_index = {("1", "haha_no_fubo"): [{
+        "kind": "token", "ocr_text": "漢洋", "raw_ocr": "漢洋",
+        "candidates": ["濠洋"], "distance": 1, "dict_freq": 31,
+    }]}
+    data = m.build_review_data([row], layout, flag_index, flagged_only=True,
+                               suggest_index=suggest_index)
+    by_field = {c["field"]: c for c in data[0]["cells"]}
     assert [c["field"] for c in data[0]["cells"]] == ["haha_no_fubo"]
+    assert by_field["haha_no_fubo"]["suggestions"][0]["candidates"] == ["濠洋"]
 
 
 def test_render_html_emits_apply_buttons():
@@ -673,3 +729,59 @@ def test_render_html_emits_mode_toggle():
     assert "全項目表示" in html_text
     assert "フラグのみ表示" in html_text
     assert 'searchParams.get("all")' in html_text
+
+
+# ---------------------------------------------------------------------------
+# 機能3: フラグ解消リペアの「推奨」チップ
+# ---------------------------------------------------------------------------
+
+def test_suggestion_applied_values():
+    """機能2の辞書候補を適用した結果集合（機能3の重複除外に使う）。"""
+    sgs = [{"raw_ocr": "漢洋", "candidates": ["濠洋", "内洋"]}]
+    assert m._suggestion_applied_values("内サラ、Ａ漢洋", sgs) == {
+        "内サラ、Ａ濠洋", "内サラ、Ａ内洋"}
+
+
+def test_build_review_data_attaches_repairs():
+    """repair_index の候補が cell に載り、フラグの無いセルは空になること。"""
+    layout = build_cell_layout()
+    repair_index = {("1", "haha_uma"): [
+        {"value": "雑、初花", "kind": "読点補完", "corpus": True, "distance": 1}]}
+    row = _fake_row("1", haha_uma="雑初花")
+    data = m.build_review_data([row], layout, {}, repair_index=repair_index)
+    by_field = {c["field"]: c for c in data[0]["cells"]}
+    assert by_field["haha_uma"]["repairs"][0]["value"] == "雑、初花"
+    assert by_field["keiro"]["repairs"] == []
+
+
+def test_render_html_emits_recommend_chip():
+    """推奨チップ（fill recommend）が値全体差し替えボタンとして出ること。"""
+    layout = build_cell_layout()
+    flag_index = {("1", "haha_uma"): ["「種類、名前」の読点がない"]}
+    repair_index = {("1", "haha_uma"): [
+        {"value": "雑、初花", "kind": "読点補完", "corpus": True, "distance": 1}]}
+    row = _fake_row("1", haha_uma="雑初花")
+    data = m.build_review_data([row], layout, flag_index,
+                               repair_index=repair_index)
+    for c in data[0]["cells"]:
+        c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="fill recommend"' in html_text
+    assert 'data-val="雑、初花"' in html_text
+    assert "推奨" in html_text
+    assert "読点補完・辞書一致: 雑、初花" in html_text     # corpus裏付けの併記
+
+
+def test_build_repair_index_only_flagged_cells():
+    """build_repair_index はフラグセルにのみリペアを積むこと（実 rules）。"""
+    layout = build_cell_layout()
+    rules = m.vcsv.load_rules()
+    vocab = m.nd.load_breed_vocab(rules)
+    rows = [_fake_row("1", haha_uma="雑初花"),
+            _fake_row("2", haha_uma="内サラ、初菊")]
+    flags = m.vcsv.validate_rows(rows, rules)
+    flag_index = m.build_flag_index(flags)
+    idx = m.build_repair_index(rows, layout, flag_index, rules, vocab)
+    assert idx[("1", "haha_uma")][0]["value"] == "雑、初花"
+    # col2 の haha_uma は正当（読点あり・閉語彙）なのでリペア対象外
+    assert ("2", "haha_uma") not in idx

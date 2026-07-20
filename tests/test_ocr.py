@@ -15,7 +15,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import json
 
 from src.ocr import _parse_cell_json_response
-from src.prompts import build_cell_system_prompt, load_field_schema
+from src.prompts import (
+    build_cell_layout,
+    build_cell_system_prompt,
+    build_cell_user_content,
+    load_field_schema,
+)
 
 # セル方式の system をキャッシュに載せるための文字数の下限。
 # 実測(2026-07-16): 2,861文字 = 2,394 tokens（0.837 tokens/文字）。
@@ -95,6 +100,43 @@ def test_parse_cell_empty_cell_returns_empty_string():
     text = _full_response({})
     data, _ = _parse_cell_json_response(text, _counts({}))
     assert all(v == "" for v in data.values())
+
+
+def test_haha_no_fubo_is_whole_cell():
+    """母ノ父母だけが whole_cell（行分割せずセル全体1枚で渡す）。合流問題の
+    対策（fields.yaml の whole_cell / CLAUDE.md §3.5）。他項目は行分割のまま。"""
+    layout = build_cell_layout()
+    whole = [c["keys"][0] for c in layout if c.get("whole_cell")]
+    assert whole == ["haha_no_fubo"], whole
+
+
+def test_whole_cell_field_labeled_and_kept_as_one_element():
+    """whole_cell 項目はラベルに「セル全体」を明記し（system の特別扱いと対応）、
+    パースは「画像1枚→要素1個（内部に／）」を機械検証 1==1 のまま通す。
+    ／の位置・数はこの項目だけモデル任せ（機械保証しない）。"""
+    layout = build_cell_layout()
+    hnf = next(i for i, c in enumerate(layout) if c.get("whole_cell"))
+    # user content: whole_cell セルは 1 画像 + 「（セル全体）」ラベル
+    b64 = [["img"] if i == hnf else [] for i in range(len(layout))]
+    content = build_cell_user_content(b64, "image/png")
+    labels = [b["text"] for b in content if b["type"] == "text"]
+    assert any("母ノ父母（セル全体）" in t for t in labels), labels
+    n_imgs = sum(1 for b in content if b["type"] == "image")
+    assert n_imgs == 1, "whole_cell は行分割せず画像1枚のはず"
+    # パース: 1画像=要素1個。物理行の／は文字列内に保持される（要素数不一致に
+    # ならない）。空セルは空配列。
+    text = _full_response({"haha_no_fubo": ["サラ、ダイヤモンド／ウエデイング／内洋、初音"]})
+    data, warnings = _parse_cell_json_response(text, _counts({"haha_no_fubo": 1}))
+    assert data["haha_no_fubo"] == "サラ、ダイヤモンド／ウエデイング／内洋、初音"
+    assert not warnings
+
+
+def test_whole_cell_special_section_in_system_prompt():
+    """whole_cell の特別扱いの説明が system に載っている（無いとモデルが
+    行分割済みと勘違いして／を入れない）。"""
+    sp = build_cell_system_prompt()
+    assert "欄の読み方（この欄だけ特別）" in sp
+    assert "セル全体" in sp
 
 
 def test_cell_system_prompt_stays_cacheable():

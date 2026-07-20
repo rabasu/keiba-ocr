@@ -23,7 +23,7 @@ from pathlib import Path
 import anthropic
 import cv2
 
-from . import segment, ocr
+from . import segment, ocr, normalize
 from .env import load_env
 from .prompts import build_cell_layout, load_field_schema
 
@@ -36,6 +36,7 @@ def run(
     header_band: tuple[float, float] = (0.09, 0.15),
     mode: str = "cells",
     skip_columns: set[int] | None = None,
+    use_batch: bool = True,
 ) -> None:
     load_env()
     skip_columns = skip_columns or set()
@@ -79,25 +80,52 @@ def run(
     client = anthropic.Anthropic()  # .env または ANTHROPIC_API_KEY 環境変数
     field_keys = [f["key"] for f in load_field_schema()]
 
-    rows = []
     total_in, total_out = 0, 0
     total_cache_write, total_cache_read = 0, 0
     n_ocr_calls = 0
-    for i, col_img in enumerate(columns):
-        if i in skip_columns:
-            print(f"[ocr] 列 {i} はスキップ指定のため飛ばします")
-            continue
-        print(f"[ocr] 列 {i} を処理中...")
-        if mode == "cells":
-            cells = segment.crop_cells(col_img, cell_grid[i])
-            layout = build_cell_layout()
-            cell_lines = [
-                segment.split_cell_lines(c, max_lines=cl["max_lines"])
-                for c, cl in zip(cells, layout)
-            ]
-            result = ocr.transcribe_column_cells(client, cell_lines, column_index=i)
+
+    active = [i for i in range(len(columns)) if i not in skip_columns]
+    for i in sorted(s for s in skip_columns if s < len(columns)):
+        print(f"[ocr] 列 {i} はスキップ指定のため飛ばします")
+
+    # OCR: 結果を列番号で引けるようにまとめて取得（batch は順不同で返るため）。
+    # §3.3（列1つ=独立リクエスト・履歴なし）は sync/batch とも維持している。
+    results_by_i: dict[int, ocr.ColumnOcrResult] = {}
+    if mode == "cells":
+        layout = build_cell_layout()
+        col_lines: dict[int, list] = {}
+        for i in active:
+            cells = segment.crop_cells(columns[i], cell_grid[i])
+            cell_lines = []
+            for c, cl in zip(cells, layout):
+                lines = segment.split_cell_lines(c, max_lines=cl["max_lines"])
+                if cl.get("whole_cell"):
+                    # 母ノ父母だけは行分割せずセル全体1枚を渡す（合流問題対策。
+                    # fields.yaml の whole_cell / §3.5）。空セル（行帯なし）は
+                    # 従来どおり空リスト、非空ならセル全体1枚（／はモデルが入れる）。
+                    cell_lines.append([c] if lines else [])
+                else:
+                    cell_lines.append(lines)
+            col_lines[i] = cell_lines
+        if use_batch:
+            print(f"[ocr] {len(active)} 列を Message Batches API に投入します"
+                  "（全トークン50%引き・完了までポーリング。§4-0）...")
+            batch_res = ocr.transcribe_columns_batch(
+                client, [(f"col-{i}", col_lines[i]) for i in active])
+            results_by_i = {i: batch_res[f"col-{i}"] for i in active}
         else:
-            result = ocr.transcribe_column(client, col_img, column_index=i)
+            for i in active:
+                print(f"[ocr] 列 {i} を処理中...")
+                results_by_i[i] = ocr.transcribe_column_cells(
+                    client, col_lines[i], column_index=i)
+    else:
+        for i in active:
+            print(f"[ocr] 列 {i} を処理中...")
+            results_by_i[i] = ocr.transcribe_column(client, columns[i], column_index=i)
+
+    rows = []
+    for i in active:
+        result = results_by_i[i]
         if result.error:
             print(f"  ! 列 {i} でエラー: {result.error}")
             rows.append({"column_index": i, "error": result.error})
@@ -108,12 +136,15 @@ def run(
         total_cache_read += result.cache_read_tokens
         n_ocr_calls += 1
         print(
-            f"  列 {i}: {result.latency_sec:.1f}s, "
-            f"in={result.input_tokens} out={result.output_tokens} "
+            f"  列 {i}: in={result.input_tokens} out={result.output_tokens} "
             f"cache(w/r)={result.cache_write_tokens}/{result.cache_read_tokens} tokens"
         )
 
-        row = {"column_index": i, **{k: result.data.get(k, "") for k in field_keys}}
+        # 小書きカナ→大書きの (1) データ更新正規化（原本に無い字種で大書きと
+        # 1:1・100%誤り。§3.12 / src/normalize.py）。翻刻に残さず出力段で潰す。
+        row = {"column_index": i,
+               **{k: normalize.fold_kogaki(result.data.get(k, ""))
+                  for k in field_keys}}
         low_conf = [k for k, v in row.items() if isinstance(v, str) and v.endswith("?")]
         if low_conf:
             print(f"  ! 列 {i}: 信頼度が低い項目 -> {low_conf}")
@@ -143,7 +174,10 @@ def run(
     if ocr.MODEL not in _prices:
         print(f"  ! 未知のモデル {ocr.MODEL}: コスト表示は opus-4-8 単価で概算")
     price_in, price_out = _prices.get(ocr.MODEL, (5.0, 25.0))
-    cost_usd = (
+    # Message Batches API は全トークン50%引き（§4-0）。キャッシュの単価倍率
+    # （write 1.25倍・read 0.1倍）と乗算で効くので、通常計算に 0.5 を掛ける。
+    batch_factor = 0.5 if use_batch else 1.0
+    cost_usd = batch_factor * (
         total_in * price_in / 1e6
         + total_cache_write * price_in * 1.25 / 1e6
         + total_cache_read * price_in * 0.1 / 1e6
@@ -151,7 +185,8 @@ def run(
     )
     print(
         f"[usage] input={total_in} cache_write={total_cache_write} "
-        f"cache_read={total_cache_read} output={total_out} tokens, 約 ${cost_usd:.4f}"
+        f"cache_read={total_cache_read} output={total_out} tokens, "
+        f"約 ${cost_usd:.4f}{'（batch 50%引き適用）' if use_batch else ''}"
     )
     if mode == "cells" and n_ocr_calls >= 2 and not total_cache_read:
         # system は全列で同一なので、2列以上OCRしたなら cache_read は必ず
@@ -162,11 +197,16 @@ def run(
         # 不発になったときは **write も read も両方0** になるため、
         # 「write があるのに read がない」という条件では検知できない。
         # 課金だけが約1.9倍に戻り出力は変わらないので、他に兆候はない。
-        print(
-            "[warn] prompt caching が効いていません（cache_read=0）。"
-            "system が最小長2048トークンを割った可能性があります。"
-            "src/ocr.py の _cached_system を参照してください。"
-        )
+        #
+        # batch は意図的に prompt caching を使わない（並行処理で重複書き込みに
+        # なり逆に高くつくため cache_control を外している。ocr.transcribe_columns_batch
+        # のコメント参照）。よって cache_read=0 は正常＝警告は sync 経路に限定する。
+        if not use_batch:
+            print(
+                "[warn] prompt caching が効いていません（cache_read=0）。"
+                "system が最小長2048トークンを割った可能性があります。"
+                "src/ocr.py の _cached_system を参照してください。"
+            )
     print(f"[done] {out_csv} に書き出しました")
 
 
@@ -194,12 +234,18 @@ def main():
         "--skip-columns", type=str, default="",
         help="APIに送らない列番号（カンマ区切り。例: 凡例列を飛ばすなら 0）",
     )
+    parser.add_argument(
+        "--no-batch", action="store_true",
+        help="Message Batches API を使わず列ごとの同期呼び出しにする"
+             "（既定は batch=全トークン50%%引き。cells モードのみ有効）",
+    )
     args = parser.parse_args()
     band = tuple(float(v) for v in args.header_band.split(","))
     skips = {int(v) for v in args.skip_columns.split(",") if v.strip() != ""}
     run(
         args.image, args.out, args.save_columns,
         page=args.page, header_band=band, mode=args.mode, skip_columns=skips,
+        use_batch=not args.no_batch,
     )
 
 

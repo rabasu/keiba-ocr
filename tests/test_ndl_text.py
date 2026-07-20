@@ -105,6 +105,51 @@ def test_assign_cells_applies_page_offset():
 
 
 # ---------------------------------------------------------------------------
+# _split_row_by_cells: セル境界をまたいだNDL行の按分分割（CLAUDE.md §3.16）
+# ---------------------------------------------------------------------------
+
+def test_split_row_within_one_cell_returns_original():
+    """1セル内に収まる行は分割せず、元の行オブジェクトをそのまま返す。"""
+    g = [0, 100, 200, 300]
+    ln = _line("アイ", 0, 110, 40, 150)
+    out = nt._split_row_by_cells(ln, g)
+    assert len(out) == 1
+    assert out[0][0] == 1 and out[0][1] is ln
+
+
+def test_split_row_straddling_two_cells_apportions_text():
+    """境界をまたぐ行はテキストを高さ按分で分割する（実例: 登録区分の
+    「春」＋父馬の「サラ、」が `内` 欠落で「春サラ、」と縦連結された形）。"""
+    g = [0, 100, 200]
+    ln = _line("春サラ、", 0, 90, 40, 130)  # total=40, 境界100, 4文字
+    out = nt._split_row_by_cells(ln, g)
+    # cell0 上端まで: round((100-90)/40*4)=1 → 「春」、残り「サラ、」→cell1
+    assert [(j, l["contenttext"]) for j, l in out] == [(0, "春"), (1, "サラ、")]
+    # 分割後のbboxは各セル区間にクリップされる
+    assert out[0][1]["ymax"] == 100 and out[1][1]["ymin"] == 100
+
+
+def test_split_row_slight_overhang_not_split():
+    """境界をわずかに越えただけ（按分で0文字）の行は分割せず主セルへ。"""
+    g = [0, 100, 200]
+    ln = _line("アイウエ", 0, 96, 40, 140)  # 上に4pxだけ食い込む
+    out = nt._split_row_by_cells(ln, g)
+    assert len(out) == 1
+    assert out[0][0] == 1 and out[0][1]["contenttext"] == "アイウエ"
+
+
+def test_assign_cells_splits_straddling_row():
+    """assign_cells 経由でも、またぎ行がセルごとに分割されること。"""
+    bounds = [_bounds(0, 300)]
+    grid = [[0, 100, 200, 300]]
+    lines = [_line("春サラネ", 290, 70, 310, 130)]  # total60, 境界100が中点
+    cells = nt.assign_cells(lines, bounds, grid,
+                            page_offset_x=0, page_w=400, page_h=300)
+    assert cells[(0, 0)][0]["contenttext"] == "春サ"
+    assert cells[(0, 1)][0]["contenttext"] == "ラネ"
+
+
+# ---------------------------------------------------------------------------
 # 画像ファイル名の解釈
 # ---------------------------------------------------------------------------
 

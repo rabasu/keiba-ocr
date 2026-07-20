@@ -153,6 +153,57 @@ def _column_center_at(bounds, y: float, page_h: int) -> float:
     return bounds.center_x + float(np.polyval(coeffs, y))
 
 
+def _split_row_by_cells(ln: dict, g: list[int]) -> list[tuple[int, dict]]:
+    """1つのNDL行を、bboxがまたぐセル区間ごとの擬似行に分割する。
+
+    NDLは行単位のbboxしか持たない（文字単位が無い）ため、縦書きの列内で
+    **セル境界をまたいで縦連結された行**（実例: 登録区分の「春」と父馬の
+    「サラ、」が `内` 欠落で「春サラ、」と1行になる。CLAUDE.md §3.16）は、
+    そのままだと中心1点で片方のセルに丸ごと落ち、文字が隣のセルへ流出する。
+
+    対処: 行bbox [ymin, ymax] を各セル区間 [g[j], g[j+1]] との重なりに
+    切り、テキストを重なりの高さ比で按分して各セルへ配る（縦書きなので
+    contenttext は上→下順とみなす）。またがない行（区間が1つ）は元の行を
+    そのまま1要素で返す。丸め按分で文字数0になったセグメントは捨てる
+    （境界をわずかに越えただけの行が誤って分割されない安全弁）。
+
+    返り値: [(cell_index, line_dict), ...]。割り当て先が無ければ空。
+    """
+    ymin, ymax = ln["ymin"], ln["ymax"]
+    total = ymax - ymin
+    segs = []
+    for j in range(len(g) - 1):
+        y0 = max(ymin, g[j])
+        y1 = min(ymax, g[j + 1])
+        if y1 > y0:
+            segs.append((j, y0, y1))
+    if len(segs) <= 1:
+        return [(segs[0][0], ln)] if segs else []
+    if total <= 0:
+        return [(segs[0][0], ln)]
+
+    text = ln["contenttext"]
+    n = len(text)
+    out: list[tuple[int, dict]] = []
+    pos = 0
+    for k, (j, y0, y1) in enumerate(segs):
+        if k == len(segs) - 1:
+            take = n - pos
+        else:
+            # このセグメント下端（y1）までに入る累積文字数で切る
+            cut = round((y1 - ymin) / total * n)
+            take = max(0, cut - pos)
+        seg_text = text[pos:pos + take]
+        pos += take
+        if not seg_text:
+            continue
+        pl = dict(ln)
+        pl["ymin"], pl["ymax"] = y0, y1
+        pl["contenttext"] = seg_text
+        out.append((j, pl))
+    return out
+
+
 def assign_cells(
     lines: list[dict],
     bounds_list,
@@ -165,8 +216,10 @@ def assign_cells(
     """NDL行を (列index, セルindex) に割り当てる。
 
     行の中心座標をページ座標に直し、湾曲シフトを考慮した最近傍の列
-    （half_width+margin 以内）→ その列の行グリッドのセルに落とす。
-    どこにも入らない行（ページ外・欄外・余白のノイズ）は捨てる。
+    （half_width+margin 以内）を決める。列は縦書き列内の話なのでまたがない
+    が、**セル（項目）はまたぐ**ことがあるため、行bboxをセル境界で分割して
+    テキストを按分する（_split_row_by_cells）。どこにも入らない行
+    （ページ外・欄外・余白のノイズ）は捨てる。
     """
     cells: dict[tuple[int, int], list[dict]] = {}
     for ln in lines:
@@ -181,11 +234,11 @@ def assign_cells(
                 best, best_d = b, d
         if best is None or best_d > best.half_width + margin_px:
             continue
-        g = grid[best.index]
-        for j in range(len(g) - 1):
-            if g[j] <= ly < g[j + 1]:
-                cells.setdefault((best.index, j), []).append(ln)
-                break
+        # 列内でページ座標に直した行を、セル境界で分割して割り当てる。
+        # 分割の按分はページ座標のyで行うので、ここでは元のyのまま渡す
+        # （grid もページ座標）。offset は x にしか効かない。
+        for j, pl in _split_row_by_cells(ln, grid[best.index]):
+            cells.setdefault((best.index, j), []).append(pl)
     return cells
 
 
