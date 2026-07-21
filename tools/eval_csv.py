@@ -141,7 +141,9 @@ def main():
         sys.exit(2)
     ocr_path, manual_path = Path(sys.argv[1]), Path(sys.argv[2])
 
-    field_keys = [f["key"] for f in load_field_schema()]
+    # データセット除外欄（体高・特徴など）は eval 対象外（fields.yaml の exclude。
+    # OCRが空・manual に値が残るので測ると 0% になるだけ＝評価に意味がない）
+    field_keys = [f["key"] for f in load_field_schema() if not f.get("exclude")]
     ocr_rows = load_ocr_csv(ocr_path)
     manual_rows = load_manual_csv(manual_path, field_keys)
     suitei = suitei_cells(vcsv.page_id_from_csv_name(manual_path.name))

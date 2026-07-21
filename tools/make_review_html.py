@@ -156,6 +156,58 @@ def _is_boustrophedon_scramble(claude: str, ndl: str) -> bool:
     return sorted(c) == sorted(n)
 
 
+def _is_ndl_breed_only_misread(
+    claude: str, ndl: str, breed_vocab: set[str]
+) -> bool:
+    """血統欄で、Claude と NDL の相違が「NDL側の語彙外の種類トークン」だけに
+    限られるか（＝Claude は妥当な品種を読めており、NDL だけが品種を誤読）。
+
+    種類表記は閉語彙（breed_prefix_vocab）なので、Claude のトークンが語彙内で
+    NDL のトークンが語彙外なら、NDL の読みは意味のない誤読（例 廿つ・すっゝ）で
+    第二の読みとして無価値＝NDL不一致を抑制してよい（ユーザー方針 2026-07-20）。
+    値は書き換えない（レビューでの表示抑制のみ。§3.4）。呼び出し側で血統欄に
+    限定する（`src_normalize._BREED_FIELDS`）。
+
+    抑制の条件（1つでも外れれば False＝従来どおり不一致フラグ）:
+    - 物理行（／）の数が一致（構造が違えば要レビュー）。
+    - 各セグメントの**名前部**（最初の「、」より後）が一致（名前の食い違いは
+      本物の不一致）。「、」の有無もセグメント間で一致。
+    - 種類部が違うセグメントは、Claude∈語彙 かつ NDL∉語彙 のときだけ許す
+      （NDLも別の語彙内品種なら本物の不一致＝要レビュー）。
+    - 少なくとも1セグメントで「NDLだけ語彙外」の相違が起きている
+      （全一致は agree 側で既に処理済み）。
+    """
+    cs = claude.split("／")
+    ns = ndl.split("／")
+    if len(cs) != len(ns) or not cs:
+        return False
+    saw_ndl_garbage = False
+    for cseg, nseg in zip(cs, ns):
+        c_has = "、" in cseg
+        n_has = "、" in nseg
+        if c_has != n_has:
+            return False
+        if not c_has:  # 種類なしの純名セグメント: 完全一致を要求
+            if (eval_normalize(cseg, fold_variants=True)
+                    != eval_normalize(nseg, fold_variants=True)):
+                return False
+            continue
+        cb, cn = cseg.split("、", 1)
+        nb, nn = nseg.split("、", 1)
+        if (eval_normalize(cn, fold_variants=True)
+                != eval_normalize(nn, fold_variants=True)):
+            return False  # 名前が違う＝本物の不一致
+        cbn = eval_normalize(cb, fold_variants=True)
+        nbn = eval_normalize(nb, fold_variants=True)
+        if cbn == nbn:
+            continue  # この記載の種類は一致
+        if cbn in breed_vocab and nbn not in breed_vocab:
+            saw_ndl_garbage = True
+            continue  # Claude が妥当・NDL が語彙外の誤読
+        return False  # 両方語彙内（別品種）等は要レビュー
+    return saw_ndl_garbage
+
+
 # ---------------------------------------------------------------------------
 # Layer 3（血統名辞書）の提案をレビューに統合するための解決
 # ---------------------------------------------------------------------------
@@ -382,6 +434,10 @@ def build_review_data(
         cells = []
         for j, cell_def in enumerate(layout):
             field = cell_def["keys"][0]
+            # データセット除外欄（体高・特徴など）はレビューに出さない
+            # （fields.yaml の exclude。NDL不一致でも注目セルにしない）
+            if cell_def.get("exclude"):
+                continue
             reasons = flag_index.get((idx, field), [])
             suggestions = suggest_index.get((idx, field), [])
             repairs = repair_index.get((idx, field), [])
@@ -1333,6 +1389,12 @@ def build_html(
     # vocab（種類トークンの閉語彙）は rules 由来で常に用意する（機能3の
     # トークン補完に使う。辞書 names/tokens は正解データ由来なので suggest 時のみ）。
     vocab = nd.load_breed_vocab(rules)
+    # 種類トークン閉語彙の集合（NDL不一致抑制の判定用。eval_normalize と同じ
+    # 正規化で作り、セグメントのトークンと同じ土俵で照合する）。
+    breed_vocab = {
+        eval_normalize(t, fold_variants=True)
+        for t in rules["fields"]["chichi_uma"]["breed_prefix_vocab"]
+    }
     # 実観測誤読＋字形表（提案・NDL品種マージの字形類似の裏付け。§3.15）。
     # 機能3のリペアでも使うので suggest の有無に依らず用意する。
     conf_pairs = mr.build_confusable_pairs(rules)
@@ -1378,15 +1440,20 @@ def build_html(
         )
         if ndl_cells is not None:
             ndl_index = {}
-            field_of = {j: c["keys"][0] for j, c in enumerate(layout)}
+            # データセット除外欄はNDL照合もしない（fields.yaml の exclude）
+            field_of = {j: c["keys"][0] for j, c in enumerate(layout)
+                        if not c.get("exclude")}
             for row in rows:
                 idx = str(row.get("column_index", ""))
                 for j, field in field_of.items():
                     # NDL固有の明白な誤読を比較前に機械変換する（§3.16/§3.17）:
                     # 小書き→大書き（全セル）＋ 縦棒/横棒/ホモグリフのフィールド
-                    # 依存変換。Claude値は参照しないので独立性は保たれる。
-                    ntext = src_normalize.normalize_ndl(
-                        src_normalize.fold_kogaki(ndl_cells.get((idx, j), "")),
+                    # 依存変換 ＋ 種類トークンの閉語彙スナップ（内祥→内洋等）。
+                    # Claude値は参照しないので独立性は保たれる。
+                    ntext = src_normalize.snap_breed_prefix(
+                        src_normalize.normalize_ndl(
+                            src_normalize.fold_kogaki(ndl_cells.get((idx, j), "")),
+                            field),
                         field)
                     ov = row.get(field, "") or ""
                     agree = (eval_normalize(ntext, fold_variants=True)
@@ -1395,6 +1462,13 @@ def build_html(
                     # 誤読ではなく同内容なので、NDL不一致の誤検知を抑制する（§3.16）。
                     if (not agree and field in _BOUSTRO_FIELDS
                             and _is_boustrophedon_scramble(ov, ntext)):
+                        agree = True
+                    # 血統欄で、相違が「NDL側の語彙外の種類トークン」だけに限られる
+                    # （＝Claudeは妥当な品種を読めており、NDLだけ品種を誤読）なら、
+                    # NDLの読みは第二の読みとして無意味なので不一致を抑制する。
+                    # 名前部の食い違い・NDL側も別の語彙内品種、は従来どおりフラグ。
+                    if (not agree and field in src_normalize._BREED_FIELDS
+                            and _is_ndl_breed_only_misread(ov, ntext, breed_vocab)):
                         agree = True
                     ndl_index[(idx, field)] = {"text": ntext, "agree": agree}
 

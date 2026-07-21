@@ -37,6 +37,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.prompts import excluded_field_keys  # noqa: E402
+
 VALIDATION_YAML = Path(__file__).parent.parent / "config" / "validation.yaml"
 
 # 初期のOCR出力CSV（output/page02_right_cells.csv 等）が使っていた旧キー名
@@ -314,11 +316,14 @@ def validate_rows(rows: list[dict], rules: dict,
     if page_id is not None and errata is None:
         errata = load_errata()
     errata = errata or {}
+    # データセット除外欄（体高・特徴など）は検証しない（fields.yaml の exclude。
+    # OCR出力は空・manual には値が残るが、どちらもフラグしない＝レビュー対象外）
+    excluded = excluded_field_keys()
     flags = []
     for row in rows:
         idx = row.get("column_index", "")
         for key, value in row.items():
-            if key in NON_FIELD_COLUMNS:
+            if key in NON_FIELD_COLUMNS or key in excluded:
                 continue
             value = value or ""
             if page_id is not None:

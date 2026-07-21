@@ -82,6 +82,46 @@ def test_normalize_ndl_leaves_other_fields_untouched():
     assert normalize.normalize_ndl("", "uma_mei") == ""
 
 
+def test_snap_breed_prefix_unique_confusable_target():
+    """語彙外の種類トークンが字形類似で一意に語彙メンバーへ到達するなら置換
+    （実例 内祥→内洋。祥↔洋 が confusable_variants にある）。名前部は不変。"""
+    assert normalize.snap_breed_prefix("内祥、浦風", "haha_uma") == "内洋、浦風"
+    # ／区切りの各記載を独立に処理し、名前は触らない
+    assert normalize.snap_breed_prefix(
+        "内洋、浦風／内祥、秋菊", "haha_no_fubo") == "内洋、浦風／内洋、秋菊"
+
+
+def test_snap_breed_prefix_leaves_valid_and_ambiguous():
+    """語彙内トークンは不変。曖昧（複数到達）・到達不能は不変。"""
+    # サラ は語彙内 → 触らない
+    assert normalize.snap_breed_prefix("サラ、ガロン", "chichi_uma") == "サラ、ガロン"
+    # 廿つ は字形類似でどの語彙にも到達しない → 不変（要望1で別途抑制）
+    assert normalize.snap_breed_prefix("廿つ、ガロン", "chichi_uma") == "廿つ、ガロン"
+
+
+def test_snap_breed_prefix_only_breed_fields():
+    """血統3欄以外は素通し（種類トークンを持たないため）。"""
+    assert normalize.snap_breed_prefix("内祥、浦風", "sanchi") == "内祥、浦風"
+    assert normalize.snap_breed_prefix("", "chichi_uma") == ""
+    assert normalize.snap_breed_prefix(None, "haha_uma") == ""
+
+
+def test_snap_prefix_target_must_be_unique():
+    """到達先がちょうど1つの語彙メンバーのときだけ置換する（内部関数の契約）。
+    内祥 は 内洋 のみに到達（内 は字形類似グループに無いので固定）。"""
+    assert normalize._snap_prefix_token("内祥") == "内洋"
+    assert normalize._snap_prefix_token("サラ") is None    # 既に語彙内
+    assert normalize._snap_prefix_token("廿つ") is None    # 到達不能
+
+
+def test_normalize_cell_combines_fold_and_snap():
+    """normalize_cell は小書きfold と血統スナップを両方適用する。"""
+    # 小書き（全欄）
+    assert normalize.normalize_cell("ロッテ", "uma_mei") == "ロツテ"
+    # 血統欄はスナップも
+    assert normalize.normalize_cell("内祥、浦風", "haha_uma") == "内洋、浦風"
+
+
 def test_kogaki_fold_covers_kogaki_kana_pattern():
     """変換表の集合が global kogaki_kana の検知集合を完全にカバーすること
     （変換漏れ＝フラグが残る、を防ぐ。表とパターンは validation.yaml で一元管理）。

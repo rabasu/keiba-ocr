@@ -83,21 +83,25 @@ def test_render_cell_image_upscales():
 # レビュー用データの組み立て
 # ---------------------------------------------------------------------------
 
-def test_build_review_data_covers_all_fields():
+def test_build_review_data_covers_included_fields():
     layout = build_cell_layout()
     data = m.build_review_data([_fake_row()], layout, {})
     assert len(data) == 1
     col = data[0]
     assert col["column_index"] == "1"
     assert col["uma_mei"] == "イボル"
-    # 全項目ぶんのセルがあり、cell_pos は crop_cells の添字と一致する
-    assert len(col["cells"]) == len(layout)
-    assert [c["cell_pos"] for c in col["cells"]] == list(range(len(layout)))
-    assert [c["field"] for c in col["cells"]] == [c["keys"][0] for c in layout]
+    # exclude=True の欄（体高・特徴等）はレビューに出さない。cell_pos は
+    # crop_cells の添字（元の layout 位置）と一致する。
+    included = [(j, c) for j, c in enumerate(layout) if not c.get("exclude")]
+    assert len(col["cells"]) == len(included)
+    assert [c["cell_pos"] for c in col["cells"]] == [j for j, _ in included]
+    assert [c["field"] for c in col["cells"]] == [c["keys"][0] for _, c in included]
     # max_lines ヒント（行分割の再現に必要）が引き継がれている
     by_field = {c["field"]: c for c in col["cells"]}
     assert by_field["uma_mei"]["max_lines"] == 1
     assert by_field["keiro"]["ocr"] == "鹿"
+    # 除外欄はセルが無い
+    assert "taikou" not in by_field and "tokuchou" not in by_field
 
 
 def test_build_review_data_attaches_flags():
@@ -124,30 +128,32 @@ def test_build_review_data_attaches_errata():
     """エラッタ（確認済みの原本側誤字。CLAUDE.md §3.15）の登録セルは
     corrected/evidence がプリフィル用に載り、flagged_only でも残ること。"""
     layout = build_cell_layout()
-    errata_index = {("1", "kubun_touroku"):
-                    {"printed": "小春／小呼", "corrected": "六春／小呼",
+    # ※エラッタは全欄共通の機構。元の実例 kubun_touroku は exclude で
+    # レビュー非表示になったので、非除外の産地欄で検証する。
+    errata_index = {("1", "sanchi"):
+                    {"printed": "鹿見島", "corrected": "鹿児島",
                      "evidence": "他巻と突合"}}
-    rows = [_fake_row("1", kubun_touroku="小春／小呼"), _fake_row("2")]
+    rows = [_fake_row("1", sanchi="鹿見島"), _fake_row("2")]
     data = m.build_review_data(rows, layout, {}, errata_index=errata_index)
     by_field = {c["field"]: c for c in data[0]["cells"]}
-    assert by_field["kubun_touroku"]["errata"] == {
-        "corrected": "六春／小呼", "evidence": "他巻と突合", "kind": "誤字"}
+    assert by_field["sanchi"]["errata"] == {
+        "corrected": "鹿児島", "evidence": "他巻と突合", "kind": "誤字"}
     assert by_field["keiro"]["errata"] is None
     # flagged_only でもエラッタ登録セルは残る（列2はフラグ等なしで落ちる）
     data2 = m.build_review_data(rows, layout, {}, flagged_only=True,
                                 errata_index=errata_index)
     assert len(data2) == 1
-    assert [c["field"] for c in data2[0]["cells"]] == ["kubun_touroku"]
+    assert [c["field"] for c in data2[0]["cells"]] == ["sanchi"]
 
 
 def test_render_html_emits_errata_inputs():
     """各セルにエラッタ入力欄（errata-fix / errata-ev）が出て、登録済み
     セルはプリフィル＋open、保存ペイロードに errata_csv が含まれること。"""
     layout = build_cell_layout()
-    errata_index = {("1", "kubun_touroku"):
-                    {"printed": "小春／小呼", "corrected": "六春／小呼",
+    errata_index = {("1", "sanchi"):
+                    {"printed": "鹿見島", "corrected": "鹿児島",
                      "evidence": "他巻と突合"}}
-    row = _fake_row("1", kubun_touroku="小春／小呼")
+    row = _fake_row("1", sanchi="鹿見島")
     data = m.build_review_data([row], layout, {}, errata_index=errata_index)
     for col in data:
         for c in col["cells"]:
@@ -156,7 +162,7 @@ def test_render_html_emits_errata_inputs():
     assert 'class="errata-fix"' in html_text
     assert 'class="errata-ev"' in html_text
     assert 'class="errata-kind"' in html_text      # 推定判読チェック
-    assert 'value="六春／小呼"' in html_text        # サーバ登録のプリフィル
+    assert 'value="鹿児島"' in html_text            # サーバ登録のプリフィル
     assert "・登録済み（誤字）" in html_text
     assert "buildErrataCsv" in html_text
     assert "errata_csv" in html_text               # 保存ペイロードに含まれる
@@ -255,6 +261,30 @@ def test_is_boustrophedon_scramble():
     # NDLが／を落としただけで順序は同じ（正規化後に一致）→ 通常の agree で処理。
     # ここは c==n ガードで False（スクランブル扱いにしない）
     assert not m._is_boustrophedon_scramble("五春／東呼", "五春東呼")
+
+
+def test_is_ndl_breed_only_misread():
+    """相違が「NDL側の語彙外の種類トークン」だけなら抑制、それ以外は不一致。
+    実例 page30_right col3（Claude正・NDLの品種が誤読）。"""
+    rules = m.vcsv.load_rules()
+    vocab = {m.eval_normalize(t, fold_variants=True)
+             for t in rules["fields"]["chichi_uma"]["breed_prefix_vocab"]}
+    f = m._is_ndl_breed_only_misread
+    # 父馬: サラ（語彙内） vs 廿つ（語彙外）・名前一致 → 抑制
+    assert f("サラ、ガロン", "廿つ、ガロン", vocab)
+    # 母ノ父母: 片方の記載だけ NDL の種類が語彙外・名前一致 → 抑制
+    assert f("サラ、ラシカツター／サラ、サイレニス",
+             "サラ、ラシカツター／すっゝ、サイレニス", vocab)
+    # 名前が食い違う → 本物の不一致（抑制しない）
+    assert not f("サラ、ガロン", "廿つ、ガロシ", vocab)
+    # NDL も別の語彙内品種（サラ vs 内サラ）→ 本物の不一致
+    assert not f("サラ、ガロン", "内サラ、ガロン", vocab)
+    # Claude 側が語彙外（＝要望2のスナップ対象 or 要レビュー）→ 抑制しない
+    assert not f("廿つ、ガロン", "サラ、ガロン", vocab)
+    # ／の数（構造）が違う → 抑制しない
+    assert not f("サラ、ガロン", "サラ、ガロン／サラ、サイレニス", vocab)
+    # 種類トークンが両方一致（完全一致）→ そもそも agree 側で処理（False）
+    assert not f("サラ、ガロン", "サラ、ガロン", vocab)
 
 
 def test_build_flag_index():
@@ -406,8 +436,9 @@ def _render_small():
 
 def test_render_html_structure():
     html_text, row, layout = _render_small()
-    # 列数×項目数ぶんの入力欄
-    assert html_text.count('<input class="fix"') == len(layout)
+    # 列数×項目数ぶんの入力欄（exclude=True の欄はレビューに出さない）
+    n_included = sum(1 for c in layout if not c.get("exclude"))
+    assert html_text.count('<input class="fix"') == n_included
     # フラグ付きセルは強調され、理由バッジが出る
     assert html_text.count('cellrow flagged') == 1
     assert "低信頼（? 付き）" in html_text
@@ -494,7 +525,8 @@ def test_build_html_returns_string_and_stats():
     assert '<meta name="viewport"' in html_text
     assert 'data:image/png;base64,' in html_text  # セル画像が埋まっている
     assert stats["columns"] == 1
-    assert stats["cells"] == len(layout)
+    # exclude=True の欄はレビューに出さないので cells は非除外欄の数
+    assert stats["cells"] == sum(1 for c in layout if not c.get("exclude"))
     assert stats["suggestions"] == 0
 
 

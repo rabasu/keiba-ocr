@@ -29,9 +29,11 @@ from .prompts import (
     build_cell_layout,
     build_cell_system_prompt,
     build_cell_user_content,
+    build_multi_column_user_content,
     build_system_prompt,
     build_user_text,
     load_field_schema,
+    ocr_field_keys,
 )
 
 # モデルA/B実験用に環境変数で上書きできる。
@@ -231,9 +233,11 @@ def _prepare_cell_request(
     system_prompt = build_cell_system_prompt()
     content = build_cell_user_content(cell_b64, _media_type(ext))
     layout = build_cell_layout()
+    # exclude=True の欄は送信も出力もしないので expected_counts からも外す
     expected_counts = {
         c["keys"][0]: len(lines)
         for c, lines in zip(layout, cell_line_images)
+        if not c.get("exclude")
     }
     return system_prompt, content, expected_counts
 
@@ -302,31 +306,80 @@ def transcribe_column_cells(
 
 
 # ---------------------------------------------------------------------------
-# Message Batches API 版（全トークン50%引き。CLAUDE.md §4-0）
+# Message Batches API ＋「複数列を1リクエスト」版（CLAUDE.md §3.3改定・§4-0）
 #
-# §3.3 との両立: バッチ内の各リクエストは独自の system・独自の messages を持つ
-# 完全に独立した呼び出しで、会話履歴は共有されない（1列=1リクエスト）。禁じられて
-# いるのは文脈の共有であって、リクエストのまとめ送信ではない。
+# コスト削減の本命。2つを掛け合わせる:
+#  (A) 1リクエストに複数列を「### 列 N ###」区切りで詰める → 毎回同じ system
+#      （opus 約2,469トークン）の繰り返し送信が列数分の1になる（コストの支配項。
+#      §3.14）。画像上限のため実際は約5列/リクエスト・3リクエスト/ページ。
+#  (B) それをバッチ投入 → 全トークン50%引き。
+#  実測（opus・3ページA/B、2026-07-20）: 精度は単列と同等（列またぎ混同なし。
+#  86.2% vs 単列〜85%）、コスト **$0.213→約$0.108/page（−49%）**。
 #
-# リトライ（要素数検証→再送）はバッチ内でインラインに回せないので、
-# 「バッチ投入→パース→不一致列だけ次ラウンドで再投入（最終ラウンドは寛容
-# パース）」の複数ラウンド構成にする。要素数=行画像の枚数 の機械検証は
-# 各ラウンドで死守（§3.1。緩めると「／」の保証が崩れる）。結果は順不同で
-# 返るので custom_id で引く（位置で引かない）。
+# §3.3 の改定: 「1列=1リクエスト」は旧チャットOCR時代の会話履歴による連想
+# ハルシネーション回避策だった。現方式はセル単位（機械分割済みのラベル付き
+# 画像を読むだけ）で、単発リクエストに複数列を入れても会話履歴の共有は起きない。
+# A/B で列またぎ混同が出ないことを確認済み。禁じるのは「文脈（会話履歴）の共有」で
+# あって「リクエストへのまとめ」ではない、と読み替える。
+#
+# バッチでは prompt caching を使わない（cache_control なし）。並行処理でキャッシュが
+# ベストエフォートになり複数リクエストが system を重複**書き込み**（1.25倍）して
+# 逆に高くつくため（実測 2026-07-20）。複数列化で system 送信自体が激減するので
+# キャッシュ不要。sync 経路は従来どおり cache_control を使う。
+#
+# リトライ: バッチ内でインラインに回せないので「投入→パース→要素数不一致の列
+# だけ次ラウンドで再パック・再投入（最終ラウンドは寛容パース）」の複数ラウンド。
+# 要素数=行画像の枚数 の機械検証は各列・各ラウンドで死守（§3.1。緩めると「／」の
+# 保証が崩れる）。結果は順不同なので custom_id（グループ単位）で引き、応答JSONは
+# 列番号キーで列に割り当てる。
 # ---------------------------------------------------------------------------
 BATCH_POLL_INTERVAL = 15   # 秒。バッチ完了ポーリング間隔
 BATCH_MAX_ROUNDS = 3       # sync の MAX_RETRIES=3 に対応（2ラウンド厳格＋最終寛容）
+# 1リクエストの画像枚数上限（APIは~100枚。余裕を見て90。A/Bで88枚まで成功実績）。
+# 1列あたり14〜22枚なので実際は約5列/リクエストになる。
+MULTI_MAX_IMAGES_PER_REQUEST = 90
+MULTI_MAX_TOKENS = 8192    # 複数列ぶんの出力（1列~280×最大~7列）に足りる上限
 
 
-# バッチでは prompt caching を使わない（cache_control を付けない）。理由（実測
-# 2026-07-20、page06右）: バッチは各リクエストを並行処理するため、キャッシュが
-# 冷えた状態で多数の列が同時に system を**書き込み**（1.25倍課金）、キャッシュの
-# 節約が打ち消される。投入前に同期でウォームアップしても改善せず（書き込みが
-# 9→11列に増え悪化）＝Anthropic 公式どおりバッチのキャッシュヒットはベスト
-# エフォート。cache_control を外すと system はキャッシュ無しの通常入力（バッチ
-# 50%引きは効く）になり、1.25倍の重複書き込みが消える分こちらが安い:
-#   sync+cache $0.213/page ＞ batch+cache $0.20 ＞ **batch(キャッシュ無) $0.168**
-# （opus 実測。§3.14/§4-0）。sync 経路は従来どおり cache_control を使う。
+def _pack_columns(order: list[str], img_counts: dict[str, int],
+                  max_images: int) -> list[list[str]]:
+    """列を、1グループの画像合計が max_images 以下になるよう貪欲にまとめる。
+    1列だけで超える場合はその列単独のグループにする（列は分割できない）。"""
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    cur_imgs = 0
+    for cid in order:
+        n = img_counts[cid]
+        if cur and cur_imgs + n > max_images:
+            groups.append(cur)
+            cur, cur_imgs = [], 0
+        cur.append(cid)
+        cur_imgs += n
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _prepare_multi_column_request(
+    group: list[tuple[str, list[list[np.ndarray]]]], ext: str = ".png",
+) -> tuple[str, list[dict], dict[str, dict[str, int]]]:
+    """
+    複数列を1リクエストにまとめる (system, user_content, 列ごとのexpected_counts)。
+    列は「### 列 col_id ###」で区切って並べる。
+    """
+    layout = build_cell_layout()
+    columns_b64 = []
+    expected: dict[str, dict[str, int]] = {}
+    for col_id, cell_lines in group:
+        b64 = [[encode_image_b64(_upscale(im), ext) for im in lines]
+               for lines in cell_lines]
+        columns_b64.append((col_id, b64))
+        expected[col_id] = {c["keys"][0]: len(lines)
+                            for c, lines in zip(layout, cell_lines)
+                            if not c.get("exclude")}
+    system = build_cell_system_prompt(multi_column=True)
+    content = build_multi_column_user_content(columns_b64, _media_type(ext))
+    return system, content, expected
 
 
 def transcribe_columns_batch(
@@ -335,30 +388,22 @@ def transcribe_columns_batch(
     ext: str = ".png",
     poll_interval: float = BATCH_POLL_INTERVAL,
     max_rounds: int = BATCH_MAX_ROUNDS,
+    max_images_per_request: int = MULTI_MAX_IMAGES_PER_REQUEST,
     log=print,
 ) -> dict[str, "ColumnOcrResult"]:
     """
-    複数列（1ページ分〜1ウェーブ分）をまとめて Message Batches API で書き起こす。
+    複数列を「画像上限内でまとめたリクエスト」の集合として Message Batches API で
+    書き起こす（このモジュール冒頭のコメント参照）。
 
-    columns: [(custom_id, cell_line_images), ...]。custom_id は列を一意に識別する
-             文字列（英数字・_・- のみ、64字以内）。返り値は {custom_id: 結果}。
-    各列の params は sync 経路と完全に同一（同じ system・同じ messages・同じ
-    _cached_system のキャッシュ設定）。異なるのはまとめ送信するかどうかだけ。
+    columns: [(col_id, cell_line_images), ...]。col_id は列番号など一意な文字列
+             （応答JSONのキー・"### 列 col_id ###" 見出しに使う）。返り値は
+             {col_id: ColumnOcrResult}。
+    コスト按分: 1リクエスト（グループ）の usage はグループ内の列数で等分して各列の
+    ResultのトークンにのせるのでΣが概ね総量になる（表示用。端数と再試行分は微小）。
     """
-    # 列ごとの params と expected_counts を1度だけ作る（再投入で使い回す）
-    prep: dict[str, tuple[dict, dict[str, int]]] = {}
-    for cid, cell_lines in columns:
-        system_prompt, content, expected = _prepare_cell_request(cell_lines, ext)
-        params = {
-            "model": MODEL,
-            "max_tokens": 1024,
-            # cache_control は付けない（上のコメント参照。バッチでは重複書き込みで
-            # 逆に高くつく）。system は素の文字列で渡す＝キャッシュ無しの通常入力。
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": content}],
-            **_EXTRA_KW,
-        }
-        prep[cid] = (params, expected)
+    lines_by_id = dict(columns)
+    img_counts = {cid: sum(len(lines) for lines in cell_lines)
+                  for cid, cell_lines in columns}
 
     results: dict[str, ColumnOcrResult] = {}
     pending = [cid for cid, _ in columns]
@@ -366,55 +411,92 @@ def transcribe_columns_batch(
         if not pending:
             break
         lenient = (rnd == max_rounds)
-        log(f"[batch] ラウンド{rnd}: {len(pending)} 列を投入"
+        groups = _pack_columns(pending, img_counts, max_images_per_request)
+        # グループごとに1リクエスト（custom_id=グループ識別子）。応答は列番号キー。
+        group_cols: dict[str, list[str]] = {}
+        group_expected: dict[str, dict[str, dict[str, int]]] = {}
+        requests = []
+        for k, g in enumerate(groups):
+            gcid = f"r{rnd}g{k}"
+            system, content, expected = _prepare_multi_column_request(
+                [(cid, lines_by_id[cid]) for cid in g], ext)
+            requests.append({"custom_id": gcid, "params": {
+                "model": MODEL,
+                "max_tokens": MULTI_MAX_TOKENS,
+                "system": system,  # cache_control は付けない（冒頭コメント）
+                "messages": [{"role": "user", "content": content}],
+                **_EXTRA_KW,
+            }})
+            group_cols[gcid] = g
+            group_expected[gcid] = expected
+        log(f"[batch] ラウンド{rnd}: {len(pending)}列を{len(groups)}リクエストで投入"
             f"{'（最終・寛容パース）' if lenient else ''}")
-        batch = client.messages.batches.create(
-            requests=[{"custom_id": cid, "params": prep[cid][0]} for cid in pending]
-        )
+        batch = client.messages.batches.create(requests=requests)
         # 完了までポーリング（バッチは通常1時間以内・最大24時間。§4-0）
         while True:
             b = client.messages.batches.retrieve(batch.id)
             if b.processing_status == "ended":
                 break
             time.sleep(poll_interval)
-        # 結果を custom_id で回収（順不同で返る）
         entries = {e.custom_id: e for e in client.messages.batches.results(batch.id)}
+
         next_pending: list[str] = []
-        for cid in pending:
-            entry = entries.get(cid)
-            expected = prep[cid][1]
+        for gcid, g in group_cols.items():
+            entry = entries.get(gcid)
             if entry is None or entry.result.type != "succeeded":
                 err = (f"batch result {entry.result.type}" if entry
                        else "batch result missing")
-                if lenient:
-                    results[cid] = ColumnOcrResult(
-                        column_index=-1, data={}, raw_response="", error=err)
-                else:
-                    next_pending.append(cid)
+                for cid in g:
+                    if lenient:
+                        results[cid] = ColumnOcrResult(
+                            column_index=-1, data={}, raw_response="", error=err)
+                    else:
+                        next_pending.append(cid)
                 continue
             msg = entry.result.message
             raw = "".join(bl.text for bl in msg.content if bl.type == "text")
             try:
-                data, warnings = _parse_cell_json_response(
-                    raw, expected, lenient=lenient)
+                data = _extract_json(raw)  # {col_id: {field: [...]}}（外側はキー検証しない）
             except (json.JSONDecodeError, ValueError) as e:
-                if lenient:
-                    results[cid] = ColumnOcrResult(
-                        column_index=-1, data={}, raw_response=raw,
-                        error=f"{e} | raw: {raw[:120]}")
-                else:
-                    next_pending.append(cid)
+                # グループ全体のJSONが壊れている。全列を再試行（最終なら error）
+                for cid in g:
+                    if lenient:
+                        results[cid] = ColumnOcrResult(
+                            column_index=-1, data={}, raw_response=raw,
+                            error=f"group JSON parse: {e} | raw: {raw[:120]}")
+                    else:
+                        next_pending.append(cid)
                 continue
-            results[cid] = ColumnOcrResult(
-                column_index=-1,
-                data=data,
-                raw_response=raw,
-                input_tokens=msg.usage.input_tokens,
-                output_tokens=msg.usage.output_tokens,
-                cache_write_tokens=msg.usage.cache_creation_input_tokens or 0,
-                cache_read_tokens=msg.usage.cache_read_input_tokens or 0,
-                warnings=warnings or None,
-            )
+            # usage をグループ内の列で等分（表示用の按分。冒頭コメント）
+            per_in = msg.usage.input_tokens // len(g)
+            per_out = msg.usage.output_tokens // len(g)
+            for cid in g:
+                coldata = data.get(str(cid))
+                if coldata is None:
+                    # モデルがこの列を落とした → 再試行（最終なら error）
+                    if lenient:
+                        results[cid] = ColumnOcrResult(
+                            column_index=-1, data={}, raw_response=raw,
+                            error=f"列 {cid} が応答に無い")
+                    else:
+                        next_pending.append(cid)
+                    continue
+                try:
+                    joined, warnings = _parse_cell_json_response(
+                        json.dumps(coldata, ensure_ascii=False),
+                        group_expected[gcid][cid], lenient=lenient)
+                except (json.JSONDecodeError, ValueError, KeyError) as e:
+                    if lenient:
+                        results[cid] = ColumnOcrResult(
+                            column_index=-1, data={}, raw_response=raw,
+                            error=f"{e} | col {cid}")
+                    else:
+                        next_pending.append(cid)
+                    continue
+                results[cid] = ColumnOcrResult(
+                    column_index=-1, data=joined, raw_response=raw,
+                    input_tokens=per_in, output_tokens=per_out,
+                    warnings=warnings or None)
         pending = next_pending
     return results
 
@@ -455,10 +537,11 @@ def _parse_cell_json_response(
     return joined, warnings
 
 
-def _parse_json_response(text: str) -> dict:
+def _extract_json(text: str) -> dict:
     """
     モデルが誤ってコードフェンスや前置き・後置きテキストを付けてきた場合の
-    サニタイズ込みでパースする（実レスポンスで両パターンとも観測済み）。
+    サニタイズ込みで JSON をパースする（キー検証はしない）。複数列応答の外側
+    ｛列番号: {...}｝のパースにも使う。
     """
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -466,15 +549,20 @@ def _parse_json_response(text: str) -> dict:
         if cleaned.lower().startswith("json"):
             cleaned = cleaned[4:]
     try:
-        data = json.loads(cleaned)
+        return json.loads(cleaned)
     except json.JSONDecodeError:
         # 前置き・後置きが付いた場合: 最初の '{' から最後の '}' までを試す
         start, end = cleaned.find("{"), cleaned.rfind("}")
         if start == -1 or end <= start:
             raise
-        data = json.loads(cleaned[start:end + 1])
+        return json.loads(cleaned[start:end + 1])
 
-    expected_keys = {f["key"] for f in load_field_schema()}
+
+def _parse_json_response(text: str) -> dict:
+    """1列分の応答をパースし、必須の項目キーが揃っているか検証する。
+    exclude=True の欄はモデルに出力させていないので検証キーからも外す。"""
+    data = _extract_json(text)
+    expected_keys = set(ocr_field_keys())
     missing = expected_keys - set(data.keys())
     if missing:
         raise ValueError(f"レスポンスに必要なキーが不足しています: {missing}")

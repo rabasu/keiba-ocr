@@ -410,7 +410,8 @@ def eval_page(entry: dict) -> tuple[float, float] | None:
     """manual.csv があるページの主要12項目一致率（厳密, 字体正規化後）%。"""
     if not entry["manual_csv"]:
         return None
-    field_keys = [f["key"] for f in load_field_schema()]
+    # データセット除外欄（体高・特徴など）は eval 対象外（fields.yaml の exclude）
+    field_keys = [f["key"] for f in load_field_schema() if not f.get("exclude")]
     ocr_rows = ec.load_ocr_csv(ROOT / entry["csv"])
     manual_rows = ec.load_manual_csv(ROOT / entry["manual_csv"], field_keys)
     strict = folded = total = 0

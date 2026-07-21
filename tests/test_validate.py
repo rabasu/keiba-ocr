@@ -23,12 +23,21 @@ RULES = v.load_rules()
 
 
 def _reasons(field: str, value: str) -> list[str]:
-    """1セルだけの行を検証して理由リストを返すヘルパ。"""
+    """1セルだけの行を validate_rows で検証して理由リストを返すヘルパ。
+    exclude=True の欄（体高・特徴等）は validate_rows がスキップするので
+    理由は空になる（除外欄のルール単体を試したいときは _field_reasons を使う）。"""
     flags = v.validate_rows([{"column_index": 0, field: value}], RULES)
     reasons = []
     for fl in flags:
         reasons.extend(fl["reasons"])
     return reasons
+
+
+def _field_reasons(field: str, value: str, row: dict | None = None) -> list[str]:
+    """フィールドのルール（check_global + check_field）を直接呼ぶ。exclude=True の
+    欄はデータセットから除外され validate_rows では検証されないが、ルール自体は
+    validation.yaml に残す（将来 exclude を外せば復活）。その休眠ルールの単体検証用。"""
+    return v.check_global(value, RULES, field) + v.check_field(field, value, RULES, row=row)
 
 
 # ---------------------------------------------------------------------------
@@ -105,57 +114,70 @@ def test_nenrei():
     assert _reasons("nenrei", "十歳") != []
 
 
-def test_taikou():
-    assert _reasons("taikou", "一、五三") == []
-    assert _reasons("taikou", "") == []  # 原本が「―」なら空欄で正当
+# taikou / shori_dosuu / kubun_touroku は exclude=True でデータセットから除外
+# （2026-07-20。fields.yaml のヘッダ）。validate_rows では検証されないが、
+# validation.yaml のルールは休眠状態で残すので、ルール単体を _field_reasons で確認する。
+def test_taikou_rule_when_enabled():
+    assert _field_reasons("taikou", "一、五三") == []
+    assert _field_reasons("taikou", "") == []  # 原本が「―」なら空欄で正当
     # 実データの誤読: 余分な読点の混入（page03 col8 / col10）
-    assert _reasons("taikou", "一、三五、三七") != []
-    assert _reasons("taikou", "一、三五、七") != []
-    assert _reasons("taikou", "一五三") != []
+    assert _field_reasons("taikou", "一、三五、三七") != []
+    assert _field_reasons("taikou", "一、三五、七") != []
+    assert _field_reasons("taikou", "一五三") != []
 
 
-def test_shori_dosuu():
-    assert _reasons("shori_dosuu", "") == []  # 未出走
-    assert _reasons("shori_dosuu", "三") == []
+def test_shori_dosuu_rule_when_enabled():
+    assert _field_reasons("shori_dosuu", "") == []  # 未出走
+    assert _field_reasons("shori_dosuu", "三") == []
     # 「平地／障障害」型。一・二・三が連続しなければフラグなし
-    assert _reasons("shori_dosuu", "二／障一五") == []
-    assert _reasons("shori_dosuu", "一／障五") == []
-    # 一・二・三の連続は「区切り不確実」（書式としては正当でも
-    # 必ずレビューへ。実例: 正解「二障三」→OCR「一一障二一」）
-    assert _reasons("shori_dosuu", "一一／障二一") != []
-    assert _reasons("shori_dosuu", "一三 障一五") != []
+    assert _field_reasons("shori_dosuu", "二／障一五") == []
+    assert _field_reasons("shori_dosuu", "一／障五") == []
+    # 一・二・三の連続は「区切り不確実」（書式としては正当でも要レビュー）
+    assert _field_reasons("shori_dosuu", "一一／障二一") != []
+    assert _field_reasons("shori_dosuu", "一三 障一五") != []
     # 「一」と「―」の混同（既知の弱点）はここで引っかかる
-    assert _reasons("shori_dosuu", "―") != []
+    assert _field_reasons("shori_dosuu", "―") != []
 
 
-def test_kubun_touroku():
-    assert _reasons("kubun_touroku", "三春／函抽") == []
-    assert _reasons("kubun_touroku", "十五秋／京呼") == []
+def test_kubun_touroku_rule_when_enabled():
+    assert _field_reasons("kubun_touroku", "三春／函抽") == []
+    assert _field_reasons("kubun_touroku", "十五秋／京呼") == []
     # 過剰な行分割（page02 col5）も／除去で正しく照合される
-    assert _reasons("kubun_touroku", "六／春／札／呼") == []
+    assert _field_reasons("kubun_touroku", "六／春／札／呼") == []
     # 実データの誤読: 幽（page03 col12）。廐（page03 col8）は正しい可能性も
     # あるが「未知トークン」としてフラグだけする
-    assert _reasons("kubun_touroku", "六秋／幽呼") != []
-    assert _reasons("kubun_touroku", "六秋／廐抽") != []
+    assert _field_reasons("kubun_touroku", "六秋／幽呼") != []
+    assert _field_reasons("kubun_touroku", "六秋／廐抽") != []
+
+
+def test_excluded_fields_skipped_by_validate_rows():
+    """exclude=True の欄は validate_rows で一切フラグしない（値が不正でも）。
+    データセットから除外＝レビュー対象外にする方針（fields.yaml ヘッダ）。"""
+    row = {"column_index": "0",
+           "taikou": "一五三",          # 本来は書式違反
+           "shori_dosuu": "一一障二一",  # 本来は区切り不確実
+           "kubun_touroku": "六秋／幽呼",  # 本来は未知トークン
+           "tokuchou": "星3",            # 本来は算用数字で字種違反
+           "shutsuba_club_mei": "年齢超過"}
+    assert v.validate_rows([row], RULES) == []
 
 
 def test_errata_exempts_confirmed_source_typo_cell():
     """確認済みの原本側誤字（samples/errata.csv）は、登録セル
     （page_id + column_index + field）かつ翻刻値が printed と一致する
-    場合だけフラグを免除する。実例: page10_right col0「小春／小呼」は
-    原資料の誤植（他巻では六春／小呼）だが、翻刻は原本忠実（§3.11）なので
-    正解データはこの値のまま保持される（ユーザー確認 2026-07-17）。"""
-    errata = {("page10_right", "0", "kubun_touroku"):
-              {"printed": "小春／小呼", "corrected": "六春／小呼"}}
-    row = {"column_index": "0", "kubun_touroku": "小春／小呼"}
+    場合だけフラグを免除する（§3.11）。※元の実例 page10 kubun_touroku は
+    exclude で検証対象外になったため、免除機構の検証には非除外の種類欄を使う。"""
+    errata = {("page10_right", "0", "shurui"):
+              {"printed": "ミラ", "corrected": "サラ"}}
+    row = {"column_index": "0", "shurui": "ミラ"}  # 語彙外＝通常フラグ
     # 登録セル + 値一致 → 免除
     assert v.validate_rows([row], RULES, page_id="page10_right",
                            errata=errata) == []
-    # page_id が違えば免除しない（同じ値でも別ページなら未知トークン）
+    # page_id が違えば免除しない（同じ値でも別ページなら語彙外）
     assert v.validate_rows([row], RULES, page_id="page11_left",
                            errata=errata) != []
     # 値が printed と違えば免除しない（OCR誤読の疑い）
-    row2 = {"column_index": "0", "kubun_touroku": "小秋／小呼"}
+    row2 = {"column_index": "0", "shurui": "ミナ"}
     assert v.validate_rows([row2], RULES, page_id="page10_right",
                            errata=errata) != []
     # page_id を渡さない従来呼び出しは免除なし
@@ -176,23 +198,25 @@ def test_errata_kind_suitei_exempts_adopted_conjecture():
     翻刻に採った推定値（corrected）との一致でも免除されること。
     kind=誤字 では corrected 一致は免除されないこと（翻刻は原本忠実が
     原則で、corrected の混入はレビューで直すべき状態）。"""
-    row = {"column_index": "2", "kubun_touroku": "六春／小呼"}
-    ent = {"printed": "小春／小呼", "corrected": "六春／小呼"}
+    # ※元の実例は kubun_touroku だが exclude で検証対象外になったため、免除機構の
+    # 検証には非除外の種類欄（閉語彙）を使う。
+    row = {"column_index": "2", "shurui": "サラ"}
+    ent = {"printed": "ミラ", "corrected": "サラ"}
     # kind=推定: corrected と一致 → 免除
-    errata = {("page12_right", "2", "kubun_touroku"): {**ent, "kind": "推定"}}
+    errata = {("page12_right", "2", "shurui"): {**ent, "kind": "推定"}}
     assert v.validate_rows([row], RULES, page_id="page12_right",
                            errata=errata) == []
     # kind=推定: printed（"[不明]" のまま保留）とも一致で免除
-    row_f = {"column_index": "2", "kubun_touroku": "[不明]"}
-    errata_f = {("page12_right", "2", "kubun_touroku"):
-                {"printed": "[不明]", "corrected": "六春／小呼", "kind": "推定"}}
+    row_f = {"column_index": "2", "shurui": "[不明]"}
+    errata_f = {("page12_right", "2", "shurui"):
+                {"printed": "[不明]", "corrected": "サラ", "kind": "推定"}}
     assert v.validate_rows([row_f], RULES, page_id="page12_right",
                            errata=errata_f) == []
-    # kind=誤字: corrected と一致しても免除しない…が、正当な書式の値は
-    # そもそもフラグが立たないため、書式外の値で確認する
-    row_bad = {"column_index": "2", "kubun_touroku": "幽呼"}
-    errata_g = {("page12_right", "2", "kubun_touroku"):
-                {"printed": "小春／小呼", "corrected": "幽呼", "kind": "誤字"}}
+    # kind=誤字: corrected と一致しても免除しない…が、正当な語彙は
+    # そもそもフラグが立たないため、語彙外の値で確認する
+    row_bad = {"column_index": "2", "shurui": "ミナ"}
+    errata_g = {("page12_right", "2", "shurui"):
+                {"printed": "ミラ", "corrected": "ミナ", "kind": "誤字"}}
     assert v.validate_rows([row_bad], RULES, page_id="page12_right",
                            errata=errata_g) != []
 
@@ -318,9 +342,9 @@ def test_global_flags_kogaki_kana():
     # 促音・拗音とも（OCR出力での混入頻度上位）
     assert any("小書き" in r for r in _reasons("uma_mei", "ラシカッター"))
     assert any("小書き" in r for r in _reasons("haha_uma", "内洋、チャーチス"))
-    # 馬名以外の欄（特徴・産地）でも同様。烙印のラテン文字のような
-    # 欄限定の例外は無い
-    assert any("小書き" in r for r in _reasons("tokuchou", "星、珠目正、ショック"))
+    # 馬名以外の欄（産地）でも同様。特徴は exclude だが休眠ルールでも拾える
+    assert any("小書き" in r for r in _reasons("sanchi", "サッポロ"))
+    assert any("小書き" in r for r in _field_reasons("tokuchou", "星、珠目正、ショック"))
     # 二重報告しないこと: 小書きは name_fields の「許容外の文字」では拾わない
     assert len(_reasons("uma_mei", "ラシカッター")) == 1
 
@@ -397,13 +421,10 @@ def test_shori_dosuu_stroke_ambiguity_is_flagged():
     """一・二・三が連続する勝利度数は（正当でも）区切り不確実として
     フラグされること。実例: 正解「二障三」をOCRが「一一障二一」と
     区切り直す系統誤差（書式は正当なので pattern では検出できない）。"""
-    rows = [{"column_index": "4", "shori_dosuu": "一一／障二一"},
-            {"column_index": "9", "shori_dosuu": "一三／障一五"},
-            {"column_index": "10", "shori_dosuu": "一／障五"}]
-    flags = v.validate_rows(rows, RULES)
-    flagged_cols = {fl["column_index"] for fl in flags
-                    if any("区切り不確実" in r for r in fl["reasons"])}
-    assert flagged_cols == {"4", "9"}, flags
+    # shori_dosuu は exclude なので validate_rows は使わずルール単体（_field_reasons）で確認
+    assert any("区切り不確実" in r for r in _field_reasons("shori_dosuu", "一一／障二一"))
+    assert any("区切り不確実" in r for r in _field_reasons("shori_dosuu", "一三／障一五"))
+    assert not any("区切り不確実" in r for r in _field_reasons("shori_dosuu", "一／障五"))
 
 
 # ---------------------------------------------------------------------------
@@ -428,9 +449,10 @@ def test_breed_prefixes_from_wave1_ground_truth():
 def test_tokuchou_allows_branding_latin_but_not_digits():
     """特徴欄の烙印記号（ラテン文字1字）は原本に実在するので許容し、
     算用数字は従来どおりフラグすること（page08_right col7/col13）。"""
-    assert _reasons("tokuchou", "星、珠目稍上、左後／一白、左臀S烙印") == []
+    # tokuchou は exclude だが休眠ルールを _field_reasons で確認
+    assert _field_reasons("tokuchou", "星、珠目稍上、左後／一白、左臀S烙印") == []
     # 数字は特徴欄でも誤読（免除しない）
-    assert any("字種" in r for r in _reasons("tokuchou", "星、珠目上3"))
+    assert any("字種" in r for r in _field_reasons("tokuchou", "星、珠目上3"))
     # 他欄のラテン文字は従来どおり誤読として検出する
     assert any("字種" in r for r in _reasons("haha_no_fubo", "内サラ、第十一ルｌ／チゲーア"))
     assert any("字種" in r for r in _reasons("uma_mei", "イボアS"))
@@ -452,7 +474,8 @@ def test_kyuumei_row_is_not_exempt_from_empty_checks():
            "shurui": "", "keiro": "", "sei": "", "nenrei": "", "kubun_touroku": ""}
     flags = v.validate_rows([row], RULES)
     empty = [fl["field"] for fl in flags if any("空欄" in r for r in fl["reasons"])]
-    assert set(empty) == {"shurui", "keiro", "sei", "nenrei", "kubun_touroku"}, flags
+    # kubun_touroku は exclude で検証されないので空欄フラグの対象外
+    assert set(empty) == {"shurui", "keiro", "sei", "nenrei"}, flags
 
 
 def test_uma_mei_allows_rename_note_parentheses():

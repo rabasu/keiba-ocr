@@ -91,3 +91,104 @@ def normalize_ndl(value: str, field: str) -> str:
         s = "".join("一" if ch in _NDL_HBAR else ch for ch in s)
         return s.translate(_NDL_HOMOGLYPH)
     return s
+
+
+# ---------------------------------------------------------------------------
+# 明白な誤読の閉語彙スナップ（(1) データ更新正規化。CLAUDE.md §3.17 の追補）
+# ---------------------------------------------------------------------------
+# 血統3欄（父馬・母馬・母ノ父母）の「種類トークン」（各記載の最初の「、」より
+# 前の血統区分）は閉語彙（validation.yaml の breed_prefix_vocab）。語彙外の
+# トークンが、手作りの字形類似表（confusable_variants）の字形1字置換で語彙
+# メンバー「ちょうど1つ」に到達するなら、それはほぼ確実にその語への誤読なので
+# 機械的に置換する（例: 内祥→内洋）。到達先が0個（＝到達不能）または2個以上
+# （＝曖昧）なら触らない＝従来どおり検証層がフラグしてレビューに回す。
+#
+# なぜ (1)（翻刻データ自体の書き換え）にしてよいか（ユーザー判断 2026-07-20）:
+#   閉語彙 × 字形類似 × 一意到達 の3条件が揃うと誤修正のリスクがほぼ無い。
+#   小書きfold（100%誤り）ほどではないが「明白な誤読」として同じ (1) で扱う。
+# 使う字形表は confusable_variants（YAMLの手作り表）**のみ**。観測誤読
+# （tools/misreadings）は再OCRのたびに変動し (1) の決定性・再現性を壊すため
+# 使わない（src が tools を import しない依存方向の制約とも整合）。
+# 適用先: Claude 出力（pipeline）と NDL（比較前）と遡及（normalize_data）。
+# 各エンジンの値だけを見て閉語彙へ寄せる＝§3.16 の独立性（相手の値を参照
+# しない）は保たれる。
+
+# 血統の種類トークンを持つ欄（chichi_uma と同一の breed_prefix_vocab を共有）。
+_BREED_FIELDS = frozenset({"chichi_uma", "haha_uma", "haha_no_fubo"})
+_BREED_VOCAB = frozenset(
+    (((_CFG.get("fields") or {}).get("chichi_uma") or {}).get("breed_prefix_vocab"))
+    or []
+)
+# 旧字体→新字体 fold（語彙は新字体で書かれている）。normalize_ndl 同様、
+# validation.yaml の fold_variants が唯一の情報源。
+_FOLD_TABLE = str.maketrans((_CFG.get("normalize") or {}).get("fold_variants") or {})
+
+
+def _build_confusable_map() -> dict:
+    """字 → 「誤読としてあり得る字」の集合（自分自身を含む双方向）。"""
+    table: dict[str, set] = {}
+    for group in _CFG.get("confusable_variants") or []:
+        members = set(group)
+        for ch in group:
+            table.setdefault(ch, set()).update(members)
+    return table
+
+
+_CONFUSABLE = _build_confusable_map()
+
+
+def _snap_prefix_token(prefix: str) -> str | None:
+    """語彙外の種類トークン prefix が、字形類似（confusable_variants）の
+    同長1字置換で語彙メンバー**ちょうど1つ**に到達するならそれを返す。
+    空・既に語彙内・到達不能・曖昧（複数到達）なら None（＝置換しない）。"""
+    folded = prefix.translate(_FOLD_TABLE)
+    if not folded or folded in _BREED_VOCAB:
+        return None
+    hits = set()
+    for cand in _BREED_VOCAB:
+        if len(cand) != len(folded):
+            continue
+        diff = 0
+        for a, b in zip(folded, cand):
+            if a == b:
+                continue
+            diff += 1
+            if b not in _CONFUSABLE.get(a, ()):  # 字形類似でない置換は不可
+                break
+        else:
+            if diff:  # 全相違位置が字形類似 かつ 1字以上異なる
+                hits.add(cand)
+    return next(iter(hits)) if len(hits) == 1 else None
+
+
+def snap_breed_prefix(value: str, field: str) -> str:
+    """血統3欄の語彙外の種類トークンを、字形類似で一意に到達する閉語彙
+    メンバーへ機械置換する（(1) データ更新正規化。到達不能・曖昧は不変）。
+
+    血統欄以外・「、」を含まない値は素通し。物理行区切り「／」ごとに、
+    最初の「、」より前（種類トークン）だけを対象にする（名前部は触らない）。
+    """
+    if field not in _BREED_FIELDS:
+        return value or ""
+    s = value or ""
+    if "、" not in s:
+        return s
+    out = []
+    for seg in s.split("／"):
+        if "、" in seg:
+            prefix, rest = seg.split("、", 1)
+            snapped = _snap_prefix_token(prefix)
+            if snapped is not None:
+                seg = f"{snapped}、{rest}"
+        out.append(seg)
+    return "／".join(out)
+
+
+def normalize_cell(value: str, field: str) -> str:
+    """(1) データ更新正規化をまとめて適用する。
+
+    - 小書きカナ→大書き（`fold_kogaki`。全欄・原本に無い字種で100%誤り）
+    - 種類トークンの閉語彙スナップ（`snap_breed_prefix`。血統3欄のみ）
+    パイプライン出力・NDL照合・遡及（normalize_data）で共通に使う唯一の入口。
+    """
+    return snap_breed_prefix(fold_kogaki(value), field)

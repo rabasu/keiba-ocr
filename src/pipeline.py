@@ -98,6 +98,11 @@ def run(
             cells = segment.crop_cells(columns[i], cell_grid[i])
             cell_lines = []
             for c, cl in zip(cells, layout):
+                if cl.get("exclude"):
+                    # データセット除外欄は送信も出力もしない（fields.yaml の
+                    # exclude ヘッダ / §3.18）。位置を保つため空リストを置く。
+                    cell_lines.append([])
+                    continue
                 lines = segment.split_cell_lines(c, max_lines=cl["max_lines"])
                 if cl.get("whole_cell"):
                     # 母ノ父母だけは行分割せずセル全体1枚を渡す（合流問題対策。
@@ -108,11 +113,11 @@ def run(
                     cell_lines.append(lines)
             col_lines[i] = cell_lines
         if use_batch:
-            print(f"[ocr] {len(active)} 列を Message Batches API に投入します"
-                  "（全トークン50%引き・完了までポーリング。§4-0）...")
+            print(f"[ocr] {len(active)} 列を複数列まとめ＋Message Batches API で"
+                  "処理します（system 償却×50%引き・完了までポーリング。§3.3/§4-0）...")
             batch_res = ocr.transcribe_columns_batch(
-                client, [(f"col-{i}", col_lines[i]) for i in active])
-            results_by_i = {i: batch_res[f"col-{i}"] for i in active}
+                client, [(str(i), col_lines[i]) for i in active])
+            results_by_i = {i: batch_res[str(i)] for i in active}
         else:
             for i in active:
                 print(f"[ocr] 列 {i} を処理中...")
@@ -140,10 +145,12 @@ def run(
             f"cache(w/r)={result.cache_write_tokens}/{result.cache_read_tokens} tokens"
         )
 
-        # 小書きカナ→大書きの (1) データ更新正規化（原本に無い字種で大書きと
-        # 1:1・100%誤り。§3.12 / src/normalize.py）。翻刻に残さず出力段で潰す。
+        # (1) データ更新正規化を出力段で適用（翻刻に残さず潰す。src/normalize.py）:
+        #   - 小書きカナ→大書き（全欄・原本に無い字種で1:1・100%誤り。§3.12）
+        #   - 種類トークンの閉語彙スナップ（血統3欄・字形類似で一意到達する
+        #     明白な誤読のみ。例 内祥→内洋。§3.17 追補）
         row = {"column_index": i,
-               **{k: normalize.fold_kogaki(result.data.get(k, ""))
+               **{k: normalize.normalize_cell(result.data.get(k, ""), k)
                   for k in field_keys}}
         low_conf = [k for k, v in row.items() if isinstance(v, str) and v.endswith("?")]
         if low_conf:

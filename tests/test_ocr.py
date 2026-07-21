@@ -139,6 +139,53 @@ def test_whole_cell_special_section_in_system_prompt():
     assert "セル全体" in sp
 
 
+def test_pack_columns_greedy_under_image_limit():
+    """列を画像上限内で貪欲にまとめる（複数列リクエストのパッキング）。"""
+    from src.ocr import _pack_columns
+    counts = {c: 20 for c in ["0", "1", "2", "3", "4", "5"]}
+    # 上限90 → 20×4=80 で1グループ、残り2列で1グループ
+    assert _pack_columns(list(counts), counts, 90) == \
+        [["0", "1", "2", "3"], ["4", "5"]]
+
+
+def test_pack_columns_oversized_column_alone():
+    """1列だけで上限を超える列は分割せず単独グループにする。"""
+    from src.ocr import _pack_columns
+    counts = {"0": 200, "1": 10}
+    assert _pack_columns(["0", "1"], counts, 90) == [["0"], ["1"]]
+
+
+def test_extract_json_does_not_require_field_keys():
+    """複数列応答の外側 {列番号: {...}} は項目キー検証をしない（_extract_json）。
+    一方 _parse_json_response（1列用）は項目キーを要求する。"""
+    from src.ocr import _extract_json, _parse_json_response
+    outer = _extract_json('{"0": {"uma_mei": ["ア"]}, "5": {}}')
+    assert set(outer) == {"0", "5"}
+    try:
+        _parse_json_response('{"0": {"uma_mei": ["ア"]}}')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("1列パースは項目キー不足を弾くべき")
+
+
+def test_multi_column_system_prompt_and_content():
+    """複数列 system は独立性・列番号キー出力を明示し、user content は
+    「### 列 N ###」で列を区切る。"""
+    from src.prompts import (build_cell_system_prompt,
+                             build_multi_column_user_content, build_cell_layout)
+    sp = build_cell_system_prompt(multi_column=True)
+    assert "複数の列をまとめて渡します" in sp
+    assert "持ち込まないでください" in sp  # 独立性の明示
+    assert '"0": {' in sp  # 列番号キーの出力フォーマット
+    n = len(build_cell_layout())
+    mc = build_multi_column_user_content(
+        [("0", [[] for _ in range(n)]), ("7", [[] for _ in range(n)])],
+        "image/png")
+    delims = [b["text"] for b in mc if b["type"] == "text" and b["text"].startswith("### 列")]
+    assert delims == ["### 列 0 ###", "### 列 7 ###"]
+
+
 def test_cell_system_prompt_stays_cacheable():
     """
     system が prompt caching の最小長を割っていないことを確認する。

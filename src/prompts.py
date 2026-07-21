@@ -97,26 +97,54 @@ def build_cell_layout() -> list[dict]:
             # 母ノ父母だけは行分割せずセル全体1枚で渡す（合流問題対策。
             # fields.yaml の whole_cell コメント / §3.5 参照）
             "whole_cell": bool(f.get("whole_cell", False)),
+            # exclude=True の欄はデータセットから除外（OCR/検証/レビュー/eval/NDL の
+            # 全層が対象外にする。fields.yaml のヘッダコメント参照）。物理セルは
+            # 版面に存在し続けるので layout（=グリッド）には残す。
+            "exclude": bool(f.get("exclude", False)),
         }
         for f in load_field_schema()
     ]
 
 
-def build_cell_system_prompt() -> str:
-    cells = build_cell_layout()
-    fields = load_field_schema()
+def ocr_field_keys() -> list[str]:
+    """OCR・検証・出力の対象になる項目キー（exclude=True を除いたもの）。
+    物理セル（build_cell_layout）は全欄残るが、除外欄は送信・出力・検証しない。"""
+    return [f["key"] for f in load_field_schema() if not f.get("exclude")]
 
+
+def excluded_field_keys() -> set[str]:
+    """データセットから除外する項目キー（exclude=True）。OCR/検証/レビュー/eval/
+    NDL の各層がこれを参照して対象外にする（fields.yaml のヘッダ参照）。"""
+    return {f["key"] for f in load_field_schema() if f.get("exclude")}
+
+
+def build_cell_system_prompt(multi_column: bool = False) -> str:
+    """
+    セル方式の system プロンプト。
+
+    multi_column=True では、1リクエストに**複数の列**を「### 列 N ###」区切りで
+    まとめて渡す前提の枠組みに切り替える（列番号キーのJSONで返させる・列どうしは
+    独立で内容を持ち込まない、を明示）。system の繰り返し送信を無くしてコストを
+    下げるためで、レイアウト判断は従来どおり全て機械側（各列は行分割済みの
+    ラベル付き画像を読むだけ）。CLAUDE.md §3.3 の「1リクエスト=独立した1つの
+    読み」への改定に対応。単発リクエスト内なので会話履歴の共有は起きない。
+    """
+    cells = build_cell_layout()
+
+    # exclude=True の欄は送信も出力もしないので、項目一覧・出力フォーマットからも
+    # 外す（無駄なトークンを送らない・モデルに出力させない）。番号は残る欄で振り直す。
+    included = [c for c in cells if not c.get("exclude")]
     cell_lines = []
-    for i, c in enumerate(cells):
+    for n, c in enumerate(included, start=1):
         keys = " / ".join(f'"{k}"' for k in c["keys"])
-        line = f"  {i + 1}. {c['label']} (key: {keys})"
+        line = f"  {n}. {c['label']} (key: {keys})"
         if c.get("whole_cell"):
             line += "（この欄だけ行分割せずセル全体の画像を1枚渡します。下記の特別扱い参照）"
         notes = c["notes"].strip().replace("\n", "")
         if notes:
             line += f" — {notes}"
         cell_lines.append(line)
-    keys_json_example = ", ".join(f'"{f["key"]}": ["..."]' for f in fields)
+    keys_json_example = ", ".join(f'"{c["keys"][0]}": ["..."]' for c in included)
 
     # whole_cell 項目（母ノ父母）の特別扱いの説明を動的に生成する。
     # 他項目は罫線+x射影で行分割済みの行画像を渡すが、母の父の折り返し2行目は
@@ -152,10 +180,23 @@ def build_cell_system_prompt() -> str:
   始まっているか）だけで判断してください。読める文字が全く無ければ空配列 [] に
   してください。"""
 
+    multi_intro = ""
+    if multi_column:
+        multi_intro = """
+## 【重要】複数の列をまとめて渡します
+今回は**複数の列を1回でまとめて**渡します。各列は「### 列 N ###」という見出しで
+始まる、独立した別々の1頭分のデータです（N は列番号）。
+- **列どうしは一切無関係です。ある列で見た馬名・地名・血統を、別の列の判読に
+  絶対に持ち込まないでください。** 各列は、その列の画像に写っている文字だけから
+  読みます（隣の列の連想で埋めない）。
+- 出力は、**列番号を文字列キーにした1つのJSONオブジェクト**にします:
+  {{"0": {{下記フォーマットの項目群}}, "1": {{...}}, ...}}。渡した全ての列番号を
+  必ず含めてください。各列の値の作り方は下記のルールに完全に従います。
+"""
     return f"""あなたは戦前期の日本語競馬名簿（縦書き・文語体・旧字体を含む）を
-書き起こす専門家です。これから、名簿の1列（=1頭分）を原本の罫線と行間で
+書き起こす専門家です。これから、名簿の列（=1頭分）を原本の罫線と行間で
 機械的に切り分けた画像を、項目名のラベル付きで順番に渡します。
-
+{multi_intro}
 - 項目が縦書き1行だけの場合: 「N. 項目名:」のラベルの後に画像が1枚。
 - 項目が縦書き複数行の場合: 「N. 項目名 — 行1:」「N. 項目名 — 行2:」…の
   ラベル付きで、**読み順（原本の右の行が行1）に並べ替え済み**の行画像を
@@ -163,7 +204,7 @@ def build_cell_system_prompt() -> str:
 - 一部の項目（下記「特別」参照）だけは行分割せず**セル全体の画像を1枚**
   渡します。その項目はラベルに「セル全体」と明記します。
 
-## 項目の一覧（渡す順）
+## 各列の項目の一覧（渡す順）
 {chr(10).join(cell_lines)}
 
 ## 絶対に守ること
@@ -207,55 +248,81 @@ def build_cell_system_prompt() -> str:
    説明文・前置き・Markdownのコードフェンスは一切不要です。
 {whole_section}
 
-## 出力フォーマット
-{{{keys_json_example}}}
+## 出力フォーマット{"（各列ぶんを列番号キーでまとめる）" if multi_column else ""}
+{('{"0": {' + keys_json_example + '}, "1": {...}, ...}') if multi_column
+ else '{' + keys_json_example + '}'}
 """
 
 
-def build_cell_user_content(
+def _column_cell_blocks(
     cell_lines_b64: list[list[str]], media_type: str
 ) -> list[dict]:
     """
-    セルごとの行画像（base64のリストのリスト、外側は build_cell_layout() と
-    同順、内側は読み順=右→左）から、ラベルと画像を交互に並べた
-    user content ブロックのリストを作る。
+    1列分のセル・行画像から、ラベルと画像を交互に並べた content ブロックを作る
+    （先頭の説明文は付けない）。single/multi 両方の user content で共有する。
 
-    行が検出できなかったセル（空欄）は画像を送らず、ラベルに「空欄」と
-    明記する（モデルに空文字列を返させるため）。
+    行が検出できなかったセル（空欄）は画像を送らず、ラベルに「空欄」と明記する。
     """
     cells = build_cell_layout()
     if len(cell_lines_b64) != len(cells):
         raise ValueError(
             f"セル数 {len(cell_lines_b64)} がセル定義数 {len(cells)} と一致しません"
         )
-    content: list[dict] = [{
-        "type": "text",
-        "text": "登録馬名簿の1列分を、項目ごと・行ごとに切り分けた画像です。"
-                "指示に従い、1つのJSONで書き起こしてください。",
-    }]
-    for i, (cell, lines) in enumerate(zip(cells, cell_lines_b64)):
-        label = f"{i + 1}. {cell['label']}"
+    blocks: list[dict] = []
+    n = 0
+    for cell, lines in zip(cells, cell_lines_b64):
+        # exclude=True の欄は送信しない（system の項目一覧と番号を揃えて振り直す）。
+        if cell.get("exclude"):
+            continue
+        n += 1
+        label = f"{n}. {cell['label']}"
         # whole_cell 項目（母ノ父母）は行分割せずセル全体1枚を渡す。ラベルに
         # 「セル全体」と明記し、モデルに自分で「／」区切りさせる（system 側の
         # 特別扱いの説明と対応。行分割済みの他項目と区別するため）。
         if cell.get("whole_cell"):
             label += "（セル全体）"
         if not lines:
-            content.append({"type": "text", "text": f"{label}: （空欄）"})
+            blocks.append({"type": "text", "text": f"{label}: （空欄）"})
             continue
         if len(lines) == 1:
-            content.append({"type": "text", "text": f"{label}:"})
-            content.append({
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type,
-                           "data": lines[0]},
-            })
+            blocks.append({"type": "text", "text": f"{label}:"})
+            blocks.append({"type": "image", "source": {
+                "type": "base64", "media_type": media_type, "data": lines[0]}})
             continue
         for j, b64 in enumerate(lines):
-            content.append({"type": "text", "text": f"{label} — 行{j + 1}:"})
-            content.append({
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type,
-                           "data": b64},
-            })
+            blocks.append({"type": "text", "text": f"{label} — 行{j + 1}:"})
+            blocks.append({"type": "image", "source": {
+                "type": "base64", "media_type": media_type, "data": b64}})
+    return blocks
+
+
+def build_cell_user_content(
+    cell_lines_b64: list[list[str]], media_type: str
+) -> list[dict]:
+    """1列分の user content（先頭の説明文＋列の項目ブロック）。sync 経路用。"""
+    return [{
+        "type": "text",
+        "text": "登録馬名簿の1列分を、項目ごと・行ごとに切り分けた画像です。"
+                "指示に従い、1つのJSONで書き起こしてください。",
+    }] + _column_cell_blocks(cell_lines_b64, media_type)
+
+
+def build_multi_column_user_content(
+    columns_b64: list[tuple[str, list[list[str]]]], media_type: str
+) -> list[dict]:
+    """
+    複数列を1リクエストにまとめた user content。各列は「### 列 N ###」区切りで
+    並べる（N は col_id）。system は build_cell_system_prompt(multi_column=True)。
+
+    columns_b64: [(col_id, セルごとの行画像b64のリスト), ...]
+    """
+    content: list[dict] = [{
+        "type": "text",
+        "text": "複数の登録馬列をまとめて渡します。各列は「### 列 N ###」で"
+                "始まります。列どうしは独立です。指示に従い、列番号をキーにした"
+                "1つのJSONで書き起こしてください。",
+    }]
+    for col_id, cell_b64 in columns_b64:
+        content.append({"type": "text", "text": f"### 列 {col_id} ###"})
+        content.extend(_column_cell_blocks(cell_b64, media_type))
     return content
