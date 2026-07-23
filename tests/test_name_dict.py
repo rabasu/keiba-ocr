@@ -81,9 +81,27 @@ def test_split_leading_nameless_entry():
 
 
 def test_split_single_pure_kana_name():
-    # 「、」なし = 全体が名前（実例: アンフオーチユネート）
-    entries, _ = nd.split_pedigree("アンフオー／チユネート", VOCAB)
+    # 「、」なし = 全体が名前（実例: アンフオーチユネート）。父馬（1エントリ）は
+    # 折り返しなので融合が正しい
+    entries, _ = nd.split_pedigree(
+        "アンフオー／チユネート", VOCAB, max_entries=1)
     assert entries == [(None, "アンフオーチユネート")]
+
+
+def test_split_breedless_both_parents_rescue():
+    # 母の父母で父母とも種類なしの純カナ名。種類で開始行を見つけられないが、
+    # 「父母の間には必ず改行がある」ので行数=2なら改行を親境界に割る（§3.5）
+    entries, _ = nd.split_pedigree(
+        "ヤツパ／ジーレーカー", VOCAB, max_entries=2)
+    assert entries == [(None, "ヤツパ"), (None, "ジーレーカー")]
+    # 片方だけ種類あり（母の母が純カナ）も同様に2頭に割れる
+    entries2, _ = nd.split_pedigree(
+        "濠サラ、ハアリー／ベシー", VOCAB, max_entries=2)
+    assert entries2 == [("濠サラ", "ハアリー"), (None, "ベシー")]
+    # 父馬（1エントリ）は同じ入力でも融合（折り返し）＝2頭に割らない
+    entries3, _ = nd.split_pedigree(
+        "ヤツパ／ジーレーカー", VOCAB, max_entries=1)
+    assert entries3 == [(None, "ヤツパジーレーカー")]
 
 
 def test_split_fusho():
@@ -105,12 +123,45 @@ def test_split_unknown_prefix_not_misparsed():
     assert all(tok != "サラ" or name != "クリスナ雑" for tok, name in entries)
 
 
-def test_split_fused_unknown_token():
-    # 語彙外トークン（漢洋=濠洋の誤読）は境界が引けないため fused として報告
+def test_split_misread_breed_unknown_token():
+    # 語彙外の種類（漢洋=濠洋の誤読）でも、「／」改行＋行頭の「、」でエントリ開始が
+    # 分かるので母の母を綺麗に切り出し、誤読種類だけを prefix として suggest に回す
+    # （名前「第二十一インタグリオー」に融合させない＝／ベース分割の利点）
     entries, unknowns = nd.split_pedigree(
-        "内サラ、第二十一イ／ンタグリオー／漢洋、サラシンチ", VOCAB)
-    assert ("fused", "第二十一インタグリオー漢洋") in unknowns
-    assert entries[-1] == (None, "サラシンチ")
+        "内サラ、第二十一イ／ンタグリオー／漢洋、サラシンチ", VOCAB, max_entries=2)
+    assert entries == [("内サラ", "第二十一インタグリオー"), (None, "サラシンチ")]
+    assert ("prefix", "漢洋") in unknowns
+
+
+def test_split_interpunct_name_single_entry():
+    # 名前内の中黒読点（当時の読点は「・」の役割も兼ねる。§3.12）。
+    # 父馬は1エントリなので、種類のあとの「、」は名前を割らない。
+    entries, unknowns = nd.split_pedigree(
+        "サラ、ゼ、ヴアイキング", VOCAB, max_entries=1)
+    assert entries == [("サラ", "ゼ、ヴアイキング")]
+    assert unknowns == []
+    # 単一物理行なら max_entries なしでも壊れない（最初の「、」でだけ種類を切るため）
+    frag, _ = nd.split_pedigree("サラ、ゼ、ヴアイキング", VOCAB)
+    assert frag == [("サラ", "ゼ、ヴアイキング")]
+
+
+def test_split_interpunct_name_second_entry():
+    # 母ノ父母（2エントリ）で、母の母が中黒読点を含む名前でも割らない
+    entries, _ = nd.split_pedigree(
+        "内サラ、ダルゲチー／内洋、ゼ、ヴアイキング", VOCAB, max_entries=2)
+    assert entries == [("内サラ", "ダルゲチー"), ("内洋", "ゼ、ヴアイキング")]
+
+
+def test_split_interpunct_name_first_entry():
+    # 母の父（先頭エントリ）が中黒読点名でも、後ろの実トークン境界を先読みして
+    # 名前を割らない（順序非依存。上限到達だけに頼らない）
+    entries, _ = nd.split_pedigree(
+        "内洋、ゼ、ヴアイキング／内洋、ダルゲチー", VOCAB, max_entries=2)
+    assert entries == [("内洋", "ゼ、ヴアイキング"), ("内洋", "ダルゲチー")]
+    # 両エントリとも中黒読点名でも割らない
+    entries2, _ = nd.split_pedigree(
+        "内洋、ゼ、ア／内洋、ゼ、ヴアイキング", VOCAB, max_entries=2)
+    assert entries2 == [("内洋", "ゼ、ア"), ("内洋", "ゼ、ヴアイキング")]
 
 
 def test_split_old_glyph_token():
@@ -208,6 +259,26 @@ def test_match_name_plausibility_filter():
     r = nd._match_name("波旗", names, conf2)
     assert r and "星旗" in r["suggestion"].split("|")
     assert nd._match_name("波旗", names, None) is not None  # フィルタ無効
+
+
+def test_match_name_indict_higher_freq_neighbor():
+    """完全一致でも、字形が近い距離1の別エントリが明確に高頻度なら提案する
+    （誤読がコーパスに混入したケース。実例: ボートランドベー→ポートランドベー）。
+    - 高頻度側（ポ）を引いたとき、低頻度の近傍（ボ）は提案しない（頻度が上でない）。
+    - 同頻度・字形が遠い置換は提案しない。"""
+    conf = {("ボ", "ポ"), ("ポ", "ボ")}
+    names = Counter({"ポートランドベー": 9, "ボートランドベー": 4})
+    r = nd._match_name("ボートランドベー", names, conf)
+    assert r and r["suggestion"].split("|") == ["ポートランドベー"]
+    assert r["distance"] == 1
+    # 高頻度の正しい方には、低頻度の誤読近傍を提案しない
+    assert nd._match_name("ポートランドベー", names, conf) is None
+    # 同頻度なら「より確からしい」が決まらないので提案しない
+    eq = Counter({"ポートランドベー": 4, "ボートランドベー": 4})
+    assert nd._match_name("ボートランドベー", eq, conf) is None
+    # 字形が遠い置換（conf_pairs に無い）は完全一致のとき提案しない
+    far = Counter({"ホートランドベー": 9, "ボートランドベー": 4})
+    assert nd._match_name("ボートランドベー", far, {("ボ", "ポ")}) is None
 
 
 def test_suggest_no_wildcard_only_match():

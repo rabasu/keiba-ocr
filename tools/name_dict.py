@@ -110,75 +110,136 @@ def load_breed_vocab(rules: dict | None = None) -> list[str]:
     return sorted({normalize(t) for t in vocab}, key=len, reverse=True)
 
 
-def split_pedigree(value: str, vocab: list[str]) -> tuple[list, list]:
+# フィールドごとの既知エントリ数（血統欄の構造）。父馬・母馬は1頭＝1エントリ、
+# 母ノ父母は「母の父／母の母」の2エントリ。split_pedigree に上限として渡すと、
+# 種類が現れる行が既に max_entries 個に達したあと、さらに「種類、名前」様の行が
+# 出ても新エントリを開かず現在の名前に連結する（＝誤検出した3頭目を防ぐ安全弁）。
+FIELD_MAX_ENTRIES = {"chichi_uma": 1, "haha_uma": 1, "haha_no_fubo": 2}
+
+
+def _entry_start(row: str, vset: set[str]) -> tuple[str | None, str, bool]:
+    """物理行が「種類、名前」の**エントリ開始行**か判定して分解する。
+
+    返り値 (breed, name_part, is_start):
+    - 行に「、」があり、先頭（最初の「、」より前）が非空 → エントリ開始。
+      breed=先頭部（語彙内なら種類、語彙外なら誤読された種類）、name_part=残り。
+      **最初の「、」でだけ切る**ので、名前内の中黒読点（当時の読点は現在の「・」
+      の役割も兼ねる。§3.12。例「ゼ、ヴアイキング」）は name_part 側に残る。
+    - それ以外（「、」なし、または先頭が空）→ is_start=False の折り返し行
+      （前の名前の続き。例「タグリオー」「ノ三」）。
     """
-    血統欄の値を（正規化してから）「種類トークン、名前」のエントリ列に
-    分割する。返り値は (entries, unknowns):
+    if "、" in row:
+        pre, rest = row.split("、", 1)
+        if pre != "":
+            return pre, rest, True
+    return None, row, False
+
+
+def split_pedigree(value: str, vocab: list[str],
+                   max_entries: int | None = None) -> tuple[list, list]:
+    """
+    血統欄の値を「種類トークン、名前」のエントリ列に分割する。返り値は
+    (entries, unknowns):
         entries:  [(token|None, name), ...]
-        unknowns: [("prefix"|"fused", text), ...] — 語彙で解決できなかった
-                  トークン部分。suggest がここに曖昧照合を掛ける
-                  （実例: "来サラ"（prefix）、"…インタグリオー漢洋"（fused））
+        unknowns: [("prefix", text), ...] — 語彙で解決できなかった種類トークン
+                  （誤読の疑い）。suggest がここに曖昧照合を掛ける（例「漢洋」→濠洋・
+                  「来サラ」→米サラ）。名前ではなく種類位置の文字列だけを載せる。
 
-    仕組み: 「／」除去後の文字列を「、」で分割すると、
-        先頭片 = トークン1 / 中間片 = 名前k + トークンk+1 / 末尾片 = 名前n
-    になるので、中間片は語彙トークンの**最長サフィックス一致**で
-    名前とトークンに切り分ける（「／」を先に消すのは、折り返しで
-    エントリが物理行をまたぐため。例: "第二四イン／内洋、…"）。
+    仕組み（母の父母セルの特性に沿う。CLAUDE.md §3.5/§3.12）:
+    **「／」（物理改行）を親エントリ境界の一次信号にする。** 母の父と母の母の間には
+    必ず改行が入る（長い名前は途中で折り返して改行しうるが、父母が改行なしで
+    続くことはない）。各物理行を `_entry_start` で判定し、
+    - 「種類、名前」の**開始行** → 新しい親エントリ（最初の「、」でだけ種類を切る）
+    - **折り返し行**（種類なし＝「、」を持たない行） → 直前の名前に連結
+    することで、中黒読点・折り返し・**種類欠落**（純カナ名 例「キキヨー」）・
+    **種類誤読**（漢洋＝濠洋の誤読でも「、を持つ行」で開始行と分かる）を一貫して扱う。
+    行頭の種類が語彙外なら、その文字列を unknowns（prefix）に載せて suggest に回す
+    （トークンには数えない＝誤読を辞書に混入させない）。
 
-    先頭片のサフィックス切り分けは、残り（=トークンなしの先頭名前）が
-    純カナのときだけ許す。トークンなし名は輸入馬等の純カナ実例しかなく
-    （「キキヨー」「アノ」）、漢字を許すと "来サラ"（米サラの誤読）が
-    「来 + サラ」に誤分割されてしまうため。
+    max_entries（フィールド由来。FIELD_MAX_ENTRIES）は開くエントリ数の上限。
+    達したあとの開始行様の行は折り返し扱いにする（3頭目の誤検出防止）。None は上限なし。
+
+    **限界**: 父母が両方とも種類なしの純カナ名（例「ヤツパ／ジーレーカー」）は、
+    折り返し行と種類欠落エントリが content 上区別できない。max_entries=2 で行数が
+    ちょうど2なら各行を1エントリに割る救済のみ（それ以外は最善努力。§3.5 のとおり
+    厳密な父母分割は意味理解を要するため人手レビューに委ねる）。
     """
-    s = normalize(value)
-    if not s:
+    if not value:
         return [], []
-    pieces = s.split("、")
+    vset = set(vocab)
+    rows = [normalize(r) for r in re.split(r"[／/]", value)]
+    rows = [r for r in rows if r]
+    if not rows:
+        return [], []
+    cap = max_entries if max_entries is not None else 10 ** 9
 
     entries: list[tuple[str | None, str]] = []
     unknowns: list[tuple[str, str]] = []
+    cur_tok: str | None = None
+    cur_name = ""
+    started = False
 
-    if len(pieces) == 1:
-        # 「、」なし = トークンなしの名前だけ（例: アンフオーチユネート）
-        entries.append((None, s))
-        return _expand_fusho(entries), unknowns
+    def _join(a: str, b: str) -> str:
+        # 中黒読点を復元しつつ連結（どちらか空なら「、」を挟まない）
+        if not a:
+            return b
+        if not b:
+            return a
+        return a + "、" + b
 
-    # 先頭片: トークンのはず
-    head = pieces[0]
-    pending: str | None = None
-    if head in vocab:
-        pending = head
-    else:
-        matched = False
-        for tok in vocab:  # 長い順
-            if head.endswith(tok) and len(head) > len(tok):
-                remainder = head[: -len(tok)]
-                if _PURE_KANA.fullmatch(remainder):
-                    entries.append((None, remainder))  # 例: キキヨー
-                    pending = tok
-                    matched = True
-                    break
-        if not matched:
-            # トークン位置に未知の文字列（誤読の疑い）。名前としても
-            # 残しつつ、suggest でトークン語彙と曖昧照合させる
-            entries.append((None, head))
-            unknowns.append(("prefix", head))
-            pending = None
+    def flush():
+        nonlocal cur_tok, cur_name, started
+        if started:
+            entries.append((cur_tok, cur_name))
+        cur_tok, cur_name, started = None, "", False
 
-    # 中間片: 名前 + 次のトークン（最長サフィックス一致）
-    for piece in pieces[1:-1]:
-        for tok in vocab:
-            if piece.endswith(tok) and len(piece) >= len(tok):
-                entries.append((pending, piece[: -len(tok)]))
-                pending = tok
-                break
+    for i, row in enumerate(rows):
+        pre, rest, is_start = _entry_start(row, vset)
+        # 行0は必ずエントリ開始（種類なしの純カナ実体＝キキヨーも含む）
+        new_entry = is_start or (i == 0)
+        # 上限に達していれば新エントリを開かず折り返し扱い（3頭目の誤検出防止）
+        if new_entry and started and len(entries) + 1 >= cap:
+            new_entry = False
+
+        if new_entry:
+            flush()
+            started = True
+            if pre is None:
+                cur_tok, cur_name = None, rest         # 種類なし純カナ名（キキヨー）
+            elif pre in vset:
+                cur_tok, cur_name = pre, rest          # 種類、名前
+            else:
+                # 誤読された種類（漢洋→濠洋 等）。トークンには数えず unknowns へ
+                cur_tok, cur_name = None, rest
+                unknowns.append(("prefix", pre))
         else:
-            # トークン境界が見つからない = 次のトークンが誤読されている疑い
-            entries.append((pending, piece))
-            unknowns.append(("fused", piece))
-            pending = None
+            # 折り返し行：前の名前に連結。開始行様の行が上限で折り返しに回った
+            # 場合は「pre、rest」を中黒読点で復元してから連結する
+            frag = _join(pre, rest) if pre is not None else rest
+            cur_name = (_join(cur_name, frag) if pre is not None
+                        else (cur_name + frag if cur_name else frag))
+            started = True
+    flush()
 
-    entries.append((pending, pieces[-1]))
+    # 種類欠落で undersplit したときの救済（§3.5 のユーザー方針「父母の間には
+    # 必ず改行が入る」）。父母が両方とも種類なしの純カナ名だと開始行を種類で
+    # 見つけられず1頭に融合するが、**物理行数がちょうど max_entries** なら
+    # 「改行＝親境界」とみなして各行を1エントリに割る（実例「ヤツパ／ジーレーカー」・
+    # 「濠サラ、ハアリー／ベシー」）。行数が超過（折り返し混在）だと境界が一意に
+    # 定まらないので触らない＝最善努力（厳密分割は人手レビュー。§3.5）。
+    if (max_entries is not None and len(entries) < max_entries
+            and len(rows) == max_entries):
+        entries, unknowns = [], []
+        for row in rows:
+            pre, rest, _ = _entry_start(row, vset)
+            if pre is None:
+                entries.append((None, rest))
+            elif pre in vset:
+                entries.append((pre, rest))
+            else:
+                entries.append((None, rest))
+                unknowns.append(("prefix", pre))
+
     return _expand_fusho(entries), unknowns
 
 
@@ -216,7 +277,9 @@ def build_dictionary(paths: list[Path] | None = None,
     for path in paths:
         for row in vcsv.load_ocr_csv(path):
             for field in PEDIGREE_FIELDS:
-                entries, _ = split_pedigree(row.get(field, "") or "", vocab)
+                entries, _ = split_pedigree(
+                    row.get(field, "") or "", vocab,
+                    max_entries=FIELD_MAX_ENTRIES.get(field))
                 for tok, name in entries:
                     if tok:
                         tokens[tok] += 1
@@ -260,7 +323,32 @@ def _match_name(name: str, names: Counter,
     if not name or not name.strip(WILDCARD):
         return None  # 全部ワイルドカード（例: "〓〓"）は何にでも合うので無意味
     if name in names:
-        return None
+        # 完全一致でも、誤読がコーパス（manual）に混入していれば辞書エントリに
+        # なりうる（実例: OCR「ボートランドベー」＝頻度4、正しくは「ポートランドベー」
+        # ＝頻度9。ボ↔ポ の誤読が正解データ4ページに混入）。字形が近い（あり得る
+        # 誤読＝等長1字置換で conf_pairs）距離1の別エントリが**明確に高頻度**なら、
+        # 誤読の疑いとしてヒント提示する（自動修正はしない・§3.4/§3.11。採否は
+        # 原本を見る人間が決める）。提案「だけ」のセルは注目セルに昇格しない
+        # （flagged_only ではフラグ/NDL不一致のセルに併記されるときだけ表示）ため、
+        # 表示は既に開いているセルに限定されノイズにならない。
+        own = names[name]
+        alts = sorted(
+            (cand for cand in names
+             if cand != name and len(cand) == len(name)
+             and names[cand] > own
+             and levenshtein(name, cand) == 1
+             and _plausible_cand(name, cand, conf_pairs)),
+            key=lambda c: (-names[c], c),
+        )[:3]
+        if not alts:
+            return None
+        return {
+            "kind": "name",
+            "ocr_text": name,
+            "suggestion": "|".join(alts),
+            "distance": 1,
+            "dict_freq": names[alts[0]],
+        }
     wildcards = name.count(WILDCARD)
     threshold = max(1, len(name) // 4) + wildcards
     # 候補選別の第2キー = 実文字（非ワイルドカード）の共有数。
@@ -364,12 +452,15 @@ def build_sire_dictionary(paths: list[Path] | None = None,
     sires: Counter = Counter()
     for path in paths:
         for row in vcsv.load_ocr_csv(path):
-            entries, _ = split_pedigree(row.get("chichi_uma", "") or "", vocab)
+            entries, _ = split_pedigree(
+                row.get("chichi_uma", "") or "", vocab,
+                max_entries=FIELD_MAX_ENTRIES["chichi_uma"])
             for _tok, name in entries:
                 if name:
                     sires[name] += 1
             entries, _ = split_pedigree(
-                row.get("haha_no_fubo", "") or "", vocab)
+                row.get("haha_no_fubo", "") or "", vocab,
+                max_entries=FIELD_MAX_ENTRIES["haha_no_fubo"])
             if entries and entries[0][1]:
                 sires[entries[0][1]] += 1
     return sires
@@ -393,7 +484,8 @@ def find_suggestions(rows: list[dict], names: Counter, tokens: Counter,
         idx = row.get("column_index", "")
         for field in PEDIGREE_FIELDS:
             value = row.get(field, "") or ""
-            entries, unknowns = split_pedigree(value, vocab)
+            entries, unknowns = split_pedigree(
+                value, vocab, max_entries=FIELD_MAX_ENTRIES.get(field))
             # トークンを切り出せた融合片は、名前としての照合をスキップする
             # （トークン提案＋残り部分の照合で二重報告になるため）
             resolved_fused: set[str] = set()

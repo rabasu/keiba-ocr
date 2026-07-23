@@ -130,8 +130,9 @@ def build_flag_index(flags: list[dict]) -> dict[tuple[str, str], list[str]]:
 
 # 牛耕式スクランブルが起きやすいフィールド（2列セルで NDL が上段の左右2字を
 # 横に融合して返し、改行を失う。CLAUDE.md §3.16）。ユーザー指摘の実例は
-# 登録区分・産地に限られる。ここ以外には敷衍しない（勝手に広げない方針）。
-_BOUSTRO_FIELDS = {"kubun_touroku", "sanchi"}
+# 登録区分・産地・種類（例 page31_left 列4: Claude「内／サラ」→ NDL「サ内ラ」＝
+# 内 と サラ の改行を失い字を並べ替え）。ここ以外には敷衍しない（勝手に広げない方針）。
+_BOUSTRO_FIELDS = {"kubun_touroku", "sanchi", "shurui"}
 
 
 def _is_boustrophedon_scramble(claude: str, ndl: str) -> bool:
@@ -688,10 +689,12 @@ _TEMPLATE = """<!DOCTYPE html>
     原本で確認してください）。改名注記が独立した列として検出され、同じ馬が
     2度出ている「幻列」は、列見出しの「幻列として除外」にチェックすると
     修正版CSVから行ごと除かれます（レビュー不要）。
-    <b>原本の印字自体が誤っている</b>と確認できた場合（他巻との突き合わせ等）は、
-    上の入力欄は<b>原本どおりのまま</b>にして、そのセルの「エラッタ」欄に
-    正しい値と根拠を記入してください（保存時に samples/errata.csv に登録され、
-    以後そのセルのフラグは消えます）。
+    <b>原本の印字が誤っている・字が潰れて読めない</b>と確認できたセルは、
+    「エラッタ」欄を使います。<b>上の入力欄は常に原本どおり</b>（読めた字は
+    そのまま／読めない字は[不明]）にしたうえで、①正しい値（原本と違えば
+    誤字修正も推定もまとめて記入・空で登録解除）、②潰れて読めない字を含むなら
+    <b>「判読不能を含む」にチェック</b>、を登録します（samples/errata.csv に
+    保存され、以後そのセルのフラグは消えます）。
     「NDL不一致」（紫）は国会図書館の独立したOCRと読みが食い違うセルで、
     どちらかが誤読の可能性が高いため必ず原本画像と見比べてください。
     「NDL一致」（緑）は独立した2つのOCRが同じ読みをしたセルで、
@@ -1253,20 +1256,23 @@ def render_html(
             # localStorage の値があればJS側で上書きされる。
             err = cell.get("errata") or {}
             sui = err.get("kind") == "推定"
-            done = ("・登録済み（推定）" if sui else "・登録済み（誤字）") \
+            done = ("・登録済み（判読不能あり）" if sui else "・登録済み") \
                 if err else ""
             errata_html = (
                 f'<details class="errata{" has" if err else ""}'
                 f'"{" open" if err else ""}>'
-                f'<summary>エラッタ（原本側の誤字・推定判読）{done}</summary>'
-                f'<div class="enote">原本の印字が誤り: 上の入力欄は原本どおりの'
-                f'まま、正しい値をここに（空にすると登録解除）。字が潰れて'
-                f'判読不能: 他資料で特定した推定値を上の入力欄に採り、下の'
-                f'チェックを入れて根拠を書く（「正しい値」は空でよい＝翻刻値が'
-                f'推定値として記録される）。</div>'
+                f'<summary>エラッタ（原本の誤字・判読不能）{done}</summary>'
+                f'<div class="enote">'
+                f'① <b>上の入力欄</b>＝常に原本どおり（読めた字はそのまま／'
+                f'読めない字は[不明]）。'
+                f'② <b>正しい値</b>（この欄）＝原本と違えば埋める（誤字修正も'
+                f'推定もまとめて正しい全文。空にすると登録解除）。'
+                f'③ <b>判読不能を含む</b>にチェック＝潰れて読めない字が1つでも'
+                f'あれば入れる（eval対象外にする）。誤字と推定が混在する'
+                f'セルは、正しい値に両方を反映しチェックも入れる。</div>'
                 f'<input class="errata-fix" data-col="{_esc(idx)}" '
                 f'data-field="{_esc(cell["field"])}" '
-                f'placeholder="正しい値" '
+                f'placeholder="正しい値（原本と違うとき）" '
                 f'value="{_esc(err.get("corrected", ""))}">'
                 f'<input class="errata-ev" data-col="{_esc(idx)}" '
                 f'data-field="{_esc(cell["field"])}" '
@@ -1275,7 +1281,7 @@ def render_html(
                 f'<label class="ekind"><input type="checkbox" '
                 f'class="errata-kind" data-col="{_esc(idx)}" '
                 f'data-field="{_esc(cell["field"])}"{" checked" if sui else ""}>'
-                f'判読不能（他資料からの推定）</label>'
+                f'判読不能な字を含む</label>'
                 f'</details>'
             )
             cell_html.append(

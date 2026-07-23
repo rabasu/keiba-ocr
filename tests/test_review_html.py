@@ -163,7 +163,7 @@ def test_render_html_emits_errata_inputs():
     assert 'class="errata-ev"' in html_text
     assert 'class="errata-kind"' in html_text      # 推定判読チェック
     assert 'value="鹿児島"' in html_text            # サーバ登録のプリフィル
-    assert "・登録済み（誤字）" in html_text
+    assert "・登録済み" in html_text                 # 誤字（判読不能チェックなし）
     assert "buildErrataCsv" in html_text
     assert "errata_csv" in html_text               # 保存ペイロードに含まれる
     assert "__errata_c__" in html_text             # localStorage キー
@@ -182,7 +182,7 @@ def test_render_html_errata_suitei_prefill():
         for c in col["cells"]:
             c["img_uri"] = ""
     html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
-    assert "・登録済み（推定）" in html_text
+    assert "・登録済み（判読不能あり）" in html_text
     assert 'class="errata-kind" data-col="1" data-field="haha_no_fubo" checked' \
         in html_text
 

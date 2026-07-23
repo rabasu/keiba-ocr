@@ -189,7 +189,8 @@ def _name_in_corpus(field: str, cand: str, names, vocab) -> bool:
     """候補の名前部分がコーパス辞書に完全一致するか（順位付けの裏付け用）。"""
     if names is None or field not in _PEDIGREE:
         return False
-    entries, _ = nd.split_pedigree(cand, vocab)
+    entries, _ = nd.split_pedigree(
+        cand, vocab, max_entries=nd.FIELD_MAX_ENTRIES.get(field))
     return any(name and name in names for _tok, name in entries)
 
 
