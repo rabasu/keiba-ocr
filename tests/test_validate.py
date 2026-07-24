@@ -156,9 +156,10 @@ def test_excluded_fields_skipped_by_validate_rows():
     row = {"column_index": "0",
            "taikou": "一五三",          # 本来は書式違反
            "shori_dosuu": "一一障二一",  # 本来は区切り不確実
-           "kubun_touroku": "六秋／幽呼",  # 本来は未知トークン
            "tokuchou": "星3",            # 本来は算用数字で字種違反
            "shutsuba_club_mei": "年齢超過"}
+    # ※登録区分(kubun_touroku)は 2026-07-23 に除外解除しOCR対象へ戻したため、
+    #   ここでは除外欄の例に使わない（通常どおり検証される）。
     assert v.validate_rows([row], RULES) == []
 
 
@@ -474,8 +475,8 @@ def test_kyuumei_row_is_not_exempt_from_empty_checks():
            "shurui": "", "keiro": "", "sei": "", "nenrei": "", "kubun_touroku": ""}
     flags = v.validate_rows([row], RULES)
     empty = [fl["field"] for fl in flags if any("空欄" in r for r in fl["reasons"])]
-    # kubun_touroku は exclude で検証されないので空欄フラグの対象外
-    assert set(empty) == {"shurui", "keiro", "sei", "nenrei"}, flags
+    # 登録区分(kubun_touroku)は 2026-07-23 に除外解除したので空欄フラグの対象に戻った
+    assert set(empty) == {"shurui", "keiro", "sei", "nenrei", "kubun_touroku"}, flags
 
 
 def test_uma_mei_allows_rename_note_parentheses():

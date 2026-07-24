@@ -85,6 +85,13 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
     rest = m.group(2) or "/"
     if rest == "/":
         return ("index", None)
+    # 登録区分（kubun_touroku）の未確定セルだけをまとめてレビューする専用ページ
+    # （tools/kubun_review.py）。通常レビューと違い output を触らず、保存も
+    # manual の登録区分列だけを外科的に upsert する（2026-07-23）。
+    if rest == "/kubun18":
+        return ("kubun18", None)
+    if rest == "/kubun18/save":
+        return ("kubun18_save", None)
     m2 = re.match(r"^/(review|save)/([^/]+)$", rest)
     if m2 is None or not PAGE_ID_RE.fullmatch(m2.group(2)):
         return None
@@ -319,6 +326,9 @@ def render_index(entries: list[dict], token: str) -> str:
     pending = batch.pending_entries(entries)
     reviewed = [e for e in entries if e["ocr_at"] and e["manual_csv"]]
 
+    # 登録区分の再OCR分（2026-07-23）は全ページ確定済みのため、一覧からの導線は
+    # 撤去した。専用ページ（/kubun18）とルートは休眠状態で残す（将来の巻で
+    # 登録区分が空のセルが出たら直接URLで再利用できる。tools/kubun_review.py）。
     parts = [f"<h2>レビュー待ち（{len(pending)}）</h2>"]
     if pending:
         parts.append("<ul>" +
@@ -461,6 +471,15 @@ class ReviewHandler(BaseHTTPRequestHandler):
             entries = self.server.manifest_loader()
             body = render_index(entries, self.server.token).encode("utf-8")
             self._send(200, body)
+        elif action == "kubun18":
+            from tools import kubun_review as kr
+            try:
+                body = kr.build_html(self.server.root).encode("utf-8")
+            except Exception as e:  # noqa: BLE001 — 画像欠落等。止めない
+                self._send(500, (f"<p>登録区分レビューの生成に失敗: "
+                                 f"{type(e).__name__}: {e}</p>").encode("utf-8"))
+                return
+            self._send(200, body)
         elif action == "review":
             # 既定は選別レビュー（フラグ・NDL不一致・提案・エラッタのある
             # 注目セルのみ）。?all=1 で全項目表示に戻す（HTML側のトグルリンクと対）。
@@ -488,6 +507,24 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         r = route(self.path, self.server.token)
+        if r is not None and r[0] == "kubun18_save":
+            from tools import kubun_review as kr
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                values = payload.get("values")
+                if not isinstance(values, list):
+                    raise ValueError("values が配列ではありません")
+                result = kr.apply_values(self.server.root, values)
+            except (ValueError, json.JSONDecodeError) as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+                return
+            print(f"[save] 登録区分 {result['updated']}セル -> {result['pages']}")
+            self._send_json(200, result)
+            return
         if r is None or r[0] != "save":
             self._send_json(404, {"ok": False, "error": "not found"})
             return
