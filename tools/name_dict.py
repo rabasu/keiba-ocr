@@ -136,7 +136,8 @@ def _entry_start(row: str, vset: set[str]) -> tuple[str | None, str, bool]:
 
 
 def split_pedigree(value: str, vocab: list[str],
-                   max_entries: int | None = None) -> tuple[list, list]:
+                   max_entries: int | None = None,
+                   return_raw: bool = False):
     """
     血統欄の値を「種類トークン、名前」のエントリ列に分割する。返り値は
     (entries, unknowns):
@@ -144,6 +145,13 @@ def split_pedigree(value: str, vocab: list[str],
         unknowns: [("prefix", text), ...] — 語彙で解決できなかった種類トークン
                   （誤読の疑い）。suggest がここに曖昧照合を掛ける（例「漢洋」→濠洋・
                   「来サラ」→米サラ）。名前ではなく種類位置の文字列だけを載せる。
+
+    return_raw=True のときは (entries, unknowns, raw_groups) の3要素を返す。
+    raw_groups は最終 entries と同じ長さで、各エントリを構成した**元の（正規化前）
+    ／区切りセグメント**のリスト。tools/name_audit.py がセル内の1エントリだけを
+    外科的に置換する（他エントリ・旧字体・折り返しの「／」を保つ）ために使う。
+    融合「不詳」の切り離しが起きたエントリは raw を空 [] にする（呼び出し側の
+    「raw_groups の再構成 == 元のセル値」判定で auto-correct を無効化＝保守的）。
 
     仕組み（母の父母セルの特性に沿う。CLAUDE.md §3.5/§3.12）:
     **「／」（物理改行）を親エントリ境界の一次信号にする。** 母の父と母の母の間には
@@ -165,18 +173,27 @@ def split_pedigree(value: str, vocab: list[str],
     厳密な父母分割は意味理解を要するため人手レビューに委ねる）。
     """
     if not value:
-        return [], []
+        return ([], [], []) if return_raw else ([], [])
     vset = set(vocab)
-    rows = [normalize(r) for r in re.split(r"[／/]", value)]
-    rows = [r for r in rows if r]
+    # 正規化前の生セグメントと正規化後を lockstep で保持する（return_raw 用）。
+    raw_all = re.split(r"[／/]", value)
+    norm_all = [normalize(r) for r in raw_all]
+    rows: list[str] = []
+    raws: list[str] = []
+    for norm_seg, raw_seg in zip(norm_all, raw_all):
+        if norm_seg:
+            rows.append(norm_seg)
+            raws.append(raw_seg)
     if not rows:
-        return [], []
+        return ([], [], []) if return_raw else ([], [])
     cap = max_entries if max_entries is not None else 10 ** 9
 
     entries: list[tuple[str | None, str]] = []
+    entry_raws: list[list[str]] = []
     unknowns: list[tuple[str, str]] = []
     cur_tok: str | None = None
     cur_name = ""
+    cur_raw: list[str] = []
     started = False
 
     def _join(a: str, b: str) -> str:
@@ -188,12 +205,13 @@ def split_pedigree(value: str, vocab: list[str],
         return a + "、" + b
 
     def flush():
-        nonlocal cur_tok, cur_name, started
+        nonlocal cur_tok, cur_name, cur_raw, started
         if started:
             entries.append((cur_tok, cur_name))
-        cur_tok, cur_name, started = None, "", False
+            entry_raws.append(cur_raw)
+        cur_tok, cur_name, cur_raw, started = None, "", [], False
 
-    for i, row in enumerate(rows):
+    for i, (row, raw) in enumerate(zip(rows, raws)):
         pre, rest, is_start = _entry_start(row, vset)
         # 行0は必ずエントリ開始（種類なしの純カナ実体＝キキヨーも含む）
         new_entry = is_start or (i == 0)
@@ -204,6 +222,7 @@ def split_pedigree(value: str, vocab: list[str],
         if new_entry:
             flush()
             started = True
+            cur_raw = [raw]
             if pre is None:
                 cur_tok, cur_name = None, rest         # 種類なし純カナ名（キキヨー）
             elif pre in vset:
@@ -218,6 +237,7 @@ def split_pedigree(value: str, vocab: list[str],
             frag = _join(pre, rest) if pre is not None else rest
             cur_name = (_join(cur_name, frag) if pre is not None
                         else (cur_name + frag if cur_name else frag))
+            cur_raw.append(raw)
             started = True
     flush()
 
@@ -229,8 +249,8 @@ def split_pedigree(value: str, vocab: list[str],
     # 定まらないので触らない＝最善努力（厳密分割は人手レビュー。§3.5）。
     if (max_entries is not None and len(entries) < max_entries
             and len(rows) == max_entries):
-        entries, unknowns = [], []
-        for row in rows:
+        entries, entry_raws, unknowns = [], [], []
+        for row, raw in zip(rows, raws):
             pre, rest, _ = _entry_start(row, vset)
             if pre is None:
                 entries.append((None, rest))
@@ -239,47 +259,161 @@ def split_pedigree(value: str, vocab: list[str],
             else:
                 entries.append((None, rest))
                 unknowns.append(("prefix", pre))
+            entry_raws.append([raw])
 
-    return _expand_fusho(entries), unknowns
+    entries, entry_raws = _expand_fusho(entries, entry_raws)
+    if return_raw:
+        return entries, unknowns, entry_raws
+    return entries, unknowns
 
 
-def _expand_fusho(entries: list) -> list:
-    """名前の末尾に融合した「不詳」を独立エントリに切り離す（冒頭コメント参照）。"""
-    result = []
-    for tok, name in entries:
+def _expand_fusho(entries: list, entry_raws: list | None = None):
+    """名前の末尾に融合した「不詳」を独立エントリに切り離す（冒頭コメント参照）。
+
+    entry_raws を渡すと raw も追従させて (entries, entry_raws) を返す。切り離しが
+    起きたエントリは元セル文字列への忠実な逆写像が一意でないため raw を空 [] にする
+    （name_audit 側の「再構成==元値」判定で auto-correct を無効化する保守フラグ）。
+    互換のため entry_raws=None のときは従来どおり entries のリストだけを返す。
+    """
+    result: list = []
+    result_raw: list = []
+    raws = entry_raws if entry_raws is not None else [None] * len(entries)
+    for (tok, name), rw in zip(entries, raws):
         if (name != UNKNOWN_PSEUDO_NAME
                 and name.endswith(UNKNOWN_PSEUDO_NAME)
                 and len(name) > len(UNKNOWN_PSEUDO_NAME)):
             result.append((tok, name[: -len(UNKNOWN_PSEUDO_NAME)]))
             result.append((None, UNKNOWN_PSEUDO_NAME))
+            result_raw.append([])
+            result_raw.append([])
         elif name:
             result.append((tok, name))
+            result_raw.append(rw)
         elif tok:
             result.append((tok, ""))  # 名前が空でもトークン頻度は数える
+            result_raw.append(rw)
+    if entry_raws is not None:
+        return result, result_raw
     return result
+
+
+# ---------------------------------------------------------------------------
+# 母ノ父母の母父/母母分割（派生表現。生データ manual は忠実のまま）
+# ---------------------------------------------------------------------------
+
+def split_haha_no_fubo(value: str, vocab: list[str]
+                       ) -> tuple[tuple, tuple, bool]:
+    """母ノ父母セルを (母父エントリ, 母母エントリ, ambiguous) に分ける。
+
+    エントリは split_pedigree と同じ (token|None, name)。ambiguous=True は
+    「2エントリに割れなかった＝境界が一意に決まらない」で人手確認が要る
+    （純カナ×2で種類トークンが無く物理行が3つ以上、など。§3.5 の限界）。
+    生データ（manual）は変えない。コーパス構築・エクスポート・レビューの
+    注目判定が**同じこの関数**を使う（判定の単一情報源）。
+    """
+    entries, _u = split_pedigree(
+        value, vocab, max_entries=FIELD_MAX_ENTRIES["haha_no_fubo"])
+    real = [(t, n) for t, n in entries if n]
+    segs = [r for r in re.split(r"[／/]", value or "") if normalize(r)]
+    if len(real) >= 2:
+        return real[0], real[1], False
+    # 1エントリしか取れないのに物理行が複数 ＝ 境界不定（融合したゴミ）
+    ambiguous = len(segs) >= 2
+    chichi = real[0] if real else (None, "")
+    return chichi, (None, ""), ambiguous
+
+
+def is_haha_fubo_ambiguous(value: str, vocab: list[str]) -> bool:
+    """母ノ父母セルが母父/母母に一意分割できない（人手確認が要る）か。"""
+    return bool(value) and split_haha_no_fubo(value, vocab)[2]
+
+
+def haha_breed_dropped(value: str, vocab: list[str]) -> bool:
+    """母ノ父母のどちらかの親の種類トークンが語彙外で split に捨てられたか
+    （＝種類が欠落。エクスポートの安全網用）。
+
+    非カタカナの誤読種類は Layer 2（validate_csv）が既にレビューでフラグする。
+    カタカナ接頭辞は中黒読点の輸入馬名（「ゼ、ハーミツト」）と区別できず Layer 2 が
+    免除するため、既知のカタカナ種類（アラ 等）は vocab に入れて解消し、残りは
+    ここでデータセット上に印を付けて気づけるようにする（レビューには重複フラグを
+    足さない＝ノイズ回避）。
+    """
+    if not value:
+        return False
+    _e, unknowns = split_pedigree(
+        value, vocab, max_entries=FIELD_MAX_ENTRIES["haha_no_fubo"])
+    return any(kind == "prefix" for kind, _t in unknowns)
+
+
+def _entry_str(entry: tuple) -> str:
+    """(token, name) を「種類、名前」形（トークンが無ければ名前のみ）に戻す。"""
+    tok, name = entry
+    return (tok + "、" + name) if tok and name else (name or tok or "")
 
 
 # ---------------------------------------------------------------------------
 # 辞書構築（build）
 # ---------------------------------------------------------------------------
 
+def _page_id_of(path: Path) -> str:
+    stem = path.stem
+    return stem[: -len("_manual")] if stem.endswith("_manual") else stem
+
+
+def _effective_value(row: dict, page_id: str, field: str,
+                     errata: dict | None) -> str:
+    """コーパスに投入する血統欄の値。エラッタ登録セルは **corrected（正しい値）**を
+    採る（未登録・corrected 空なら翻刻の生値）。
+
+    コーパス（＝正解の名前の集合）は「原本どおりの誤綴り printed」ではなく
+    「正しい値 corrected」で作るべき（CLAUDE.md autofix-unlock。エラッタで
+    掃除した誤綴りがコーパスに残ると、後段の自動修正バックテストが歪む）。
+    翻刻データ自体（manual）は原本忠実のまま保持し、ここで読み替えるだけ。
+    """
+    raw = row.get(field, "") or ""
+    if not errata:
+        return raw
+    ent = errata.get((page_id, str(row.get("column_index", "")), field))
+    if ent:
+        corr = (ent.get("corrected") or "").strip()
+        if corr:
+            return corr
+    return raw
+
+
 def build_dictionary(paths: list[Path] | None = None,
-                     vocab: list[str] | None = None) -> tuple[Counter, Counter]:
+                     vocab: list[str] | None = None,
+                     apply_errata: bool = True,
+                     errata: dict | None = None) -> tuple[Counter, Counter]:
     """
     正解データ（信頼できる人手レビュー済みCSV）から
     名前→出現回数・種類トークン→出現回数の頻度辞書を作る。
+
+    apply_errata=True（既定）: samples/errata.csv の登録セルは corrected（正しい値）
+    でコーパスに投入する（原本の誤字・表記揺れの掃除をコーパスへ反映。§3.15/
+    autofix-unlock）。errata を渡さなければ既定の errata.csv を読む。apply_errata=False
+    で従来どおり翻刻の生値（printed）から作る。
     """
     vocab = vocab or load_breed_vocab()
     if paths is None:
         paths = sorted(SAMPLES_DIR.glob("*_manual.csv"))
+    if apply_errata and errata is None:
+        errata = vcsv.load_errata()
+    if not apply_errata:
+        errata = None
     names: Counter = Counter()
     tokens: Counter = Counter()
     for path in paths:
+        pid = _page_id_of(path)
         for row in vcsv.load_ocr_csv(path):
             for field in PEDIGREE_FIELDS:
+                value = _effective_value(row, pid, field, errata)
+                # 母ノ父母が母父/母母に一意分割できないセルは、融合したゴミ名を
+                # コーパスに入れない（人手確認待ち。§3.5・レビューで注目セル化）
+                if field == "haha_no_fubo" and is_haha_fubo_ambiguous(value, vocab):
+                    continue
                 entries, _ = split_pedigree(
-                    row.get(field, "") or "", vocab,
-                    max_entries=FIELD_MAX_ENTRIES.get(field))
+                    value, vocab, max_entries=FIELD_MAX_ENTRIES.get(field))
                 for tok, name in entries:
                     if tok:
                         tokens[tok] += 1
@@ -443,24 +577,36 @@ def _is_sire_entry(field: str, entry_index: int) -> bool:
 
 
 def build_sire_dictionary(paths: list[Path] | None = None,
-                          vocab: list[str] | None = None) -> Counter:
+                          vocab: list[str] | None = None,
+                          apply_errata: bool = True,
+                          errata: dict | None = None) -> Counter:
     """種牡馬名（父馬の全エントリ＋母ノ父母の先頭エントリ＝母の父）の頻度辞書。
-    繁殖牝馬名を混ぜない分、馬名だけでの照合精度が上がる。"""
+    繁殖牝馬名を混ぜない分、馬名だけでの照合精度が上がる。
+
+    apply_errata=True（既定）: エラッタ登録セルは corrected でコーパスに投入する
+    （build_dictionary と同じ理由。§3.15/autofix-unlock）。"""
     vocab = vocab or load_breed_vocab()
     if paths is None:
         paths = sorted(SAMPLES_DIR.glob("*_manual.csv"))
+    if apply_errata and errata is None:
+        errata = vcsv.load_errata()
+    if not apply_errata:
+        errata = None
     sires: Counter = Counter()
     for path in paths:
+        pid = _page_id_of(path)
         for row in vcsv.load_ocr_csv(path):
             entries, _ = split_pedigree(
-                row.get("chichi_uma", "") or "", vocab,
+                _effective_value(row, pid, "chichi_uma", errata), vocab,
                 max_entries=FIELD_MAX_ENTRIES["chichi_uma"])
             for _tok, name in entries:
                 if name:
                     sires[name] += 1
+            hv = _effective_value(row, pid, "haha_no_fubo", errata)
+            if is_haha_fubo_ambiguous(hv, vocab):
+                continue  # 境界不定＝母の父を確定できないので入れない
             entries, _ = split_pedigree(
-                row.get("haha_no_fubo", "") or "", vocab,
-                max_entries=FIELD_MAX_ENTRIES["haha_no_fubo"])
+                hv, vocab, max_entries=FIELD_MAX_ENTRIES["haha_no_fubo"])
             if entries and entries[0][1]:
                 sires[entries[0][1]] += 1
     return sires
@@ -545,6 +691,83 @@ def audit_pairs(names: Counter) -> list[tuple[int, str, str]]:
 
 
 # ---------------------------------------------------------------------------
+# データセット・エクスポート（母ノ父母を母父/母母の2カラムに分ける派生層）
+# ---------------------------------------------------------------------------
+
+def export_dataset(out_path: Path, paths: list[Path] | None = None,
+                   vocab: list[str] | None = None,
+                   apply_errata: bool = True) -> dict:
+    """全 manual を1つのデータセットCSVに書き出す（派生層。生データは不変）。
+
+    - 母ノ父母(haha_no_fubo) を **haha_no_chichi / haha_no_haha** の2カラムに分ける
+      （split_haha_no_fubo。「種類、名前」形で出力）。境界不定セルは分けずに
+      haha_no_chichi に全文を残し haha_split_check=要確認 を立てる。
+    - エラッタ登録セルは corrected（正しい値）を全項目に適用（§3.15）。
+    - fields.yaml の exclude:true 欄（体高・特徴・出馬倶楽部・勝利度数）は落とす。
+    - 先頭に page_id 列を足す。行順は ページ順→column_index。
+    生データ（manual）は原本忠実のまま。ここは「今後のデータ化」用の派生出力。
+    """
+    from src.prompts import build_cell_layout  # 遅延 import（exclude 判定用）
+    vocab = vocab or load_breed_vocab()
+    if paths is None:
+        paths = sorted(SAMPLES_DIR.glob("*_manual.csv"))
+    errata = vcsv.load_errata() if apply_errata else None
+    layout = build_cell_layout()
+    excluded = {c["keys"][0] for c in layout if c.get("exclude")}
+
+    # 出力列: manual の列から exclude と haha_no_fubo を除き、haha_no_fubo の
+    # 位置に haha_no_chichi/haha_no_haha を差し込む。先頭に page_id。
+    header_src = None
+    out_rows = []
+    n_amb = 0
+    for path in paths:
+        pid = _page_id_of(path)
+        rows = vcsv.load_ocr_csv(path)
+        if header_src is None and rows:
+            header_src = list(rows[0].keys())
+        for row in rows:
+            o = {"page_id": pid}
+            for col in (header_src or row.keys()):
+                if col in excluded:
+                    continue
+                if col == "haha_no_fubo":
+                    hv = _effective_value(row, pid, "haha_no_fubo", errata)
+                    chichi, haha, amb = split_haha_no_fubo(hv, vocab)
+                    if amb:
+                        n_amb += 1
+                        o["haha_no_chichi"] = hv
+                        o["haha_no_haha"] = ""
+                        o["haha_split_check"] = "要確認(境界)"
+                    else:
+                        o["haha_no_chichi"] = _entry_str(chichi)
+                        o["haha_no_haha"] = _entry_str(haha)
+                        # 種類トークンが語彙外で落ちたセルは印を付ける（安全網）
+                        o["haha_split_check"] = (
+                            "種類要確認" if haha_breed_dropped(hv, vocab) else "")
+                    continue
+                o[col] = _effective_value(row, pid, col, errata)
+            out_rows.append(o)
+
+    # 出力ヘッダを組み立て
+    out_header = ["page_id"]
+    for col in (header_src or []):
+        if col in excluded:
+            continue
+        if col == "haha_no_fubo":
+            out_header += ["haha_no_chichi", "haha_no_haha", "haha_split_check"]
+        else:
+            out_header.append(col)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=out_header, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(out_rows)
+    return {"rows": len(out_rows), "pages": len(paths),
+            "ambiguous": n_amb, "columns": out_header}
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -570,10 +793,21 @@ def main():
     p_sugg.add_argument("csv_path", type=Path)
     p_sugg.add_argument("--out", type=Path, help="提案をCSVに書き出す")
     p_audit = sub.add_parser("audit", help="辞書内の近接エントリ対（表記揺れ疑い）を列挙")
-    for p in (p_build, p_sugg, p_audit):
+    p_export = sub.add_parser(
+        "export", help="母ノ父母を母父/母母に分けたデータセットCSVを書き出す")
+    p_export.add_argument("--out", type=Path, required=True)
+    for p in (p_build, p_sugg, p_audit, p_export):
         p.add_argument("--samples-dir", type=Path, default=None,
                        help="正解データのディレクトリ（既定: samples/）")
     args = parser.parse_args()
+
+    if args.command == "export":
+        paths = (sorted(args.samples_dir.glob("*_manual.csv"))
+                 if args.samples_dir else None)
+        r = export_dataset(args.out, paths=paths)
+        print(f"書き出しました: {args.out}  {r['rows']}行 / {r['pages']}ページ"
+              f" / 母父母カラム分割（要確認 {r['ambiguous']}件）")
+        return
 
     vocab = load_breed_vocab()
     paths = None

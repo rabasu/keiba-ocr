@@ -92,6 +92,13 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
         return ("kubun18", None)
     if rest == "/kubun18/save":
         return ("kubun18_save", None)
+    # 血統名の類似監査（コーパス掃除。tools/name_audit.py）。通常レビューと違い
+    # output を触らず、血統3欄の1セル（さらにセル内の1エントリ）だけを外科的に
+    # upsert する（2026-07-24）。
+    if rest == "/nameaudit":
+        return ("nameaudit", None)
+    if rest == "/nameaudit/save":
+        return ("nameaudit_save", None)
     m2 = re.match(r"^/(review|save)/([^/]+)$", rest)
     if m2 is None or not PAGE_ID_RE.fullmatch(m2.group(2)):
         return None
@@ -343,6 +350,12 @@ def render_index(entries: list[dict], token: str) -> str:
                      "</ul>")
     else:
         parts.append('<p class="empty">レビュー済みのページはまだありません。</p>')
+    # 横断ツール: 血統名の類似監査（コーパス掃除。tools/name_audit.py）。
+    parts.append("<h2>横断ツール</h2><ul>"
+                 f'<li><a href="/t/{token}/nameaudit">'
+                 "<span>馬名の類似監査（コーパス掃除）</span>"
+                 '<span class="meta">似た血統名の入力ミスを採用/却下</span>'
+                 "</a></li></ul>")
     body = "\n".join(parts)
     return _INDEX_TEMPLATE.replace("__BODY__", body).replace("__TOKEN__", token)
 
@@ -480,6 +493,18 @@ class ReviewHandler(BaseHTTPRequestHandler):
                                  f"{type(e).__name__}: {e}</p>").encode("utf-8"))
                 return
             self._send(200, body)
+        elif action == "nameaudit":
+            from tools import name_audit as na
+            q = parse_qs(urlparse(self.path).query)
+            show_all = q.get("all", ["0"])[0] == "1"
+            try:
+                body = na.build_html(
+                    self.server.root, show_all=show_all).encode("utf-8")
+            except Exception as e:  # noqa: BLE001 — 画像欠落等。止めない
+                self._send(500, (f"<p>類似監査の生成に失敗: "
+                                 f"{type(e).__name__}: {e}</p>").encode("utf-8"))
+                return
+            self._send(200, body)
         elif action == "review":
             # 既定は選別レビュー（フラグ・NDL不一致・提案・エラッタのある
             # 注目セルのみ）。?all=1 で全項目表示に戻す（HTML側のトグルリンクと対）。
@@ -523,6 +548,25 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
                 return
             print(f"[save] 登録区分 {result['updated']}セル -> {result['pages']}")
+            self._send_json(200, result)
+            return
+        if r is not None and r[0] == "nameaudit_save":
+            from tools import name_audit as na
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                decisions = payload.get("decisions")
+                if not isinstance(decisions, list):
+                    raise ValueError("decisions が配列ではありません")
+                result = na.apply_corrections(self.server.root, decisions)
+            except (ValueError, json.JSONDecodeError) as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+                return
+            print(f"[save] 類似監査 {result['updated']}件修正"
+                  f"（未反映 {len(result['errors'])}）")
             self._send_json(200, result)
             return
         if r is None or r[0] != "save":

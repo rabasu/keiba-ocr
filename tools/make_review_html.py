@@ -1395,6 +1395,19 @@ def build_html(
     # vocab（種類トークンの閉語彙）は rules 由来で常に用意する（機能3の
     # トークン補完に使う。辞書 names/tokens は正解データ由来なので suggest 時のみ）。
     vocab = nd.load_breed_vocab(rules)
+    # 母ノ父母の母父/母母が一意に分割できないセルを、既存のレビュー画面に
+    # 「注目セル」として出す（別HTMLを作らずフラグに合流させる。ユーザー方針
+    # 2026-07-25）。改行(／)を畳んで母父／母母の2エントリに整えれば解消する。
+    # split は派生層で 447/448 が自動成功。残る境界不定だけをここで人手に回す。
+    for row in rows:
+        hv = row.get("haha_no_fubo", "") or ""
+        if hv.strip() and nd.is_haha_fubo_ambiguous(hv, vocab):
+            key = (str(row.get("column_index", "")), "haha_no_fubo")
+            flag_index.setdefault(key, [])
+            if not any("母父母の境界" in r for r in flag_index[key]):
+                flag_index[key] = flag_index[key] + [
+                    "母父母の境界が不確定（改行／を畳んで母父／母母の2つに"
+                    "整えてください）"]
     # 種類トークン閉語彙の集合（NDL不一致抑制の判定用。eval_normalize と同じ
     # 正規化で作り、セグメントのトークンと同じ土俵で照合する）。
     breed_vocab = {
