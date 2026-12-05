@@ -152,3 +152,24 @@ def test_lattice_extends_to_wrapped_edge_column():
     cands2 = [30.0] + [100 + pitch * i for i in range(1, 13)]
     out2 = segment._lattice_centers(cands2, img_width=1800)
     assert len(out2) == 12
+
+
+def test_reviews_override_resolution(tmp_path):
+    from src.entity import db as dbm
+    from src.entity.pipeline import apply_reviews
+    common = dict(uma_mei="イワイ", haha_uma="内洋、初音", chichi_uma="サラ、イボア",
+                  sei="牡", keiro="鹿")
+    a = _row("v6:1", "v6", 6, 13, nenrei="五", **common)
+    b = _row("v7:1", "v7", 7, 14, nenrei="七", **common)   # 年齢が食い違う → 未確定
+    rows = [a, b]
+    lk = link_rows(rows)
+    res = resolve_all(rows, lk.horse_of, {"B"})
+    assert res.row[("v7:1", "nenrei")].status == "unresolved"
+    con = dbm.connect(tmp_path / "t.sqlite")
+    # 人が昭和7の行で「六」と判断 → 生年に直して両方の行の年齢を引き直す
+    con.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?)",
+                ("v7:1", "nenrei", "六", "2026-12-05T00:00:00", 3.0, ""))
+    assert apply_reviews(con, rows, lk.horse_of, res) == 1
+    assert res.row[("v7:1", "nenrei")].value == "六"
+    assert res.row[("v6:1", "nenrei")].value == "五"
+    assert res.row[("v6:1", "nenrei")].status == "reviewed"

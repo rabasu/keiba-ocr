@@ -31,8 +31,10 @@ CREATE TABLE IF NOT EXISTS row_values (
     row_id TEXT, field TEXT, value TEXT, norm TEXT, status TEXT,
     PRIMARY KEY (row_id, field)
 );
+-- 人の判断。anchor_row はその馬（季ごとの項目ならその行）に属する行の1つ。
+-- 馬IDは対応付けのやり直しで変わりうるので、行で覚えておき、適用時に今の馬IDへ引き直す。
 CREATE TABLE IF NOT EXISTS reviews (
-    horse_id TEXT, field TEXT, value TEXT, decided_at TEXT, seconds REAL, note TEXT
+    anchor_row TEXT, field TEXT, value TEXT, decided_at TEXT, seconds REAL, note TEXT
 );
 """
 

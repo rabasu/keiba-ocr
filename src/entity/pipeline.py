@@ -15,7 +15,8 @@ from pathlib import Path
 
 from src.entity import db as dbm
 from src.entity.link import RowInfo, link_rows
-from src.entity.resolve import HORSE_FIELDS, PER_SEASON, resolve_all
+from src.entity.resolve import BIRTH, HORSE_FIELDS, PER_SEASON, Decision, resolve_all
+from src.entity.textutil import int_to_kansuji, kansuji_to_int
 from src.entity.textutil import norm
 from src.volumes import ALL_FIELDS, Volume
 
@@ -86,6 +87,41 @@ def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path) -> list[R
     return list(rows.values())
 
 
+def apply_reviews(con, rows: list[RowInfo], horse_of: dict[str, str], res) -> int:
+    """人の判断（reviews。tools/pilot_review.py）を確定値として上書きする（状態 reviewed）。
+
+    同じ対象への判断が複数あれば新しいものを採る。年齢は「その行の年齢」として
+    記録されるので、生年に直して同じ馬の各行の年齢を引き直す。
+    """
+    by_id = {r.row_id: r for r in rows}
+    members = defaultdict(list)
+    for r in rows:
+        members[horse_of[r.row_id]].append(r)
+    n = 0
+    for rv in con.execute("SELECT * FROM reviews ORDER BY decided_at"):
+        anchor, f, value = rv["anchor_row"], rv["field"], rv["value"]
+        if anchor not in by_id:
+            continue
+        d = Decision(None, value, norm(value, f), "reviewed", 0, 0, "人の判断")
+        n += 1
+        if f in PER_SEASON:
+            res.row[(anchor, f)] = d
+            continue
+        hid = horse_of[anchor]
+        res.horse[(hid, f)] = d
+        if f in BIRTH:
+            age = kansuji_to_int(d.norm)
+            by = by_id[anchor].season_year - age if age else None
+            for r in members[hid]:
+                v = int_to_kansuji(r.season_year - by) if by is not None and \
+                    1 <= r.season_year - by <= 40 else value
+                res.row[(r.row_id, f)] = Decision(by, v, v, "reviewed", 0, 0, "人の判断")
+        else:
+            for r in members[hid]:
+                res.row[(r.row_id, f)] = d
+    return n
+
+
 def _gt(con) -> dict[tuple[str, str], str]:
     return {(r["row_id"], r["field"]): r["norm"]
             for r in con.execute("SELECT * FROM observations WHERE reader='GT'")}
@@ -118,6 +154,7 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
                     (a, b, s, d, int(ok), repr(det)))
 
     res = resolve_all(rows, lk.horse_of, readers)
+    n_reviews = apply_reviews(con, rows, lk.horse_of, res)
     for (hid, f), d in res.horse.items():
         con.execute("INSERT INTO resolved VALUES (?,?,?,?,?,?,?,?)",
                     (hid, f, d.value, d.norm, d.status, d.n_support, d.n_rival, d.detail))
@@ -126,7 +163,7 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
                     (rid, f, d.value, d.norm, d.status))
     con.commit()
 
-    report = build_report(con, rows, lk, res, readers, vols, seed)
+    report = build_report(con, rows, lk, res, readers, vols, seed, n_reviews)
     export_links_sample(con, rows, lk, out_dir / "links_sample.csv", seed)
     export_horses(con, rows, lk, res, out_dir / "horses.csv")
     return report
@@ -177,7 +214,7 @@ def _pct(a: int, n: int) -> str:
     return f"{a / n * 100:.1f}%" if n else "-"
 
 
-def build_report(con, rows, lk, res, readers, vols, seed) -> str:
+def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
     out: list[str] = []
     w = out.append
     w("# 3巻実証 報告（自動生成）\n")
@@ -221,6 +258,10 @@ def build_report(con, rows, lk, res, readers, vols, seed) -> str:
     w(f"- 人が見る件数: 馬×項目 {unres_h} 件 ＋ 行×季ごとの項目 {unres_r} 件 "
       f"＝ 1頭あたり {(unres_h + unres_r) / len(members):.2f} 件"
       f"（全体 {st['confirmed'] + st['single'] + st['unresolved']} 件中）")
+    if n_reviews:
+        secs = [r[0] for r in con.execute("SELECT seconds FROM reviews") if r[0] is not None]
+        w(f"- 人の判断を反映済み: {n_reviews} 件"
+          + (f"（1件あたり中央値 {sorted(secs)[len(secs) // 2]:.0f} 秒）" if secs else ""))
     tier = Counter(TIER[f] for (h, f), d in res.horse.items() if d.status == "unresolved")
     w(f"- 優先度別（馬×項目）: 馬名・血統 {tier[1]} / 産地・出走 {tier[2]} / 体高・特徴 {tier[3]}\n")
 

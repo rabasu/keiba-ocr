@@ -95,6 +95,12 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
     # 血統名の類似監査（コーパス掃除。tools/name_audit.py）。通常レビューと違い
     # output を触らず、血統3欄の1セル（さらにセル内の1エントリ）だけを外科的に
     # upsert する（2026-07-24）。
+    # 3巻実証の確認ページ（tools/pilot_review.py。docs/pilot_3vol_design.md §7）。
+    # 判断は output/pilot/pilot.sqlite の reviews に記録し、manual/output は触らない。
+    if rest == "/pilot":
+        return ("pilot", None)
+    if rest == "/pilot/save":
+        return ("pilot_save", None)
     if rest == "/nameaudit":
         return ("nameaudit", None)
     if rest == "/nameaudit/save":
@@ -493,6 +499,15 @@ class ReviewHandler(BaseHTTPRequestHandler):
                                  f"{type(e).__name__}: {e}</p>").encode("utf-8"))
                 return
             self._send(200, body)
+        elif action == "pilot":
+            from tools import pilot_review as pr
+            try:
+                body = pr.build_html(self.server.root).encode("utf-8")
+            except Exception as e:  # noqa: BLE001 — 画像欠落等。止めない
+                self._send(500, (f"<p>3巻実証の確認ページの生成に失敗: "
+                                 f"{type(e).__name__}: {e}</p>").encode("utf-8"))
+                return
+            self._send(200, body)
         elif action == "nameaudit":
             from tools import name_audit as na
             q = parse_qs(urlparse(self.path).query)
@@ -548,6 +563,24 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
                 return
             print(f"[save] 登録区分 {result['updated']}セル -> {result['pages']}")
+            self._send_json(200, result)
+            return
+        if r is not None and r[0] == "pilot_save":
+            from tools import pilot_review as pr
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                decisions = payload.get("decisions")
+                if not isinstance(decisions, list):
+                    raise ValueError("decisions が配列ではありません")
+                result = pr.apply_decisions(self.server.root, decisions)
+            except (ValueError, json.JSONDecodeError) as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+                return
+            print(f"[save] 3巻実証の判断 {result['saved']}件")
             self._send_json(200, result)
             return
         if r is not None and r[0] == "nameaudit_save":
