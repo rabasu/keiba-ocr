@@ -121,6 +121,9 @@ def read_pages_claude(
     """
     import anthropic
 
+    from src.env import load_env
+
+    load_env()      # .env の ANTHROPIC_API_KEY（既存の環境変数は上書きしない）
     layout = cell_layout(vol)
     columns: list[tuple[str, list]] = []
     for key, img in pages:
