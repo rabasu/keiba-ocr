@@ -109,6 +109,9 @@ def collect_items(con) -> list[dict]:
             for reader, raw in obs.get((rw, it["field"]), {}).items():
                 cands[raw].append(f"{rw.split(':')[0]}{reader}")
         it["cands"] = sorted(cands.items(), key=lambda kv: -len(kv[1]))
+        # 巻ごとの読み（巻ごとに印字が違うとき、その巻だけ別の値を選べるように）
+        it["row_cands"] = {rw: sorted({raw for raw in obs.get((rw, it["field"]), {}).values()})
+                           for rw in it["rows"]}
         it["names"] = sorted({v for rw in it["rows"]
                               for v in obs.get((rw, "uma_mei"), {}).values() if v})
     items.sort(key=lambda it: (TIER.get(it["field"], 9), it["anchor"]))
@@ -134,6 +137,9 @@ button.save{font-size:14px;padding:6px 14px;background:#1b7f2e;color:#fff;border
 input.free{font-size:15px;padding:5px;width:12em}
 .detail{font-size:11px;color:#999;margin-top:4px}
 .head .row{color:#a35a00;font-size:12px}
+.rowc{font-size:11px;color:#a35a00;margin-top:3px;max-width:220px}
+.rowc button{font-size:12px;padding:2px 5px;margin:2px;border:1px solid #c9a;border-radius:3px;background:#fff8f0}
+.rowc button.sel{background:#a35a00;color:#fff}
 """
 
 _SCRIPT = """
@@ -151,13 +157,20 @@ function pick(id, value) {
                  seconds: ((Date.now() - (seen[id] || T0)) / 1000)};
   el.classList.add('done'); upd();
 }
+function rowpick(id, row, value, btn) {
+  const el = document.getElementById(id);
+  btn.parentNode.querySelectorAll('button').forEach(b => b.classList.toggle('sel', b === btn));
+  decided[id + '|' + row] = {anchor_row: row, field: el.dataset.field, value: value, scope: 'row',
+                             seconds: ((Date.now() - (seen[id] || T0)) / 1000)};
+  upd();
+}
 function free(id) {
   const v = document.getElementById(id).querySelector('input.free').value.trim();
   if (v !== '') pick(id, v);
 }
 function upd() {
   document.getElementById('bar').textContent =
-    `選択済み ${Object.keys(decided).length} / 表示 ${document.querySelectorAll('.item').length}`;
+    `選択済み ${Object.keys(decided).filter(k => !k.includes('|')).length} / 表示 ${document.querySelectorAll('.item').length}`;
 }
 async function save() {
   const ds = Object.values(decided);
@@ -188,8 +201,17 @@ def build_html(root: Path) -> str:
             except Exception as e:  # noqa: BLE001 — 画像欠落で止めない
                 figs.append(f"<figure>画像なし（{html.escape(type(e).__name__)}）</figure>")
                 continue
+            per_row = ""
+            if it["scope"] == "horse" and f not in PER_SEASON and len(it["rows"]) > 1:
+                # 馬全体の値を選んだうえで、この巻だけ印字が違えばここで上書きする
+                rb = "".join(
+                    f'<button data-v="{html.escape(v, quote=True)}" '
+                    f'onclick="rowpick(\'i{k}\', \'{html.escape(rw)}\', this.dataset.v, this)">'
+                    f'{html.escape(v) if v else "（空欄）"}</button>'
+                    for v in it["row_cands"].get(rw, []))
+                per_row = f'<div class="rowc">この巻だけ違う: {rb}</div>'
             figs.append(f'<figure><img src="{uri}"><figcaption>{html.escape(rw)}'
-                        "</figcaption></figure>")
+                        f"</figcaption>{per_row}</figure>")
         btns = []
         for val, who in it["cands"]:
             label = html.escape(val) if val else "（空欄）"
@@ -201,7 +223,9 @@ def build_html(root: Path) -> str:
         names = "・".join(it["names"][:3])
         # 巻の間で食い違った行: 左端の画像（この巻）の印字どおりの値を選ぶ。
         # 他の巻と違っていても、この巻の原本がそう書いてあればそれが正しい翻刻。
-        note = ("" if it["scope"] != "row" else
+        note = (" ｜ <span class=\"row\">巻ごとに印字が違えば、画像の下でその巻だけ別の値を選ぶ</span>"
+                if it["scope"] == "horse" and f not in PER_SEASON and len(it["rows"]) > 1
+                else "" if it["scope"] != "row" else
                 f' ｜ <span class="row">この巻（{html.escape(it["anchor"])}）だけの確認: '
                 "左端の画像の印字どおりに選ぶ（他の巻と違ってよい）</span>")
         blocks.append(
