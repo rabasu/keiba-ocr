@@ -21,7 +21,7 @@ from contextlib import contextmanager
 import numpy as np
 
 from src import ocr, prompts, segment
-from src.volumes import Volume, cell_layout, expand_cells
+from src.volumes import Volume, cell_layout, expand_cells, segment_volume_page
 
 # 巻の欄構成にある新しい欄（fields.yaml に無いもの）のラベルと注記
 EXTRA_FIELD_DEFS = {
@@ -97,10 +97,7 @@ def page_cell_lines(page_bgr: np.ndarray, vol: Volume) -> list[list[list[np.ndar
     """1ページを、読み手Bと同じ切り出しで「列→欄→行画像」に分ける。"""
     layout = cell_layout(vol)
     n = len(layout)
-    cols = segment.segment_page(page_bgr, header_band_frac=vol.header_band)
-    keep = segment.select_table_columns(cols, n)
-    cols = [cols[i] for i in keep]
-    grid = segment.build_row_grid(cols, n, header_band_frac=vol.header_band)
+    cols, grid = segment_volume_page(page_bgr, vol)
     out = []
     for ci, col in enumerate(cols):
         cell_lines = []

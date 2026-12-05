@@ -26,6 +26,7 @@ volumes:
     koma: [111, 115]
     header_band: [0.14, 0.22]
     layout: L6
+    row_heights: [524, 65, 65, 65, 54, 54, 66, 125, 263, 95, 244, 245, 203, 345]
     legend_column: {koma: 111, side: right, index: 0}
     ground_truth: true
   s07s:
@@ -37,6 +38,7 @@ volumes:
     koma: [121, 125]
     header_band: [0.14, 0.22]
     layout: L7
+    row_heights: [498, 62, 60, 62, 118, 61, 118, 248, 62, 230, 230, 192, 330]
   s07a:
     title: 競馬成績書 昭和7年秋季
     pid: "1026115"
@@ -46,6 +48,7 @@ volumes:
     koma: [120, 125]
     header_band: [0.14, 0.22]
     layout: L7
+    row_heights: [488, 65, 65, 66, 126, 65, 126, 265, 66, 246, 247, 204, 380]
 
 # 欄（物理セル）の並び。keys はそのセルから出る項目。split があるセルは
 # 読み取った文字列を src/volumes.py の分割関数で複数項目に分ける。

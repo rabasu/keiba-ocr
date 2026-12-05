@@ -31,7 +31,7 @@ import yaml
 from src import segment
 from tools.eval_csv import normalize as _fold
 from src.volumes import (
-    KEIRO_VOCAB, SEI_VOCAB, Volume, cell_layout, expand_cells,
+    KEIRO_VOCAB, SEI_VOCAB, Volume, cell_layout, expand_cells, segment_volume_page,
 )
 
 DEFAULT_NDLOCR_SRC = "/home/user/ndl-lab/ndlocr-lite/src"
@@ -198,15 +198,12 @@ def read_page(
 ) -> list[dict]:
     """1ページを読む。戻り値は列ごとの dict（column_index・各項目・conf_各項目）。
 
-    列の並びは右→左（読み順）。表の外の列は select_table_columns で落とした上で
-    0 から振り直す（Claude 側の出力も同じ切り出しを使えば index が揃う）。
+    列の並びは右→左（読み順）。切り出しは読み手A・確認画面と共通の
+    segment_volume_page（表の外の列を落として 0 から振り直し、行は巻の型を当てはめる）。
     """
     layout = cell_layout(vol)
     n = len(layout)
-    cols = segment.segment_page(page_bgr, header_band_frac=vol.header_band)
-    keep = segment.select_table_columns(cols, n)
-    cols = [cols[i] for i in keep]
-    grid = segment.build_row_grid(cols, n, header_band_frac=vol.header_band)
+    cols, grid = segment_volume_page(page_bgr, vol)
     rows = []
     for ci, col in enumerate(cols):
         values, confs = [], []

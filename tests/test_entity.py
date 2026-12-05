@@ -201,3 +201,52 @@ def test_age_positional_ten():
     assert kansuji_to_int("一〇") == 10
     assert int_to_kansuji(10) == "一〇"
     assert split_keiro_sei_nenrei("鹿牡一〇")["nenrei"] == "一〇"
+
+
+def _pattern_columns(heights, top=150, n_cols=8, h=2545, w=90, faint=(), extra=(),
+                     tilt=1.0):
+    """型どおりの罫線を引いた合成列。faint の罫線は引かない（薄くて検出できない線）、
+    extra は型に無い偽の線（飾り罫・下端際の影）。列ごとに tilt px ずつ下がる（湾曲）。"""
+    q = np.concatenate([[0], np.cumsum(heights)]) + top
+    cols = []
+    for c in range(n_cols):
+        img = np.full((h, w, 3), 255, np.uint8)
+        for j, y in enumerate(q):
+            if j in faint:
+                continue
+            y = int(y + c * tilt)
+            img[y - 1:y + 2, :] = 0
+        for y in extra:
+            img[int(y) - 1:int(y) + 2, :] = 0
+        cols.append(img)
+    return cols, q
+
+
+def test_pattern_grid_ignores_spurious_and_fills_faint():
+    heights = [498, 62, 60, 62, 118, 61, 118, 248, 62, 230, 230, 192, 330]
+    # 昭和7春の壊れ方: 下端際の偽線（下端から30px）と飾り罫（上端）、薄い罫線2本
+    cols, q = _pattern_columns(heights, faint=(4, 9), extra=(32, 2515))
+    info = {}
+    grid = segment.build_row_grid_pattern(cols, heights, header_band_frac=(0.14, 0.22),
+                                          info=info)
+    for c, g in enumerate(grid):
+        assert len(g) == len(heights) + 1
+        assert max(abs(a - (b + c)) for a, b in zip(g, q)) <= 3
+    assert info["missing"] == [4, 9]
+
+
+def test_pattern_grid_stops_when_template_does_not_fit():
+    heights = [498, 62, 60, 62, 118, 61, 118, 248, 62, 230, 230, 192, 330]
+    other = [520, 65, 65, 65, 54, 54, 66, 125, 263, 95, 244, 245, 203]   # 別の巻の表
+    cols, _ = _pattern_columns(other)
+    try:
+        segment.build_row_grid_pattern(cols, heights, header_band_frac=(0.14, 0.22))
+    except ValueError as e:
+        assert "当てはまりません" in str(e)
+    else:
+        raise AssertionError("型が合わないのに止まらなかった")
+
+
+def test_volumes_have_row_heights():
+    for vol in load_volumes().values():
+        assert vol.row_heights and len(vol.row_heights) == len(cell_layout(vol))

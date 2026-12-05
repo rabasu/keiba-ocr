@@ -2,6 +2,7 @@
 pilot.py — 3巻実証（docs/pilot_3vol_design.md）の実行CLI。
 
   python -m tools.pilot fetch                 # 画像を samples/ に取得（既存はスキップ）
+  python -m tools.pilot layout [--write]      # 巻の型（セル高さの並び）を測る → volumes.yaml
   python -m tools.pilot read-b [--vol s07s]   # 読み手B（NDLOCR-Lite）で読む → output/pilot/B/
   python -m tools.pilot read-b --repost       # 読み直さず後処理だけ掛け直す
   python -m tools.pilot read-a [--vol s07s]   # 読み手A（Claude）で読む → output/pilot/A/（要 APIキー）
@@ -71,6 +72,99 @@ def _load_page(vol: Volume, koma: int, side: str):
     return right if side == "right" else left
 
 
+LAYOUT_AGREE_PX = 6        # 型の各セル高さに「揃っている」とみなすページ間の差
+LAYOUT_EDGE_AGREE_PX = 20  # 最初（馬名）と最後（倶楽部）のセル: 上枠・下枠の位置が揺れる
+                           # （実測 ±15px）。当てはめでも端の罫線は広く探す
+LAYOUT_AGREE_FRAC = 0.6    # 揃っているページがこの割合以上なら型として書いてよい
+
+
+def cmd_layout(args) -> None:
+    """巻ごとに全ページのセル高さを測り、ページ間の多数が揃う並びを型として示す。
+
+    測るのは各ページを独立に検出する従来の build_row_grid。壊れたページが混じっても、
+    セルごとの中央値と「中央値から±6px以内のページ数」を見れば、型が多数のページの
+    合意か分かる。全セルで6割以上のページが揃ったときだけ --write で書き込む。
+    """
+    import numpy as np
+    from src import segment
+    from src.volumes import cell_layout
+    for vol in _select(args.vol):
+        n = len(cell_layout(vol))
+        rows = []
+        for koma, side in vol.pages():
+            try:
+                page = _load_page(vol, koma, side)
+                cols = segment.segment_page(page, header_band_frac=vol.header_band)
+                keep = segment.select_table_columns(cols, n)
+                cols = [cols[i] for i in keep]
+                g = np.array(segment.build_row_grid(cols, n, header_band_frac=vol.header_band))
+            except Exception as e:  # noqa: BLE001 — 測れないページは飛ばして報告
+                print(f"  {koma} {side}: 測れない（{type(e).__name__}）")
+                continue
+            hts = np.diff(np.median(g, axis=0))
+            rows.append(hts)
+            print(f"  {koma} {side:5s} " + " ".join(f"{x:4.0f}" for x in hts))
+        if not rows:
+            print(f"[layout] {vol.vid}: 測れたページがありません")
+            continue
+        arr = np.array(rows)
+        med = np.median(arr, axis=0)
+        tol = np.full(n, float(LAYOUT_AGREE_PX))
+        tol[0] = tol[-1] = LAYOUT_EDGE_AGREE_PX
+        agree = (np.abs(arr - med) <= tol).sum(axis=0)
+        print(f"  中央値     " + " ".join(f"{x:4.0f}" for x in med))
+        print(f"  揃った頁数 " + " ".join(f"{x:4d}" for x in agree) + f"  （/{len(rows)}）")
+        ok = bool(np.all(agree >= LAYOUT_AGREE_FRAC * len(rows)))
+        heights = [round(float(x)) for x in med]
+        print(f"[layout] {vol.vid}: row_heights: {heights}"
+              + ("" if ok else "  ※揃っていないセルがある。画像を目視してから決めること"))
+        if args.write:
+            if not ok:
+                print(f"[layout] {vol.vid}: 揃っていないので書き込まない")
+                continue
+            _write_row_heights(vol.vid, heights)
+            print(f"[layout] {vol.vid}: volumes.yaml に書き込んだ")
+
+
+def _write_row_heights(vid: str, heights: list[int]) -> None:
+    """volumes.yaml の該当巻の row_heights 行を置き換える（無ければ layout 行の後に足す）。
+    コメントを残すため YAML を書き直さず、行単位で編集する。"""
+    from src.volumes import VOLUMES_YAML
+    lines = VOLUMES_YAML.read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"  {vid}:")
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].strip() and not lines[i].startswith("    ")), len(lines))
+    new = f"    row_heights: {heights}"
+    for i in range(start, end):
+        if lines[i].startswith("    row_heights:"):
+            lines[i] = new
+            break
+    else:
+        at = next(i for i in range(start, end) if lines[i].startswith("    layout:"))
+        lines.insert(at + 1, new)
+    VOLUMES_YAML.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+ALIGN_MIN_FRAC = 0.6
+
+
+def alignment_warning(rows: list[dict]) -> str:
+    """セルがずれていないかの点検。欄の形がはっきりした3項目（性・登録区分・体高）が
+    その欄らしい値になっている列の割合を見る。誤読でも6割を割ることはまず無いが、
+    行の区切りが1つずれると全列で外れる（昭和7春の8ページで実際に起きた）。"""
+    import re
+    if not rows:
+        return ""
+    checks = {
+        "性": lambda r: r.get("sei") in ("牡", "牝", "騸"),
+        "登録区分": lambda r: bool(re.search(r"[春秋]", r.get("kubun_touroku", ""))),
+        "体高": lambda r: bool(re.match(r"一、", r.get("taikou", ""))) or not r.get("taikou"),
+    }
+    bad = [name for name, ok in checks.items()
+           if sum(ok(r) for r in rows) < ALIGN_MIN_FRAC * len(rows)]
+    return f"セルのずれの疑い（{'・'.join(bad)} が欄らしくない）" if bad else ""
+
+
 def cmd_read_b(args) -> None:
     if args.repost:
         return _repost_b(args)
@@ -84,7 +178,9 @@ def cmd_read_b(args) -> None:
             t = time.time()
             rows = read_page(reader, _load_page(vol, koma, side), vol)
             write_rows(out, rows)
-            print(f"[B] {out.name}: {len(rows)}列 {time.time() - t:.0f}秒", flush=True)
+            warn = alignment_warning(rows)
+            print(f"[B] {out.name}: {len(rows)}列 {time.time() - t:.0f}秒"
+                  + (f"  ※{warn}" if warn else ""), flush=True)
 
 
 def _repost_b(args) -> None:
@@ -136,10 +232,13 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("fetch", "read-b", "read-a"):
+    for name in ("fetch", "layout", "read-b", "read-a"):
         sp = sub.add_parser(name)
         sp.add_argument("--vol", help="巻ID（カンマ区切り。既定は全巻）")
         sp.add_argument("--force", action="store_true", help="既存の出力も読み直す")
+        if name == "layout":
+            sp.add_argument("--write", action="store_true",
+                            help="揃っていれば volumes.yaml の row_heights に書き込む")
         if name == "read-b":
             sp.add_argument("--repost", action="store_true",
                             help="読み直さず既存の出力に後処理だけ掛け直す")
@@ -148,7 +247,7 @@ def main() -> None:
     sub.add_parser("run")
     sub.add_parser("report")
     args = p.parse_args()
-    {"fetch": cmd_fetch, "read-b": cmd_read_b, "read-a": cmd_read_a,
+    {"fetch": cmd_fetch, "layout": cmd_layout, "read-b": cmd_read_b, "read-a": cmd_read_a,
      "run": cmd_run, "report": cmd_report}[args.cmd](args)
 
 

@@ -1190,3 +1190,165 @@ def segment_page(
     """ページ画像から、右端を先頭とした列画像のリストを返す。"""
     bounds = build_column_bounds(page_bgr, header_band_frac=header_band_frac)
     return [crop_column_dewarped(page_bgr, b) for b in bounds]
+
+
+# --- 巻ごとの型（セル高さの並び）への当てはめ（3巻実証。docs/pilot_3vol_design.md） ---
+#
+# build_row_grid は各ページの罫線をゼロから検出し、薄い罫線・偽線・影のたびに
+# 例外規則を足してきた（CLAUDE.md §3.1・§3.13、昭和7春の下端際の偽線）。巻の中では
+# 表の形はほぼ同じ（実測: セル高さのページ間ばらつき ±3px 以内、3巻とも）なので、
+# 巻ごとに測った「型」を各ページに当てはめる。ページごとに推定するのは縮尺 a と
+# 上下位置 b の2つだけで、型に合わない線（飾り罫・下端際の線・影）は自然に無視され、
+# 検出できない薄い罫線は型の位置で補われる。
+PATTERN_SCALE_RANGE = (0.94, 1.06)   # 同じ巻の中の縮尺の揺れ（スキャンの差）
+PATTERN_MATCH_TOL_PX = 20            # 型の罫線と検出線の対応の許容（最小セル高 ~54px の4割弱）
+PATTERN_EDGE_TOL_PX = 40             # 上枠・下枠（馬名・倶楽部セルは高さの揺れが大きい）
+PATTERN_COLUMN_TOL_PX = 12           # 列ごとの湾曲を補正した後の許容
+PATTERN_MAX_MISSING = 2              # 型の位置で補ってよい内側の罫線の数
+PATTERN_MAX_RESIDUAL_PX = 12         # 型と検出の食い違いの許容（超えれば止める）
+
+
+def _pattern_candidates(column_images: list[np.ndarray]) -> list[np.ndarray]:
+    """列ごとの罫線候補（2つの閾値の和集合）。偽の候補は型に合わないので多くてよい。"""
+    out = []
+    for img in column_images:
+        ys = sorted(set(find_row_rules(img, min_frac=ROW_RULE_MIN_FRACS[0]))
+                    | set(find_row_rules(img, min_frac=ROW_RULE_MIN_FRACS[-1])))
+        out.append(np.array(ys, dtype=float))
+    return out
+
+
+def _count_matches(cands: list[np.ndarray], pos: np.ndarray, tol: float) -> int:
+    n = 0
+    for c in cands:
+        if len(c):
+            n += int(np.sum(np.min(np.abs(c[:, None] - pos[None, :]), axis=0) <= tol))
+    return n
+
+
+def fit_row_pattern(
+    cands: list[np.ndarray], heights: list[float]
+) -> tuple[float, float]:
+    """型（セル高さの並び）を罫線候補に当てはめ、y = a*Q + b の (a, b) を返す。
+
+    当てはめは内側の罫線だけで行う（上枠・下枠は高さの揺れが大きく、下枠の外には
+    下端際の偽線がある）。a は範囲内の格子探索、b は「候補 − a*Q」のヒストグラムの
+    山から選び、一致した (列, 罫線) の数が最大のものを採る。
+    """
+    q = np.concatenate([[0.0], np.cumsum(heights)])
+    inner = q[1:-1]
+    pts = np.concatenate([c for c in cands if len(c)]) if any(len(c) for c in cands) \
+        else np.zeros(0)
+    if not len(pts):
+        raise ValueError("罫線の候補が1本も検出できませんでした")
+    best = (-1, 1.0, 0.0)
+    for a in np.arange(PATTERN_SCALE_RANGE[0], PATTERN_SCALE_RANGE[1] + 1e-9, 0.0025):
+        bs = (pts[:, None] - a * inner[None, :]).ravel()
+        hist, edges = np.histogram(bs, bins=np.arange(bs.min() - 4, bs.max() + 8, 4.0))
+        for i in np.argsort(hist)[-6:]:
+            b = (edges[i] + edges[i + 1]) / 2
+            score = _count_matches(cands, a * inner + b, PATTERN_MATCH_TOL_PX)
+            if score > best[0]:
+                best = (score, float(a), float(b))
+    _, a, b = best
+    # 一致した線の中央値で最小二乗に詰める
+    for _ in range(2):
+        xs, ys = [], []
+        for qk in inner:
+            pred = a * qk + b
+            hits = [float(c[np.argmin(np.abs(c - pred))]) for c in cands
+                    if len(c) and np.min(np.abs(c - pred)) <= PATTERN_MATCH_TOL_PX]
+            if len(hits) >= 2:
+                xs.append(qk)
+                ys.append(float(np.median(hits)))
+        if len(xs) >= 2:
+            a, b = (float(v) for v in np.polyfit(xs, ys, 1))
+    return a, b
+
+
+def build_row_grid_pattern(
+    column_images: list[np.ndarray],
+    heights: list[float],
+    header_band_frac: tuple[float, float] | None = None,
+    info: dict | None = None,
+) -> list[list[int]]:
+    """巻の型を当てはめて、列ごとの罫線位置（len(heights)+1 本）を返す。
+
+    1. ページ全体で型の (a, b) を当てはめる（fit_row_pattern）
+    2. 列ごとの湾曲（列番号に対して滑らか）を、一致した線のずれの中央値から推定して
+       線形トレンドに均す
+    3. 各罫線・各列で、補正後の予測位置の近くの検出線を採り、列方向に均す
+       （_smooth_drifts）。どの列でも見つからない線は型の位置で補う
+    当てはめの検証（いずれかに反すれば例外＝止まって目視を促す）:
+    - 型の位置で補った内側の罫線が PATTERN_MAX_MISSING 本以下
+    - 検出と型の食い違いが PATTERN_MAX_RESIDUAL_PX 以下
+    - 見出し帯（馬名）が馬名セルの中に収まる
+    info を渡すと a・b・補った線・食い違いを書き込む（報告・点検用）。
+    """
+    n_rules = len(heights) + 1
+    cands = _pattern_candidates(column_images)
+    a, b = fit_row_pattern(cands, heights)
+    q = np.concatenate([[0.0], np.cumsum(heights)])
+    pred = a * q + b
+    tols = [PATTERN_EDGE_TOL_PX if j in (0, n_rules - 1) else PATTERN_MATCH_TOL_PX
+            for j in range(n_rules)]
+
+    def nearest(c: np.ndarray, y: float, tol: float) -> float | None:
+        if not len(c):
+            return None
+        k = int(np.argmin(np.abs(c - y)))
+        return float(c[k]) if abs(c[k] - y) <= tol else None
+
+    # 列ごとの湾曲（内側の罫線のずれの中央値）を線形トレンドに均す
+    drifts: list[float | None] = []
+    for c in cands:
+        d = [h - pred[j] for j in range(1, n_rules - 1)
+             if (h := nearest(c, pred[j], PATTERN_MATCH_TOL_PX)) is not None]
+        drifts.append(float(np.median(d)) if len(d) >= 3 else None)
+    col_drift = _smooth_drifts(drifts, max_residual=8.0)
+
+    missing, residuals = [], []
+    per_line: list[list[float]] = []
+    for j in range(n_rules):
+        tol = PATTERN_COLUMN_TOL_PX if 0 < j < n_rules - 1 else tols[j]
+        series = [nearest(c, pred[j] + col_drift[i], tol) for i, c in enumerate(cands)]
+        known = [s for s in series if s is not None]
+        if len(known) >= 2:
+            line = _smooth_drifts(series)
+            if 0 < j < n_rules - 1:    # 上枠・下枠は位置の揺れが本来大きいので数えない
+                residuals.append(abs(float(np.median(
+                    [s - (pred[j] + col_drift[i]) for i, s in enumerate(series)
+                     if s is not None]))))
+        else:
+            line = [float(pred[j] + col_drift[i]) for i in range(len(cands))]
+            missing.append(j)
+        per_line.append(line)
+
+    inner_missing = [j for j in missing if 0 < j < n_rules - 1]
+    max_res = max(residuals) if residuals else 0.0
+    if info is not None:
+        info.update(a=round(a, 4), b=round(b, 1), missing=missing,
+                    max_residual=round(max_res, 1))
+    problems = []
+    if len(inner_missing) > PATTERN_MAX_MISSING:
+        problems.append(f"型の位置で補った罫線が多すぎる {inner_missing}")
+    if max_res > PATTERN_MAX_RESIDUAL_PX:
+        problems.append(f"型と検出の食い違い {max_res:.1f}px")
+    if header_band_frac is not None:
+        h = column_images[0].shape[0]
+        top, bottom = header_band_frac[0] * h, header_band_frac[1] * h
+        if not (pred[0] < top and pred[1] > bottom):
+            problems.append(
+                f"見出し帯 {top:.0f}〜{bottom:.0f} が馬名セル {pred[0]:.0f}〜{pred[1]:.0f} に"
+                "収まらない")
+    if problems:
+        raise ValueError("巻の型がこのページに当てはまりません: " + "; ".join(problems)
+                         + f"（a={a:.4f}, b={b:.1f}）。画像を目視し、名簿のページか・"
+                         "型（volumes.yaml の row_heights）が正しいかを確認してください。")
+
+    grid = []
+    for i, img in enumerate(column_images):
+        h = img.shape[0]
+        positions = sorted(int(round(per_line[j][i])) for j in range(n_rules))
+        grid.append([min(max(p, 0), h - 1) for p in positions])
+    return grid

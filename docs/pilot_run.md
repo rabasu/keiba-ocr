@@ -19,10 +19,24 @@ export NDLOCR_SRC=$(cd ../ndlocr-lite/src && pwd)
 python -m tools.pilot fetch          # samples/ に {PID}_{コマ}.jpg（既存はスキップ）
 ```
 
+## 1b. 巻の型を測る（新しい巻を足したときだけ）
+
+```bash
+python -m tools.pilot layout --vol s07s           # 全ページのセル高さと中央値を表示
+python -m tools.pilot layout --vol s07s --write   # 揃っていれば volumes.yaml に書く
+```
+
+行（セル）の区切りは、巻ごとの「型」（表のセル高さの並び。`config/volumes.yaml` の
+`row_heights`）を各ページに当てはめて決める。型は全ページを測った中央値で、内側の
+セルは全ページが ±6px、最初（馬名）と最後（倶楽部）は ±20px に揃ったときだけ書き込む
+（揃わなければ画像を目視）。3巻ぶんは測定済み。型が当てはまらないページ（名簿でない・
+レイアウトが違う）は読み取りの段階で止まる。
+
 ## 2. 読む
 
 ```bash
 python -m tools.pilot read-b         # 読み手B（無料・CPU。3巻で約10分）→ output/pilot/B/
+                                     # ページごとに「セルのずれの疑い」を点検して表示
 python -m tools.pilot read-a         # 読み手A（Claude、Batch API）→ output/pilot/A/
 ```
 

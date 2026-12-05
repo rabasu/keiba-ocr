@@ -45,6 +45,9 @@ class Volume:
     header_band: tuple[float, float]
     layout_name: str
     ground_truth: bool = False
+    # 巻の型: 表のセル高さの並び（px、上から。欄の数と同じ長さ）。`pilot layout` で
+    # 全ページを測り、ページ間で揃っていることを確かめてから書く。
+    row_heights: tuple[float, ...] | None = None
 
     def pages(self) -> list[tuple[int, str]]:
         """(コマ, 'right'|'left') を読み順に。"""
@@ -70,6 +73,8 @@ def load_volumes() -> dict[str, Volume]:
             season_order=int(v["season_order"]),
             koma=tuple(v["koma"]), header_band=tuple(v["header_band"]),
             layout_name=v["layout"], ground_truth=bool(v.get("ground_truth")),
+            row_heights=tuple(float(x) for x in v["row_heights"])
+            if v.get("row_heights") else None,
         )
     return out
 
@@ -123,3 +128,22 @@ def expand_cells(layout: list[dict], values: list[str]) -> dict[str, str]:
         else:
             row[cell["keys"][0]] = val
     return row
+
+
+def segment_volume_page(page_bgr, vol: Volume, info: dict | None = None):
+    """1ページを列画像と行グリッドに切る（読み手A・B・確認画面で共通）。
+
+    行は巻の型（row_heights）を当てはめて決める（segment.build_row_grid_pattern）。
+    型が当てはまらないページは例外で止まる。戻り値: (列画像のリスト, グリッド)。
+    """
+    from src import segment
+    n = len(cell_layout(vol))
+    if not vol.row_heights or len(vol.row_heights) != n:
+        raise ValueError(f"{vol.vid}: 型（row_heights、{n}個）が volumes.yaml にありません。"
+                         "`python -m tools.pilot layout --vol " + vol.vid + "` で測って書く")
+    cols = segment.segment_page(page_bgr, header_band_frac=vol.header_band)
+    keep = segment.select_table_columns(cols, n)
+    cols = [cols[i] for i in keep]
+    grid = segment.build_row_grid_pattern(cols, list(vol.row_heights),
+                                          header_band_frac=vol.header_band, info=info)
+    return cols, grid

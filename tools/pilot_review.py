@@ -30,7 +30,7 @@ from src import segment  # noqa: E402
 from src.entity import db as dbm  # noqa: E402
 from src.entity.pipeline import LABELS, TIER  # noqa: E402
 from src.entity.resolve import PER_SEASON  # noqa: E402
-from src.volumes import cell_layout, load_volumes  # noqa: E402
+from src.volumes import cell_layout, load_volumes, segment_volume_page  # noqa: E402
 from tools.make_review_html import img_to_data_uri  # noqa: E402
 
 DB_REL = Path("output") / "pilot" / "pilot.sqlite"
@@ -44,12 +44,7 @@ def _page_cells(root: str, vid: str, koma: int, side: str):
     img = cv2.imread(str(Path(root) / "samples" / vol.image_name(koma)))
     right, left = segment.split_spread(img)
     page = right if side == "right" else left
-    n = len(cell_layout(vol))
-    cols = segment.segment_page(page, header_band_frac=vol.header_band)
-    keep = segment.select_table_columns(cols, n)
-    cols = [cols[i] for i in keep]
-    grid = segment.build_row_grid(cols, n, header_band_frac=vol.header_band)
-    return cols, grid
+    return segment_volume_page(page, vol)
 
 
 def cell_image_uri(root: Path, row_id: str, field: str, with_name: bool = False) -> str:
