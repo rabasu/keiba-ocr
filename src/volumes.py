@@ -1,0 +1,125 @@
+"""
+volumes.py
+
+巻（版）ごとの設定（config/volumes.yaml）を読み、ページの列挙・欄の並び・
+複合欄の分割を提供する。3巻実証（docs/pilot_3vol_design.md）用。
+
+既存の単巻パイプライン（src/pipeline.py・fields.yaml）はそのまま残す。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+VOLUMES_YAML = Path(__file__).parent.parent / "config" / "volumes.yaml"
+
+# 全巻共通の出力項目（巻にない項目は空）。shori_izen は L7 の「前季まで」小欄。
+ALL_FIELDS = [
+    "uma_mei", "shori_izen", "shori_dosuu", "shurui", "keiro", "sei", "nenrei",
+    "taikou", "sanchi", "tokuchou", "kubun_touroku", "chichi_uma", "haha_uma",
+    "haha_no_fubo", "shutsuba_club_mei",
+]
+
+# 毛色の閉語彙（長いものから照合する）。validation.yaml の毛色語彙と同じ考え方。
+KEIRO_VOCAB = sorted(
+    ["鹿", "栗", "青", "黒鹿", "栃栗", "芦", "白", "青鹿", "栗粕", "鹿粕", "粕", "月毛",
+     "河原毛", "佐目毛", "黒", "栗毛", "鹿毛"],
+    key=len, reverse=True,
+)
+SEI_VOCAB = ["牡", "牝", "騸"]
+
+
+@dataclass(frozen=True)
+class Volume:
+    vid: str
+    title: str
+    pid: str
+    season_year: int
+    season: str
+    season_order: int
+    koma: tuple[int, int]
+    header_band: tuple[float, float]
+    layout_name: str
+    ground_truth: bool = False
+
+    def pages(self) -> list[tuple[int, str]]:
+        """(コマ, 'right'|'left') を読み順に。"""
+        return [(k, s) for k in range(self.koma[0], self.koma[1] + 1)
+                for s in ("right", "left")]
+
+    def image_name(self, koma: int) -> str:
+        return f"{self.pid}_{koma:04d}.jpg"
+
+
+def _load() -> dict:
+    with open(VOLUMES_YAML, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def load_volumes() -> dict[str, Volume]:
+    data = _load()
+    out = {}
+    for vid, v in data["volumes"].items():
+        out[vid] = Volume(
+            vid=vid, title=v["title"], pid=str(v["pid"]),
+            season_year=int(v["season_year"]), season=v["season"],
+            season_order=int(v["season_order"]),
+            koma=tuple(v["koma"]), header_band=tuple(v["header_band"]),
+            layout_name=v["layout"], ground_truth=bool(v.get("ground_truth")),
+        )
+    return out
+
+
+def cell_layout(vol: Volume) -> list[dict]:
+    """欄の並び。各要素は {keys, max_lines, whole_cell, split}。"""
+    cells = _load()["layouts"][vol.layout_name]
+    return [
+        {
+            "keys": list(c["keys"]),
+            "max_lines": c.get("max_lines"),
+            "whole_cell": bool(c.get("whole_cell", False)),
+            "split": c.get("split"),
+        }
+        for c in cells
+    ]
+
+
+def split_keiro_sei_nenrei(text: str) -> dict[str, str]:
+    """「栗牝七」→ {keiro: 栗, sei: 牝, nenrei: 七}。
+
+    位置ではなく字種で切る（毛色＝閉語彙の接頭、性＝牡牝騸の1字、年齢＝漢数字）。
+    切れない部分は残りを keiro に残して返す（レビューで見えるように）。
+    """
+    t = text.replace("／", "").replace(" ", "").replace("　", "")
+    out = {"keiro": "", "sei": "", "nenrei": ""}
+    # 年齢は末尾の漢数字の連続
+    tail = re.search(r"[一二三四五六七八九十]+$", t)
+    if tail:
+        out["nenrei"] = tail.group(0)
+        t = t[: tail.start()]
+    for i in range(len(t) - 1, -1, -1):
+        if t[i] in SEI_VOCAB:
+            out["sei"] = t[i]
+            rest = t[:i] + t[i + 1:]
+            out["keiro"] = rest
+            return out
+    out["keiro"] = t
+    return out
+
+
+SPLITTERS = {"keiro_sei_nenrei": split_keiro_sei_nenrei}
+
+
+def expand_cells(layout: list[dict], values: list[str]) -> dict[str, str]:
+    """欄ごとの読み取り値（layout と同じ並び）を、項目キー→値 に展開する。"""
+    row = {k: "" for k in ALL_FIELDS}
+    for cell, val in zip(layout, values):
+        if cell["split"]:
+            row.update(SPLITTERS[cell["split"]](val))
+        else:
+            row[cell["keys"][0]] = val
+    return row

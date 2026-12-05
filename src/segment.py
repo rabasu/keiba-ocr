@@ -58,7 +58,8 @@ COLUMN_LINE_GAP_PX = 20
 EDGE_CLIP_DROP_PX = 15
 
 
-def _lattice_centers(centers_asc: list[float], tol: float = 6.0) -> list[float]:
+def _lattice_centers(centers_asc: list[float], tol: float = 6.0,
+                     img_width: int | None = None) -> list[float]:
     """
     列中心の候補を**等ピッチの格子**にロバストに当てはめ、格子から列中心を
     生成して返す（昇順）。候補が3つ未満・格子が当たらない場合は候補をそのまま返す。
@@ -116,7 +117,29 @@ def _lattice_centers(centers_asc: list[float], tol: float = 6.0) -> list[float]:
     inl = np.abs(resid) <= tol
     if inl.sum() < max(3, len(c) * 0.6):
         return centers_asc
-    ks = np.arange(k[inl].min(), k[inl].max() + 1)
+    k_lo, k_hi = int(k[inl].min()), int(k[inl].max())
+    # 端の延長: 格子の外側の隣の格子点に、少し緩い許容で候補があれば列として採る。
+    # 2行に折り返した長い馬名は2行目の分だけ塊の中点がずれ、tol を超えて外れ値に
+    # なる。内側の列は格子の生成範囲に入るので復元されるが、端の列だと範囲外として
+    # 丸ごと落ちる（実例 昭和7春 1036107 koma124右「※イヴニングプレス」: 格子から
+    # +11px で落ち、14列が13列になった）。ノイズは格子から pitch の半分近く外れる
+    # （上の docstring）ので、pitch*0.2 までなら区別できる。
+    # ただしページ端のノイズも格子から十数px外れた位置に出る（実例 6秋 koma126右の
+    # x=30、格子から -16px）。ノイズは画像の端際にしか出ないので、延長は
+    # **画像端から pitch*0.6 以上内側の候補**に限る（実例のイヴニングプレスは
+    # 画像の内側 x=1288）。img_width が無ければ延長しない。
+    ext_tol = max(tol, coef[0] * 0.2)
+    inner = ([coef[0] * 0.6 <= x <= img_width - coef[0] * 0.6 for x in c]
+             if img_width is not None else [False] * len(c))
+
+    def _ext(target: int) -> bool:
+        return any(int(kk) == target and abs(r) <= ext_tol and ok
+                   for kk, r, ok in zip(k, resid, inner))
+    while _ext(k_hi + 1):
+        k_hi += 1
+    while _ext(k_lo - 1):
+        k_lo -= 1
+    ks = np.arange(k_lo, k_hi + 1)
     return [float(coef[0] * x + coef[1]) for x in ks]
 
 
@@ -182,7 +205,8 @@ def find_glyph_centers(
             grp_start, grp_end = s, e
     centers.append((grp_start + grp_end) / 2)
     # 「列でないもの」を落とし、かすれて消えた列を復元する（_lattice_centers）
-    return _lattice_centers(centers) if use_lattice else centers
+    return (_lattice_centers(centers, img_width=header_band.shape[1])
+            if use_lattice else centers)
 
 
 def estimate_pitch(centers: list[float]) -> float:
@@ -735,6 +759,14 @@ def _consensus_template(
     n_cols = len(column_images)
     n_vote = len(voting)
     strong = [c for c in _cluster_rules(voting) if c[1] >= max(2, n_vote / 2)]
+    # 見出し帯より上で表の上枠になれるのは帯に最も近い1本だけ。それより上は
+    # ページの飾り罫・柱の罫（昭和7春 1036107 で y≈32 に全列で出る）なので落とす。
+    # 6秋の巻は帯より上に1本しか無いので挙動は変わらない。
+    if band_y is not None:
+        above = [c for c in strong if c[0] < band_y[0]]
+        if len(above) > 1:
+            nearest = max(above, key=lambda c: c[0])
+            strong = [c for c in strong if c[0] >= band_y[0] or c is nearest]
     while len(strong) > expected:
         strong.remove(min(strong, key=lambda c: (c[1], -c[0])))
 
@@ -788,6 +820,37 @@ def _consensus_template(
         }
         return template, idx_overrides
     return None
+
+
+def select_table_columns(
+    column_images: list[np.ndarray], n_cells: int, min_frac: float = 0.40
+) -> list[int]:
+    """
+    表の列だけを残すための index リストを返す（端から落とす）。
+
+    左ページの余白には節の見出し（例「イ 駈歩、障碍」、昭和7年の巻）が縦書きで
+    あり、見出し帯に掛かると列として検出される。表の外の「列」は、表の水平罫線
+    （過半の列が共有する位置）をほとんど持たない。大きな見出し文字の横画が
+    罫線もどきとして検出されることはあるが、表の罫線の位置には揃わない
+    （実測 koma121左 1026115: 余白の2列が表の罫線と一致したのは 0〜3本）。
+    そこで、過半の列で検出された罫線クラスタとの一致本数が期待本数の半分に
+    満たない列を、端から順に落とす（内側の列は対象外）。
+    """
+    expected = n_cells + 1
+    raw = [find_row_rules(img, min_frac=min_frac) for img in column_images]
+    shared = [y for y, n in _cluster_rules(raw) if n >= max(2, len(raw) / 2)]
+
+    def hits(rules: list[int]) -> int:
+        return sum(1 for y in shared
+                   if any(abs(r - y) <= RULE_CLUSTER_GAP_PX for r in rules))
+
+    counts = [hits(r) for r in raw]
+    lo, hi = 0, len(counts)
+    while hi - lo > 2 and counts[lo] < expected / 2:
+        lo += 1
+    while hi - lo > 2 and counts[hi - 1] < expected / 2:
+        hi -= 1
+    return list(range(lo, hi))
 
 
 def build_row_grid(
