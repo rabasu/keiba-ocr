@@ -23,10 +23,13 @@ from src.volumes import KEIRO_VOCAB, SEI_VOCAB
 
 INVARIANT = ["uma_mei", "shurui", "keiro", "sei", "sanchi", "chichi_uma", "haha_uma",
              "haha_no_fubo", "kubun_touroku"]
-NONEMPTY = ["taikou"]          # 空欄は「値なし」で、値どうしだけを比べる
+NONEMPTY: list[str] = []       # 空欄は「値なし」で、値どうしだけを比べる（現在は該当なし）
 TOKENSET = ["tokuchou"]        # 要素の集合で比べる
 BIRTH = ["nenrei"]             # 生年に換算して比べる
-PER_SEASON = ["shori_izen", "shori_dosuu", "shutsuba_club_mei"]
+# 季ごとに変わる項目は行（その巻のそのセル）ごとに決める。体高も馬の成長で変わる
+# （実測: 昭和6秋「一、五六」→ 7春・7秋「一、五八」。6秋で空欄の馬に7年の値が入る
+# 誤りも出た）ので、巻をまたいで多数決しない。
+PER_SEASON = ["shori_izen", "shori_dosuu", "taikou", "shutsuba_club_mei"]
 HORSE_FIELDS = INVARIANT + NONEMPTY + TOKENSET + BIRTH
 
 READER_PREF = {"A": 0, "B": 1}

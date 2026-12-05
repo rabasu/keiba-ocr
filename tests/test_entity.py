@@ -96,11 +96,21 @@ def test_decide_closed_vocab():
     assert decide(v, "keiro").status == "unresolved"
 
 
-def test_taikou_blank_is_missing_value():
-    v = [Vote("", "r1", "B", "", ""), Vote("一、五五", "r2", "B", "一、五五", "一、五五"),
-         Vote("一、五五", "r3", "B", "一、五五", "一、五五")]
-    d = decide(v, "taikou")
-    assert d.status == "confirmed" and d.norm == "一、五五"
+def test_taikou_is_per_season():
+    # 体高は成長で変わるので、巻をまたいで多数決しない（行ごとに決める）
+    common = dict(uma_mei="イワイ", haha_uma="内洋、初音", chichi_uma="サラ、イボア",
+                  sei="牡", keiro="鹿", nenrei="五")
+    a = _row("v6:1", "v6", 6, 13, taikou={"A": "一、五六", "B": "一、五六"}, **common)
+    b = _row("v7:1", "v7", 7, 14, taikou={"A": "一、五八", "B": "一、五八"},
+             **{**common, "nenrei": "六"})
+    c = _row("v8:1", "v8", 7, 15, taikou={"A": "一、五八", "B": "一、五八"},
+             **{**common, "nenrei": "六"})
+    rows = [a, b, c]
+    lk = link_rows(rows)
+    res = resolve_all(rows, lk.horse_of, {"A", "B"})
+    assert res.row[("v6:1", "taikou")].value == "一、五六"
+    assert res.row[("v6:1", "taikou")].status == "single"
+    assert res.row[("v7:1", "taikou")].value == "一、五八"
 
 
 def test_age_resolved_via_birth_year():
