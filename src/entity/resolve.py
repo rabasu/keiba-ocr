@@ -1,0 +1,144 @@
+"""
+確定判定: 馬 × 項目 ごとに、複数の読み（巻 × 読み手）から値を決める
+（docs/pilot_3vol_design.md §6）。
+
+状態:
+- confirmed  : 同じ値を2つ以上の読みが支持し、それが2つ以上の行（巻）にまたがる。
+- single     : 支持は2つ以上だが1つの行の中だけ（その巻にしか載らない馬で、読み手A=B）。
+               季ごとに変わる項目（勝利度数・出馬倶楽部）は行ごとに判定するので、A=B なら single。
+- unresolved : それ以外（支持1つだけ・対立値が2票以上・同点・検証ルール違反）。人の確認に回す。
+
+「対立値が2票以上なら未確定」は、ある読み手が巻をまたいで同じ誤りを繰り返したとき
+（癖）に、それを多数決で通さないための備えも兼ねる。
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+
+from src.entity.link import RowInfo
+from src.entity.textutil import int_to_kansuji, kansuji_to_int, tokens
+from src.volumes import KEIRO_VOCAB, SEI_VOCAB
+
+INVARIANT = ["uma_mei", "shurui", "keiro", "sei", "sanchi", "chichi_uma", "haha_uma",
+             "haha_no_fubo", "kubun_touroku"]
+NONEMPTY = ["taikou"]          # 空欄は「値なし」で、値どうしだけを比べる
+TOKENSET = ["tokuchou"]        # 要素の集合で比べる
+BIRTH = ["nenrei"]             # 生年に換算して比べる
+PER_SEASON = ["shori_izen", "shori_dosuu", "shutsuba_club_mei"]
+HORSE_FIELDS = INVARIANT + NONEMPTY + TOKENSET + BIRTH
+
+READER_PREF = {"A": 0, "B": 1}
+
+
+@dataclass
+class Vote:
+    key: object        # 比べるための鍵（正規化値・要素集合・生年）
+    row_id: str
+    reader: str
+    raw: str
+    norm: str
+
+
+@dataclass
+class Decision:
+    key: object
+    value: str
+    norm: str
+    status: str
+    n_support: int
+    n_rival: int
+    detail: str
+
+
+def _valid(field: str, norm: str) -> bool:
+    if field == "keiro" and norm:
+        return norm in KEIRO_VOCAB
+    if field == "sei" and norm:
+        return norm in SEI_VOCAB
+    return "[不明]" not in norm
+
+
+def decide(votes: list[Vote], field: str) -> Decision:
+    if field in NONEMPTY and any(v.norm for v in votes):
+        votes = [v for v in votes if v.norm]
+    if not votes:
+        return Decision(None, "", "", "unresolved", 0, 0, "読みなし")
+    groups: dict[object, list[Vote]] = defaultdict(list)
+    for v in votes:
+        groups[v.key].append(v)
+    ranked = sorted(groups.items(),
+                    key=lambda kv: (-len(kv[1]), -len({v.row_id for v in kv[1]})))
+    top_key, top = ranked[0]
+    rival = len(ranked[1][1]) if len(ranked) > 1 else 0
+    rep = min(top, key=lambda v: READER_PREF.get(v.reader, 9))
+    n_rows = len({v.row_id for v in top})
+    summary = " / ".join(f"{g[0].norm or '(空)'}×{len(g)}" for _, g in ranked)
+    if rival and rival == len(top):
+        status, why = "unresolved", "同点"
+    elif rival >= 2:
+        status, why = "unresolved", "対立値が2票以上"
+    elif len(top) >= 2 and n_rows >= 2:
+        status, why = "confirmed", ""
+    elif len(top) >= 2:
+        status, why = "single", ""
+    else:
+        status, why = "unresolved", "支持1つ"
+    if status != "unresolved" and not _valid(field, rep.norm):
+        status, why = "unresolved", "検証ルール違反"
+    return Decision(top_key, rep.raw, rep.norm, status, len(top), rival,
+                    (why + "｜" if why else "") + summary)
+
+
+def _votes(rows: list[RowInfo], field: str, readers: set[str]) -> list[Vote]:
+    out = []
+    for r in rows:
+        for reader, norm in r.reads.get(field, {}).items():
+            if reader not in readers:
+                continue
+            raw = r.raws.get(field, {}).get(reader, norm)
+            if field in TOKENSET:
+                key: object = tokens(norm)
+            elif field in BIRTH:
+                n = kansuji_to_int(norm)
+                if n is None:
+                    key = ("?", norm)
+                else:
+                    key = r.season_year - n
+            else:
+                key = norm
+            out.append(Vote(key, r.row_id, reader, raw, norm))
+    return out
+
+
+@dataclass
+class Resolution:
+    horse: dict[tuple[str, str], Decision]       # (horse_id, field) -> Decision
+    row: dict[tuple[str, str], Decision]         # (row_id, field) -> Decision
+
+
+def resolve_all(rows: list[RowInfo], horse_of: dict[str, str],
+                readers: set[str]) -> Resolution:
+    members: dict[str, list[RowInfo]] = defaultdict(list)
+    for r in rows:
+        members[horse_of[r.row_id]].append(r)
+
+    horse_dec: dict[tuple[str, str], Decision] = {}
+    row_dec: dict[tuple[str, str], Decision] = {}
+    for hid, rs in members.items():
+        for f in HORSE_FIELDS:
+            d = decide(_votes(rs, f, readers), f)
+            horse_dec[(hid, f)] = d
+            for r in rs:
+                if f in BIRTH and isinstance(d.key, int):
+                    age = r.season_year - d.key
+                    v = int_to_kansuji(age) if 1 <= age <= 40 else ""
+                    row_dec[(r.row_id, f)] = Decision(d.key, v, v, d.status, d.n_support,
+                                                      d.n_rival, d.detail)
+                else:
+                    row_dec[(r.row_id, f)] = d
+        for r in rs:
+            for f in PER_SEASON:
+                row_dec[(r.row_id, f)] = decide(_votes([r], f, readers), f)
+    return Resolution(horse=horse_dec, row=row_dec)

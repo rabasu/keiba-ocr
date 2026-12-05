@@ -1,0 +1,154 @@
+"""3巻実証の照合層（src/entity・src/volumes）のテスト。合成データのみ（画像・API不要）。"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import numpy as np
+
+from src import segment
+from src.entity.link import RowInfo, link_rows
+from src.entity.resolve import Vote, decide, resolve_all
+from src.entity.textutil import int_to_kansuji, kansuji_to_int, norm
+from src.volumes import cell_layout, expand_cells, load_volumes, split_keiro_sei_nenrei
+
+
+def test_kansuji_roundtrip():
+    for n in (1, 5, 9, 10, 11, 12, 20, 23):
+        assert kansuji_to_int(int_to_kansuji(n)) == n
+    assert kansuji_to_int("七") == 7
+    assert kansuji_to_int("十二") == 12
+    assert kansuji_to_int("一二") is None   # 区切りが不確実なものは数にしない
+    assert kansuji_to_int("") is None
+
+
+def test_split_keiro_sei_nenrei():
+    assert split_keiro_sei_nenrei("栗牝七") == {"keiro": "栗", "sei": "牝", "nenrei": "七"}
+    assert split_keiro_sei_nenrei("黒鹿／牡十二") == {"keiro": "黒鹿", "sei": "牡", "nenrei": "十二"}
+    # 性が読めないときは残りを毛色側に残す（レビューで見える）
+    assert split_keiro_sei_nenrei("鹿北五") == {"keiro": "鹿北", "sei": "", "nenrei": "五"}
+
+
+def test_volume_layouts():
+    vols = load_volumes()
+    assert len(cell_layout(vols["s06a"])) == 14
+    lay7 = cell_layout(vols["s07s"])
+    assert len(lay7) == 13
+    vals = [""] * 13
+    vals[0], vals[4] = "イワフヂ", "栗牝七"
+    row = expand_cells(lay7, vals)
+    assert row["uma_mei"] == "イワフヂ" and row["sei"] == "牝" and row["nenrei"] == "七"
+
+
+def test_norm_for_comparison():
+    assert norm("日高／靜内村", "sanchi") == norm("日高静内村", "sanchi")
+    assert norm("※イワイ", "uma_mei") == "イワイ"
+    assert norm("ラシカッター", "uma_mei") == norm("ラシカツター", "uma_mei")
+
+
+def _row(rid, vid, year, order, **vals):
+    r = RowInfo(rid, vid, year, order)
+    for f, v in vals.items():
+        readings = v if isinstance(v, dict) else {"B": v}
+        r.reads[f] = {k: norm(x, f) for k, x in readings.items()}
+        r.raws[f] = dict(readings)
+    return r
+
+
+def test_link_requires_more_than_name():
+    # 同名でも生年・母が違えば別の馬（同名異馬。CLAUDE.md §3.12）
+    a = _row("v6:1", "v6", 6, 13, uma_mei="イワイ", nenrei="五", sei="牡", haha_uma="内洋、初音")
+    b = _row("v7:1", "v7", 7, 14, uma_mei="イワイ", nenrei="三", sei="牝", haha_uma="サラ、マリ")
+    c = _row("v7:2", "v7", 7, 14, uma_mei="イワヰ", nenrei="六", sei="牡", haha_uma="内洋、初音")
+    lk = link_rows([a, b, c])
+    assert lk.horse_of["v6:1"] == lk.horse_of["v7:2"]      # 1字違い＋生年・性・母が一致
+    assert lk.horse_of["v6:1"] != lk.horse_of["v7:1"]
+
+
+def test_link_one_row_per_volume():
+    a = _row("v6:1", "v6", 6, 13, uma_mei="イワイ", nenrei="五", haha_uma="内洋、初音")
+    b1 = _row("v7:1", "v7", 7, 14, uma_mei="イワイ", nenrei="六", haha_uma="内洋、初音")
+    b2 = _row("v7:2", "v7", 7, 14, uma_mei="イワイ", nenrei="六", haha_uma="内洋、初音")
+    lk = link_rows([a, b1, b2])
+    assert len({lk.horse_of[x] for x in ("v6:1", "v7:1", "v7:2")}) == 2
+
+
+def _votes(pairs):
+    return [Vote(norm(v, "uma_mei"), rid, rd, v, norm(v, "uma_mei")) for rid, rd, v in pairs]
+
+
+def test_decide_statuses():
+    d = decide(_votes([("r1", "A", "イワイ"), ("r2", "B", "イワイ")]), "uma_mei")
+    assert d.status == "confirmed"
+    d = decide(_votes([("r1", "A", "イワイ"), ("r1", "B", "イワイ")]), "uma_mei")
+    assert d.status == "single"
+    d = decide(_votes([("r1", "A", "イワイ")]), "uma_mei")
+    assert d.status == "unresolved"
+    # 癖への備え: 対立値が2票あれば多数でも確定しない
+    d = decide(_votes([("r1", "A", "イワイ"), ("r2", "A", "イワイ"), ("r3", "A", "イワイ"),
+                       ("r1", "B", "イウイ"), ("r2", "B", "イウイ")]), "uma_mei")
+    assert d.status == "unresolved"
+
+
+def test_decide_closed_vocab():
+    v = [Vote("鹿北", "r1", "A", "鹿北", "鹿北"), Vote("鹿北", "r2", "B", "鹿北", "鹿北")]
+    assert decide(v, "keiro").status == "unresolved"
+
+
+def test_taikou_blank_is_missing_value():
+    v = [Vote("", "r1", "B", "", ""), Vote("一、五五", "r2", "B", "一、五五", "一、五五"),
+         Vote("一、五五", "r3", "B", "一、五五", "一、五五")]
+    d = decide(v, "taikou")
+    assert d.status == "confirmed" and d.norm == "一、五五"
+
+
+def test_age_resolved_via_birth_year():
+    # 年齢の誤読（六→八）があっても、他の手がかりが揃えば同じ馬にまとまり、
+    # 年齢は生年の多数から引き直される
+    common = dict(uma_mei="イワイ", haha_uma="内洋、初音", chichi_uma="サラ、イボア",
+                  sei="牡", keiro="鹿")
+    a = _row("v6:1", "v6", 6, 13, nenrei="五", **common)
+    b = _row("v7:1", "v7", 7, 14, nenrei="六", **common)
+    c = _row("v8:1", "v8", 7, 15, nenrei="八", **common)  # 誤読
+    rows = [a, b, c]
+    lk = link_rows(rows)
+    assert len(set(lk.horse_of.values())) == 1
+    res = resolve_all(rows, lk.horse_of, {"B"})
+    assert res.row[("v6:1", "nenrei")].value == "五"
+    assert res.row[("v8:1", "nenrei")].value == "六"    # 生年から引き直す
+    assert res.row[("v8:1", "nenrei")].status == "confirmed"
+
+
+def _synthetic_columns(n_cols, n_rules, extra_cols=0, h=1200, w=90):
+    """罫線を持つ列 n_cols 本＋罫線の無い余白列 extra_cols 本（末尾）。"""
+    ys = np.linspace(100, h - 100, n_rules).astype(int)
+    cols = []
+    for _ in range(n_cols):
+        img = np.full((h, w, 3), 255, np.uint8)
+        for y in ys:
+            img[y - 1:y + 2, :] = 0
+        cols.append(img)
+    for _ in range(extra_cols):
+        img = np.full((h, w, 3), 255, np.uint8)
+        img[300:340, 20:70] = 0     # 大きな見出し文字のような塊
+        cols.append(img)
+    return cols
+
+
+def test_select_table_columns_drops_margin_columns():
+    cols = _synthetic_columns(6, 14, extra_cols=2)
+    keep = segment.select_table_columns(cols, n_cells=13)
+    assert keep == list(range(6))
+
+
+def test_lattice_extends_to_wrapped_edge_column():
+    # 端の列が折り返しで格子から +11px ずれていても落とさない（画像の内側なら）
+    pitch = 85.0
+    cands = [100 + pitch * i for i in range(12)] + [100 + pitch * 12 + 11]
+    out = segment._lattice_centers(cands, img_width=1800)
+    assert len(out) == 13
+    # 画像の端際（ノイズの出る位置）なら延長しない
+    cands2 = [30.0] + [100 + pitch * i for i in range(1, 13)]
+    out2 = segment._lattice_centers(cands2, img_width=1800)
+    assert len(out2) == 12
