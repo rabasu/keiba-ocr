@@ -599,6 +599,10 @@ MIN_CELL_HEIGHT_PX = 35
 # 0.87）、文字画（位置がばらける）は平均化で埋もれる（同0.25〜0.37）。
 POOLED_RULE_MIN_FRAC = 0.5    # 上の実測 0.37 / 0.82 のほぼ中間
 POOLED_RULE_MAX_THICKNESS = 10
+# 下端際の線を罫線から外す幅（_consensus_template のコメント参照）。実測で表の下枠は
+# 下端から 85px 以上（昭和6秋 100〜117・昭和7秋 85〜101・昭和7春 120〜130）、
+# 下端際の偽線は 17〜49px。
+BOTTOM_EDGE_MARGIN_PX = 60
 
 
 def _template_aligned(
@@ -767,6 +771,12 @@ def _consensus_template(
         if len(above) > 1:
             nearest = max(above, key=lambda c: c[0])
             strong = [c for c in strong if c[0] >= band_y[0] or c is nearest]
+    # ページ下端際の線（綴じ・裁ち落としの影や台紙の縁）は表の罫線ではない。
+    # 昭和7春 1036107 では表の下枠の下、下端から 20〜50px に全列で出て、15本目の
+    # 罫線として採られ、本物の薄い罫線（登録区分と父馬の間など）が落ちて全列で
+    # セルが1つずれた（10ページ中8ページ）。他の巻の下枠は下端から 85px 以上。
+    h_img = column_images[0].shape[0]
+    strong = [c for c in strong if c[0] < h_img - BOTTOM_EDGE_MARGIN_PX]
     while len(strong) > expected:
         strong.remove(min(strong, key=lambda c: (c[1], -c[0])))
 
@@ -786,6 +796,24 @@ def _consensus_template(
                     break
                 ys.append(y)
                 overrides[y] = [y + off for off in offsets]
+            ys.sort()
+
+        if len(ys) < expected:
+            # 過半には届かないが複数列が一致して出した線（薄い罫線が一部の列でだけ
+            # 閾値を越えた）。実測 昭和7春 koma122右: 体高と産地の間の罫線が
+            # 14列中6列でだけ検出され、プーリングでもピークが閾値未満だった。
+            # 縦書きの本文はインク率0.55を越える行を作らないので、数列の一致で十分。
+            medium = sorted(
+                (c for c in _cluster_rules(voting)
+                 if max(3, n_vote / 4) <= c[1] < max(2, n_vote / 2)
+                 and c[0] < h_img - BOTTOM_EDGE_MARGIN_PX
+                 and (band_y is None or c[0] > band_y[1])
+                 and all(abs(c[0] - y) > RULE_CLUSTER_GAP_PX for y in ys)),
+                key=lambda c: -c[1])
+            for y, _support in medium:
+                if len(ys) >= expected:
+                    break
+                ys.append(y)
             ys.sort()
 
         if (len(ys) == expected - 1 and band_y is not None
