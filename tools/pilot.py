@@ -169,10 +169,11 @@ def cmd_read_b(args) -> None:
     if args.repost:
         return _repost_b(args)
     from src.reader_ndl import ParseqReader, read_page
-    reader = ParseqReader()
+    reader = ParseqReader(rec30=args.rec30)
+    bdir = f"B_{args.tag}" if args.tag else "B"
     for vol in _select(args.vol):
         for koma, side in vol.pages():
-            out = page_csv("B", vol, koma, side)
+            out = page_csv(bdir, vol, koma, side)
             if out.exists() and not args.force:
                 continue
             t = time.time()
@@ -219,7 +220,8 @@ def cmd_read_a(args) -> None:
 def cmd_run(args) -> None:
     from src.entity import pipeline as ep
     db = OUT / "pilot.sqlite"
-    report = ep.run_all(db, OUT, load_volumes(), REPO / "samples")
+    report = ep.run_all(db, OUT, load_volumes(), REPO / "samples",
+                        reader_dirs={"B": args.b} if args.b else None)
     (OUT / "report.md").write_text(report, encoding="utf-8")
     print(report)
 
@@ -240,11 +242,14 @@ def main() -> None:
             sp.add_argument("--write", action="store_true",
                             help="揃っていれば volumes.yaml の row_heights に書き込む")
         if name == "read-b":
+            sp.add_argument("--rec30", help="30字モデルの差し替え（追加学習した .onnx）")
+            sp.add_argument("--tag", help="出力を B_<tag> に書く（公開モデルの B と並べて比べる）")
             sp.add_argument("--repost", action="store_true",
                             help="読み直さず既存の出力に後処理だけ掛け直す")
         if name == "read-a":
             sp.add_argument("--model", default="claude-opus-5-5")
-    sub.add_parser("run")
+    rp = sub.add_parser("run")
+    rp.add_argument("--b", help="読み手Bとして使う出力フォルダ（例: B_ft）。既定は B")
     sub.add_parser("report")
     args = p.parse_args()
     {"fetch": cmd_fetch, "layout": cmd_layout, "read-b": cmd_read_b, "read-a": cmd_read_a,

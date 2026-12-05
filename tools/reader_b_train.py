@@ -1,0 +1,396 @@
+"""
+reader_b_train.py
+読み手B（NDLOCR-Lite の文字列認識 PARSeq）を、この名簿の正解データで追加学習する
+（docs/reader_b_training.md）。
+
+  python -m tools.reader_b_train make-data            # 教材（行画像＋正しい文字列）を作る
+  python -m tools.reader_b_train train --ckpt ...     # 国会図書館の学習済みモデルから微調整（GPU）
+  python -m tools.reader_b_train export --ckpt ...    # 読み手Bで使える ONNX に変換
+  python -m tools.reader_b_train check-export --ckpt ...  # 変換手順の検証（下記）
+
+教材:
+- 正解データ samples/pageXX_side_manual.csv（昭和6秋）の各セルを、読み手Bと同じ切り出し
+  （segment_volume_page → split_cell_lines → 上下の削り）で行画像に分け、値を「／」（物理行の
+  区切り）で割った断片と1対1に組にする。行数と断片の数が合わないセルは使わない。
+- **3巻実証の評価に使う6秋イ節（page02〜11）は教材に入れない**（学習前後を同じ物差しで比べるため）。
+- 列の対応は列番号を信じず、今の読み手Bで馬名を読んで正解データの馬名と照らして決める
+  （旧パイプラインの列番号と、巻の型による切り出しの列番号がずれうるため）。
+- 「[不明]」「?」を含む断片、文字リストに無い字を含む断片は使わない。
+
+学習・変換には PyTorch と parseq（https://github.com/baudm/parseq、strhub）が要る。
+教材づくりは onnxruntime と NDLOCR-Lite の clone（環境変数 NDLOCR_SRC）だけで動く。
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import difflib
+import json
+import random
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SAMPLES = REPO / "samples"
+OUT = REPO / "output" / "b_train"
+EVAL_PAGES = range(2, 12)          # 3巻実証の評価に使う6秋イ節（教材に入れない）
+VAL_FRAC = 0.05                    # 教材の一部を学習中の確認用に取り分ける（セル単位で無作為）
+NAME_MATCH_MIN = 0.5               # 列の対応: 読んだ馬名と正解の馬名の一致度の下限
+SKIP_MARKS = ("[不明]", "?", "？")
+# 倒した行画像の高さが、その項目の中央値のこの倍を超えるものは使わない。行の分割が
+# 2行を1枚にまとめてしまったもの（長い馬名の折り返し・母ノ父母のぶら下げ）で、
+# 正しい文字列と画像の行が対応しない。
+MERGED_LINE_RATIO = 1.5
+
+
+def _page_files() -> list[tuple[int, str, Path]]:
+    out = []
+    for p in sorted(SAMPLES.glob("page*_*_manual.csv")):
+        stem = p.name.split("_")
+        n = int(stem[0][4:])
+        out.append((n, stem[1], p))
+    return out
+
+
+def _koma_of(page: int) -> int:
+    return 111 + (page - 2) // 2      # コマ111右 = page02（CLAUDE.md §3.8）
+
+
+def _name_text(reader, cell_img) -> str:
+    from src import segment
+    lines = segment.split_cell_lines(cell_img, max_lines=None)
+    return "".join(reader.read_line(ln)[0] for ln in lines)
+
+
+def _align_columns(names_read: list[str], gt_rows: list[dict]) -> dict[int, dict]:
+    """切り出した列 → 正解データの行。馬名の一致度で1対1に（貪欲・一致度の高い順）。"""
+    def clean(s: str) -> str:
+        return s.replace("／", "").replace(" ", "")
+    cands = []
+    for ci, nm in enumerate(names_read):
+        for g in gt_rows:
+            r = difflib.SequenceMatcher(None, clean(nm), clean(g.get("uma_mei", ""))).ratio()
+            cands.append((r, ci, id(g), g))
+    cands.sort(key=lambda t: -t[0])
+    used_c, used_g, out = set(), set(), {}
+    for r, ci, gid, g in cands:
+        if r < NAME_MATCH_MIN or ci in used_c or gid in used_g:
+            continue
+        used_c.add(ci)
+        used_g.add(gid)
+        out[ci] = g
+    return out
+
+
+def cmd_make_data(args) -> None:
+    import cv2
+    import yaml
+
+    from src import segment
+    from src.reader_ndl import NO_TRIM_KEYS, TRIM_PX, ParseqReader, _trim
+    from src.volumes import cell_layout, load_volumes, segment_volume_page
+
+    vol = load_volumes()["s06a"]           # 正解データは昭和6秋（巻の型は同じ巻のもの）
+    layout = cell_layout(vol)
+    reader = ParseqReader()
+    charset = set(reader.charlist)
+    out = Path(args.out)
+    (out / "img").mkdir(parents=True, exist_ok=True)
+    rng = random.Random(0)
+    stats = {"pages": 0, "pages_skipped": [], "columns": 0, "columns_unmatched": 0,
+             "cells": 0, "cells_count_mismatch": 0, "lines": 0, "lines_skipped": 0}
+    records: list[tuple[str, str, str, str, int]] = []   # (split, 画像, 文字列, 項目, 高さ)
+    exclude = set(EVAL_PAGES) if not args.include_eval else set()
+
+    for page, side, path in _page_files():
+        if page in exclude:
+            continue
+        koma = _koma_of(page)
+        img_path = SAMPLES / vol.image_name(koma)
+        spread = cv2.imread(str(img_path))
+        if spread is None:
+            stats["pages_skipped"].append(f"page{page:02d}_{side}: 画像なし（{img_path.name}）")
+            continue
+        right, left = segment.split_spread(spread)
+        page_img = right if side == "right" else left
+        try:
+            cols, grid = segment_volume_page(page_img, vol)
+        except ValueError as e:
+            stats["pages_skipped"].append(f"page{page:02d}_{side}: 切り出し失敗（{e}）")
+            continue
+        with open(path, encoding="utf-8-sig") as f:
+            gt_rows = list(csv.DictReader(f))
+        cells_by_col = [segment.crop_cells(col, grid[ci]) for ci, col in enumerate(cols)]
+        names = [_name_text(reader, cells[0]) for cells in cells_by_col]
+        match = _align_columns(names, gt_rows)
+        stats["pages"] += 1
+        stats["columns"] += len(cols)
+        stats["columns_unmatched"] += len(cols) - len(match)
+        for ci, g in match.items():
+            for cell_img, cell in zip(cells_by_col[ci], layout):
+                if len(cell["keys"]) != 1:
+                    continue                       # 複合欄（昭和7の毛色・性・年齢など）は対象外
+                key = cell["keys"][0]
+                value = (g.get(key) or "").strip()
+                if not value:
+                    continue
+                lines = segment.split_cell_lines(cell_img, max_lines=cell["max_lines"])
+                parts = value.split("／")
+                stats["cells"] += 1
+                if len(lines) != len(parts):
+                    stats["cells_count_mismatch"] += 1
+                    continue
+                split = "val" if rng.random() < VAL_FRAC else "train"
+                px = 0 if key in NO_TRIM_KEYS else TRIM_PX
+                for li, (ln, text) in enumerate(zip(lines, parts)):
+                    text = text.strip()
+                    if (not text or any(m in text for m in SKIP_MARKS)
+                            or not set(text) <= charset or len(text) > args.max_len):
+                        stats["lines_skipped"] += 1
+                        continue
+                    im = _trim(ln, px)
+                    h, w = im.shape[:2]
+                    if h > w * 0.8:                # 読み手Bと同じく縦の行は横に倒す
+                        im = cv2.rotate(im, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                    rel = f"img/p{page:02d}{side[0]}_c{ci:02d}_{key}_{li}.png"
+                    cv2.imwrite(str(out / rel), im)
+                    records.append((split, rel, text, key, im.shape[0]))
+                    stats["lines"] += 1
+        print(f"[data] page{page:02d}_{side}: 列 {len(cols)}（対応 {len(match)}）"
+              f" 累計 {stats['lines']} 行", flush=True)
+
+    import numpy as np
+    med = {k: float(np.median([r[4] for r in records if r[3] == k]))
+           for k in {r[3] for r in records}}
+    kept = []
+    stats["lines_merged_dropped"] = 0
+    for r in records:
+        if r[4] > med[r[3]] * MERGED_LINE_RATIO:
+            (out / r[1]).unlink(missing_ok=True)
+            stats["lines_merged_dropped"] += 1
+        else:
+            kept.append(r)
+    records = kept
+    stats["lines"] = len(records)
+    for split in ("train", "val"):
+        with open(out / f"{split}.tsv", "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, delimiter="\t", lineterminator="\n")
+            for s, rel, text, _, _ in records:
+                if s == split:
+                    w.writerow([rel, text])
+    stats["train"] = sum(1 for r in records if r[0] == "train")
+    stats["val"] = sum(1 for r in records if r[0] == "val")
+    (out / "stats.json").write_text(json.dumps(stats, ensure_ascii=False, indent=1),
+                                    encoding="utf-8")
+    print(json.dumps(stats, ensure_ascii=False, indent=1))
+
+
+# ---------------------------------------------------------------------------
+# 学習（PyTorch + strhub）。strhub のデータ読み込み（lmdb・imgaug）は使わず、
+# 教材の png/tsv を直接読む（Windows で入れにくい依存を避ける）。
+# ---------------------------------------------------------------------------
+
+def _load_model(ckpt: str):
+    """チェックポイントからモデルを作る。国会図書館の公開チェックポイントは中に
+    設定値（文字リスト等）を pickle で持つので weights_only=False で読む。
+    **信頼できる入手元（lab.ndl.go.jp の公式URL、または自分で学習したもの）の
+    ファイルだけを渡すこと**（pickle は読み込み時に任意のコードを実行できる）。"""
+    import torch
+    from strhub.models.parseq.system import PARSeq
+    ck = torch.load(ckpt, map_location="cpu", weights_only=False)
+    model = PARSeq(**ck["hyper_parameters"])
+    model.load_state_dict(ck["state_dict"])
+    return model
+
+
+def _transform(img_size, augment: bool):
+    import torchvision.transforms as T
+    t = []
+    if augment:
+        # 印刷のかすれ・濃淡・切り出しのずれ程度の軽い揺らぎ（字形を変える変形はしない）
+        t += [T.RandomApply([T.ColorJitter(0.4, 0.4)], p=0.5),
+              T.RandomApply([T.GaussianBlur(3, (0.1, 1.0))], p=0.3),
+              T.RandomAffine(degrees=1.5, translate=(0.02, 0.06), scale=(0.95, 1.05),
+                             fill=255)]
+    t += [T.Resize(tuple(img_size), T.InterpolationMode.BICUBIC),
+          T.ToTensor(), T.Normalize(0.5, 0.5)]
+    return T.Compose(t)
+
+
+class _LineDataset:
+    def __init__(self, root: Path, split: str, transform):
+        self.root = root
+        with open(root / f"{split}.tsv", encoding="utf-8") as f:
+            self.items = [row for row in csv.reader(f, delimiter="\t") if len(row) == 2]
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        from PIL import Image
+        rel, text = self.items[i]
+        img = Image.open(self.root / rel).convert("RGB")
+        return self.transform(img), text
+
+
+def cmd_train(args) -> None:
+    import pytorch_lightning as pl
+    import torch
+    from pytorch_lightning.callbacks import ModelCheckpoint
+    from torch.utils.data import DataLoader
+
+    torch.set_float32_matmul_precision("medium")
+    model = _load_model(args.ckpt)
+    # 微調整なので学習率は元（0.0007）よりずっと小さく、ウォームアップも短めに
+    model.lr = args.lr
+    model.batch_size = args.batch
+    model.warmup_pct = 0.05
+    img_size = model.hparams.img_size
+    data = Path(args.data)
+    train_ds = _LineDataset(data, "train", _transform(img_size, augment=True))
+    val_ds = _LineDataset(data, "val", _transform(img_size, augment=False))
+    print(f"教材 {len(train_ds)} 行・確認用 {len(val_ds)} 行・画像 {img_size}", flush=True)
+    kw = dict(batch_size=args.batch, num_workers=args.workers,
+              persistent_workers=args.workers > 0)
+    train_dl = DataLoader(train_ds, shuffle=True, drop_last=True, **kw)
+    val_dl = DataLoader(val_ds, shuffle=False, **kw)
+    out = Path(args.out)
+    ckpt_cb = ModelCheckpoint(dirpath=out, filename="best", monitor="val_accuracy",
+                              mode="max", save_last=True)
+    trainer = pl.Trainer(
+        max_epochs=args.epochs, max_steps=args.max_steps or -1,
+        accelerator="gpu" if torch.cuda.is_available() and not args.cpu else "cpu",
+        devices=1, precision="16-mixed" if torch.cuda.is_available() and not args.cpu else 32,
+        gradient_clip_val=20, callbacks=[ckpt_cb], default_root_dir=out,
+        log_every_n_steps=10, num_sanity_val_steps=0,
+        limit_val_batches=args.limit_val or 1.0,
+    )
+    if not args.no_baseline:
+        print("学習前の確認用の成績:", flush=True)
+        trainer.validate(model, val_dl)
+    trainer.fit(model, train_dl, val_dl)
+    print(f"保存先: {ckpt_cb.best_model_path}（最良）／ {out / 'last.ckpt'}（最後）")
+
+
+def _patch_mask_for_onnx() -> None:
+    """ONNX 変換の前だけ、因果マスクを bool から等価な float（未来位置 -inf）に置き換える。
+
+    bool のまま書き出すと onnxruntime が実行できない（Where ノード未実装）。国会図書館の手順
+    （train/README.md）は dtype を float に変えるだけで、これだと未来位置に +1 が足されるだけの
+    別の計算になる。ここでは -inf を置いて PyTorch の計算と同じにする（check-export で確認）。
+    """
+    import inspect
+
+    import torch
+    from strhub.models.parseq import model as pm
+    src = inspect.getsource(pm.PARSeq.forward)
+    old = "torch.triu(torch.ones((num_steps, num_steps), dtype=torch.bool, device=self._device), 1)"
+    if old not in src:
+        raise RuntimeError("parseq の版が想定と違う（マスクの行が見つからない）")
+    new = ("torch.triu(torch.full((num_steps, num_steps), float('-inf'), "
+           "device=self._device), 1)")
+    code = "\n".join(line[4:] if line.startswith("    ") else line
+                     for line in src.replace(old, new).splitlines())
+    ns: dict = {}
+    exec(compile(code, pm.__file__, "exec"), {**pm.__dict__, "torch": torch}, ns)
+    pm.PARSeq.forward = ns["forward"]
+
+
+def _export(ckpt: str, out: str) -> None:
+    import torch
+    model = _load_model(ckpt).eval()
+    model.refine_iters = 1
+    model.decode_ar = True
+    _patch_mask_for_onnx()
+    h, w = model.hparams.img_size
+    dummy = torch.randn([1, 3, h, w])
+    kw = {}
+    if "dynamo" in torch.onnx.export.__code__.co_varnames:
+        kw["dynamo"] = False                    # 旧来の書き出し方式（国会図書館の手順と同じ）
+    torch.onnx.export(model, dummy, out, do_constant_folding=True, opset_version=17,
+                      input_names=["input"], output_names=["output"], **kw)
+    print(f"書き出し: {out}")
+
+
+def cmd_export(args) -> None:
+    _export(args.ckpt, args.out)
+
+
+def _prep(im, ih: int, iw: int):
+    """読み手B（reader_ndl.ParseqReader._run）と同じ前処理。"""
+    import cv2
+    import numpy as np
+    h, w = im.shape[:2]
+    if h > w * 0.8:
+        im = cv2.rotate(im, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    x = cv2.resize(im, (iw, ih), interpolation=cv2.INTER_LINEAR)
+    x = np.ascontiguousarray(x[:, :, ::-1]).astype(np.float32) / 127.5 - 1.0
+    return x.transpose(2, 0, 1)[np.newaxis]
+
+
+def cmd_check_export(args) -> None:
+    """変換手順の検証: チェックポイントを ONNX にし、PyTorch のままのモデルと同じ読みを
+    するか、確認用の行画像で比べる（一致しなければ変換手順を疑う）。"""
+    import cv2
+    import numpy as np
+    import onnxruntime
+    import torch
+
+    _export(args.ckpt, args.out)
+    model = _load_model(args.ckpt).eval()
+    sess = onnxruntime.InferenceSession(args.out, providers=["CPUExecutionProvider"])
+    ih, iw = model.hparams.img_size
+    data = Path(args.data)
+    with open(data / "val.tsv", encoding="utf-8") as f:
+        items = [r for r in csv.reader(f, delimiter="\t")][: args.n]
+    same = 0
+    worst = 0.0
+    for rel, _ in items:
+        x = _prep(cv2.imread(str(data / rel)), ih, iw)
+        lo = sess.run(None, {sess.get_inputs()[0].name: x})[0][0]
+        with torch.no_grad():
+            lt = model(torch.from_numpy(x))[0].numpy()
+        same += bool((lo.argmax(1) == lt.argmax(1)).all())
+        worst = max(worst, float(np.abs(lo - lt).max()))
+    print(f"PyTorch と同じ読み: {same}/{len(items)}（出力の差の最大 {worst:.4f}）")
+    if same < len(items):
+        sys.exit(1)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("make-data")
+    d.add_argument("--out", default=str(OUT / "data"))
+    d.add_argument("--max-len", type=int, default=30, help="1行の最大字数（30字モデル）")
+    d.add_argument("--include-eval", action="store_true",
+                   help="評価用の6秋イ節も教材に入れる（評価が甘くなるので通常は使わない）")
+    t = sub.add_parser("train")
+    t.add_argument("--ckpt", required=True, help="国会図書館の学習済みチェックポイント（.ckpt）")
+    t.add_argument("--data", default=str(OUT / "data"))
+    t.add_argument("--out", default=str(OUT / "run"))
+    t.add_argument("--epochs", type=int, default=20)
+    t.add_argument("--max-steps", type=int, default=0)
+    t.add_argument("--batch", type=int, default=64)
+    t.add_argument("--lr", type=float, default=1e-4)
+    t.add_argument("--workers", type=int, default=2)
+    t.add_argument("--limit-val", type=float, default=0)
+    t.add_argument("--cpu", action="store_true")
+    t.add_argument("--no-baseline", action="store_true", help="学習前の確認用成績を省く")
+    e = sub.add_parser("export")
+    e.add_argument("--ckpt", required=True)
+    e.add_argument("--out", default=str(OUT / "parseq-keiba-30.onnx"))
+    c = sub.add_parser("check-export")
+    c.add_argument("--ckpt", required=True)
+    c.add_argument("--data", default=str(OUT / "data"))
+    c.add_argument("--out", default=str(OUT / "check.onnx"))
+    c.add_argument("--n", type=int, default=200)
+    args = p.parse_args()
+    {"make-data": cmd_make_data, "train": cmd_train, "export": cmd_export,
+     "check-export": cmd_check_export}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

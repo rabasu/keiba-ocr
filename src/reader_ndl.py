@@ -49,7 +49,9 @@ STRIP_CHARS = "{}[]\\|「」｛｝［］"
 class ParseqReader:
     """PARSeq の行認識。文字ごとの確率の最小値を確信度として返す。"""
 
-    def __init__(self, ndl_src: str | None = None):
+    def __init__(self, ndl_src: str | None = None, rec30: str | None = None):
+        """rec30: 30字モデルの差し替え（追加学習したモデル。tools/reader_b_train.py）。
+        省略時は環境変数 NDLOCR_REC30、それも無ければ国会図書館の公開モデル。"""
         import onnxruntime  # 遅延 import（読み手Bを使わない処理に依存を持ち込まない）
 
         src = Path(ndl_src or os.environ.get("NDLOCR_SRC", DEFAULT_NDLOCR_SRC))
@@ -59,9 +61,11 @@ class ParseqReader:
         opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
         self.sessions = {}
+        rec30 = rec30 or os.environ.get("NDLOCR_REC30")
         for name in (MODEL_30, MODEL_50):
+            path = Path(rec30) if (name == MODEL_30 and rec30) else src / "model" / name
             sess = onnxruntime.InferenceSession(
-                str(src / "model" / name), opts, providers=["CPUExecutionProvider"])
+                str(path), opts, providers=["CPUExecutionProvider"])
             h, w = sess.get_inputs()[0].shape[2:]
             self.sessions[name] = (sess, int(h), int(w))
 
