@@ -3,6 +3,7 @@ pilot.py — 3巻実証（docs/pilot_3vol_design.md）の実行CLI。
 
   python -m tools.pilot fetch                 # 画像を samples/ に取得（既存はスキップ）
   python -m tools.pilot read-b [--vol s07s]   # 読み手B（NDLOCR-Lite）で読む → output/pilot/B/
+  python -m tools.pilot read-b --repost       # 読み直さず後処理だけ掛け直す
   python -m tools.pilot read-a [--vol s07s]   # 読み手A（Claude）で読む → output/pilot/A/（要 APIキー）
   python -m tools.pilot run                   # 取り込み→対応付け→確定判定→評価・報告
   python -m tools.pilot report                # 報告だけ再表示
@@ -71,6 +72,8 @@ def _load_page(vol: Volume, koma: int, side: str):
 
 
 def cmd_read_b(args) -> None:
+    if args.repost:
+        return _repost_b(args)
     from src.reader_ndl import ParseqReader, read_page
     reader = ParseqReader()
     for vol in _select(args.vol):
@@ -82,6 +85,20 @@ def cmd_read_b(args) -> None:
             rows = read_page(reader, _load_page(vol, koma, side), vol)
             write_rows(out, rows)
             print(f"[B] {out.name}: {len(rows)}列 {time.time() - t:.0f}秒", flush=True)
+
+
+def _repost_b(args) -> None:
+    """読み直さずに、既存のB出力へ後処理（罫線の「一」落とし等）だけ掛け直す（冪等）。"""
+    from src.reader_ndl import clean_row
+    for vol in _select(args.vol):
+        for koma, side in vol.pages():
+            path = page_csv("B", vol, koma, side)
+            if not path.exists():
+                continue
+            with open(path, encoding="utf-8") as f:
+                rows = [clean_row(r) for r in csv.DictReader(f)]
+            write_rows(path, rows)
+            print(f"[B] 後処理 {path.name}")
 
 
 def cmd_read_a(args) -> None:
@@ -123,6 +140,9 @@ def main() -> None:
         sp = sub.add_parser(name)
         sp.add_argument("--vol", help="巻ID（カンマ区切り。既定は全巻）")
         sp.add_argument("--force", action="store_true", help="既存の出力も読み直す")
+        if name == "read-b":
+            sp.add_argument("--repost", action="store_true",
+                            help="読み直さず既存の出力に後処理だけ掛け直す")
         if name == "read-a":
             sp.add_argument("--model", default="claude-opus-5-5")
     sub.add_parser("run")

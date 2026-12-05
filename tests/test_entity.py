@@ -173,3 +173,31 @@ def test_reviews_override_resolution(tmp_path):
     assert res.row[("v7:1", "nenrei")].value == "六"
     assert res.row[("v6:1", "nenrei")].value == "五"
     assert res.row[("v6:1", "nenrei")].status == "reviewed"
+
+
+def test_reader_b_dash_cleanup():
+    from src.reader_ndl import clean_dashes as c
+    # 名前: 行頭・行末の罫線「一」を落とす。数の「第二十一」「第八一」は残す
+    assert c("サラ、フリーボー／一ン", "chichi_uma") == "サラ、フリーボー／ン"
+    assert c("サラ、パーナムビ／一ユコー一", "chichi_uma") == "サラ、パーナムビ／ユコー"
+    assert c("内サラ、第二十一／インタグリオー", "chichi_uma") == "内サラ、第二十一／インタグリオー"
+    assert c("内アア、第八一ブ／ラマンテー", "chichi_uma") == "内アア、第八一ブ／ラマンテー"
+    # 年齢: 位取りの「一〇」は残す
+    assert c("八一", "nenrei") == "八" and c("一五一", "nenrei") == "五"
+    assert c("一〇", "nenrei") == "一〇"
+    # 特徴: 脚の白「一白」は行の境目で割れていても1つ残す
+    assert c("流星、珠目上、左一／一二白一", "tokuchou") == "流星、珠目上、左／二白"
+    assert c("星、鼻白、左後一／一白一", "tokuchou") == "星、鼻白、左後一／白"
+    assert c("一流星、珠目上", "tokuchou") == "流星、珠目上"
+    assert c("星、珠目正、右前一後三白", "tokuchou") == "星、珠目正、右前後三白"
+    # 体高・勝利度数・登録区分の「一」は本物
+    assert c("一、六一", "taikou") == "一、六一"
+    assert c("一春／日呼", "kubun_touroku") == "一春／日呼"
+    for v, f in [("流星、珠目上、左一／一二白一", "tokuchou"), ("八一", "nenrei")]:
+        assert c(c(v, f), f) == c(v, f)     # 冪等（--repost を何度掛けてもよい）
+
+
+def test_age_positional_ten():
+    assert kansuji_to_int("一〇") == 10
+    assert int_to_kansuji(10) == "一〇"
+    assert split_keiro_sei_nenrei("鹿牡一〇")["nenrei"] == "一〇"

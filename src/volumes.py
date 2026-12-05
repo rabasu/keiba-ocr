@@ -97,7 +97,7 @@ def split_keiro_sei_nenrei(text: str) -> dict[str, str]:
     t = text.replace("／", "").replace(" ", "").replace("　", "")
     out = {"keiro": "", "sei": "", "nenrei": ""}
     # 年齢は末尾の漢数字の連続
-    tail = re.search(r"[一二三四五六七八九十]+$", t)
+    tail = re.search(r"[一二三四五六七八九十〇]+$", t)
     if tail:
         out["nenrei"] = tail.group(0)
         t = t[: tail.start()]

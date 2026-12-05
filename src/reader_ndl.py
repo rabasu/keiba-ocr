@@ -20,9 +20,11 @@ reader_ndl.py
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import cv2
+
 import numpy as np
 import yaml
 
@@ -121,6 +123,76 @@ def _post(text: str, keys: list[str]) -> str:
     return t
 
 
+# --- 罫線・汚れの「一」 -------------------------------------------------------------
+# 読み手Bは、行画像の上下に残った罫線や汚れを「一」と読む（昭和6秋の正解データとの
+# 比較で、父馬の誤りの過半・特徴の誤りの大半・年齢「八一」等がこれ）。行の切り出しを
+# 削り込むと本物の字の端も落ちるので、読んだ後に字種の文脈で落とす。読み手Aは独立に
+# 読むので、この規則はBにだけ掛ける（2人の読みを同じ規則で寄せない）。
+_NUM_FOR_TRAIL = "十第百"          # 行末の「一」が本物になりうる直前の字（第二十一・第一）
+_LEG_NUM = "二三四五六七八九"
+DASH_NAME_FIELDS = {"uma_mei", "chichi_uma", "haha_uma", "haha_no_fubo", "sanchi",
+                    "shutsuba_club_mei"}
+
+
+def _strip_line_dashes(s: str, keep_trailing_after: str = _NUM_FOR_TRAIL):
+    lead = trail = False
+    while s.startswith("一") and len(s) > 1 and s[1] not in "十〇":
+        s, lead = s[1:], True
+    while s.endswith("一") and len(s) > 1 and s[-2] not in keep_trailing_after:
+        s, trail = s[:-1], True
+    return s, lead, trail
+
+
+def clean_dashes(value: str, field: str) -> str:
+    """罫線由来の「一」を落とす（冪等）。
+
+    - 名前・産地・倶楽部: 各物理行の頭と末尾の「一」（行末の「十一」「第一」は残す）。
+      既知の取りこぼし: 名前が本当に「一」で終わる場合（第四フエドラビーノ一）。
+    - 年齢: 頭と末尾（「一〇」「十一」は残す）。
+    - 特徴: 行の頭・末尾、項目の頭、「前後左右・数」の前の「一」。脚の白「一白」は
+      行の境目で割れていても1つだけ残す。
+    - 体高・勝利度数・登録区分は「一」が本物の値なので触らない。
+    """
+    if not value or "一" not in value:
+        return value
+    lines = value.split("／")
+    if field in DASH_NAME_FIELDS:
+        out = [_strip_line_dashes(ln)[0] for ln in lines]
+        return "／".join(x for x in out if x)
+    if field == "nenrei":
+        return _strip_line_dashes(value.replace("／", ""), keep_trailing_after="十")[0]
+    if field == "tokuchou":
+        res = [list(_strip_line_dashes(ln, keep_trailing_after="")) for ln in lines]
+        for a, b in zip(res, res[1:]):
+            if (a[2] or b[1]) and b[0].startswith("白") and a[0] \
+                    and a[0][-1] not in _LEG_NUM + "一":
+                if a[2]:
+                    a[0] += "一"
+                else:
+                    b[0] = "一" + b[0]
+        v = "／".join(r[0] for r in res if r[0])
+        v = re.sub(r"(^|[、 ])一+", r"\1", v)
+        v = re.sub(r"一+(?=[前後左右二三四一])", "", v)
+        v = re.sub(rf"(?<=[{_LEG_NUM}])一+", "", v)
+        return v
+    return value
+
+
+_KATA = re.compile(r"[ァ-ヶー]")
+_BAR_CHARS = set("-_|{}~!1lI")
+
+
+def _is_lone_bar(t: str) -> bool:
+    return bool(t) and set(t) <= _BAR_CHARS
+
+
+def clean_row(row: dict) -> dict:
+    for f in list(row):
+        if not f.startswith("conf_") and isinstance(row[f], str):
+            row[f] = clean_dashes(row[f], f)
+    return row
+
+
 def read_page(
     reader: ParseqReader, page_bgr: np.ndarray, vol: Volume
 ) -> list[dict]:
@@ -146,9 +218,15 @@ def read_page(
                 t, c = reader.read_line(_trim(ln, px))
                 t = _post(t, cell["keys"])
                 # 英数字・記号だけの行は罫線・ノンブル・汚れの誤読（原本の本文に
-                # 算用数字・ラテン文字は無い。特徴欄の烙印「S」は他の字と同じ行に出る）
+                # 算用数字・ラテン文字は無い。特徴欄の烙印「S」は他の字と同じ行に出る）。
+                # ただし名前の折り返しの「ー」1字だけの行（キリーグレ／ー）は、ほぼ空の
+                # 行画像になり「-」「}}}」と読まれる。カナに続く棒状の行は「ー」とみなす。
                 if t and all(ord(ch) < 128 for ch in t):
-                    continue
+                    if (_is_lone_bar(t) and texts and _KATA.match(texts[-1][-1])
+                            and set(cell["keys"]) <= DASH_NAME_FIELDS):
+                        t = "ー"
+                    else:
+                        continue
                 if t:
                     texts.append(t)
                     cs.append(c)
@@ -159,6 +237,7 @@ def read_page(
         # 複合欄（毛色・性・年齢）から分けた毛色も閉じた語彙に寄せる（頭に付く
         # 罫線の「一」などを落とす）
         row["keiro"] = _snap_keiro(row["keiro"])
+        clean_row(row)
         for cell, c in zip(layout, confs):
             for k in cell["keys"]:
                 row[f"conf_{k}"] = round(c, 4)
