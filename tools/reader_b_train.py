@@ -258,6 +258,7 @@ def cmd_train(args) -> None:
     from torch.utils.data import DataLoader
 
     torch.set_float32_matmul_precision("medium")
+    _patch_eval_for_empty_labels()
     model = _load_model(args.ckpt)
     # 微調整なので学習率は元（0.0007）よりずっと小さく、ウォームアップも短めに
     model.lr = args.lr
@@ -297,21 +298,35 @@ def _patch_mask_for_onnx() -> None:
     （train/README.md）は dtype を float に変えるだけで、これだと未来位置に +1 が足されるだけの
     別の計算になる。ここでは -inf を置いて PyTorch の計算と同じにする（check-export で確認）。
     """
-    import inspect
-
     import torch
     from strhub.models.parseq import model as pm
-    src = inspect.getsource(pm.PARSeq.forward)
-    old = "torch.triu(torch.ones((num_steps, num_steps), dtype=torch.bool, device=self._device), 1)"
+    _replace_in_method(
+        pm, pm.PARSeq, "forward",
+        "torch.triu(torch.ones((num_steps, num_steps), dtype=torch.bool, device=self._device), 1)",
+        "torch.triu(torch.full((num_steps, num_steps), float('-inf'), device=self._device), 1)",
+        extra_globals={"torch": torch})
+
+
+def _replace_in_method(module, cls, name: str, old: str, new: str,
+                       extra_globals: dict | None = None) -> None:
+    """parseq のメソッドのソースの1箇所を置き換えて差し替える（clone を書き換えずに済ませる）。"""
+    import inspect
+    src = inspect.getsource(getattr(cls, name))
     if old not in src:
-        raise RuntimeError("parseq の版が想定と違う（マスクの行が見つからない）")
-    new = ("torch.triu(torch.full((num_steps, num_steps), float('-inf'), "
-           "device=self._device), 1)")
+        raise RuntimeError(f"parseq の版が想定と違う（{cls.__name__}.{name} に置換箇所が無い）")
     code = "\n".join(line[4:] if line.startswith("    ") else line
                      for line in src.replace(old, new).splitlines())
     ns: dict = {}
-    exec(compile(code, pm.__file__, "exec"), {**pm.__dict__, "torch": torch}, ns)
-    pm.PARSeq.forward = ns["forward"]
+    exec(compile(code, module.__file__, "exec"), {**module.__dict__, **(extra_globals or {})}, ns)
+    setattr(cls, name, ns[name])
+
+
+def _patch_eval_for_empty_labels() -> None:
+    """strhub の評価（正規化編集距離）は max(len(予測), len(正解)) で割るため、空欄セルの
+    教材（正解 ""）を空と正しく読むと 0 除算で落ちる。分母を1以上にする（両方空なら距離0）。"""
+    from strhub.models import base
+    _replace_in_method(base, base.BaseSystem, "_eval_step",
+                       "/ max(len(pred), len(gt))", "/ max(len(pred), len(gt), 1)")
 
 
 def _export(ckpt: str, out: str) -> None:
