@@ -67,10 +67,16 @@ def cell_image_uri(root: Path, row_id: str, field: str, with_name: bool = False)
 
 def collect_items(con) -> list[dict]:
     """未確定の確認項目（人の判断が済んだものは除く）を優先度順に。"""
-    reviewed = {(r["anchor_row"], r["field"]) for r in con.execute("SELECT * FROM reviews")}
+    reviewed, reviewed_row = set(), set()
+    for r in con.execute("SELECT * FROM reviews"):
+        (reviewed_row if r["note"] == "row" else reviewed).add((r["anchor_row"], r["field"]))
+    horse_status = {(r["horse_id"], r["field"]): r["status"]
+                    for r in con.execute("SELECT horse_id, field, status FROM resolved")}
+    horse_of = {}
     members: dict[str, list[str]] = defaultdict(list)
     for r in con.execute("SELECT row_id, horse_id FROM links"):
         members[r["horse_id"]].append(r["row_id"])
+        horse_of[r["row_id"]] = r["horse_id"]
     obs: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
     for r in con.execute("SELECT * FROM observations WHERE reader != 'GT'"):
         obs[(r["row_id"], r["field"])][r["reader"]] = r["raw"]
@@ -81,12 +87,22 @@ def collect_items(con) -> list[dict]:
         if any((rw, d["field"]) in reviewed for rw in rows):
             continue
         items.append({"field": d["field"], "rows": rows, "detail": d["detail"],
-                      "anchor": rows[0] if rows else d["horse_id"]})
+                      "anchor": rows[0] if rows else d["horse_id"], "scope": "horse"})
     for d in con.execute("SELECT * FROM row_values WHERE status='unresolved'"):
-        if d["field"] not in PER_SEASON or (d["row_id"], d["field"]) in reviewed:
+        key = (d["row_id"], d["field"])
+        if d["field"] in PER_SEASON:
+            if key not in reviewed:
+                items.append({"field": d["field"], "rows": [d["row_id"]], "detail": "",
+                              "anchor": d["row_id"], "scope": "horse"})
             continue
-        items.append({"field": d["field"], "rows": [d["row_id"]], "detail": "",
-                      "anchor": d["row_id"]})
+        # 巻の間で食い違った行: 馬の値は決まっている（馬が未確定なら上の項目で見る）。
+        # 比べられるよう同じ馬の全巻の画像を出し、判断はこの行だけに当てる。
+        hid = horse_of.get(d["row_id"])
+        if horse_status.get((hid, d["field"])) == "unresolved" or key in reviewed_row:
+            continue
+        rows = [d["row_id"]] + [rw for rw in sorted(members.get(hid, [])) if rw != d["row_id"]]
+        items.append({"field": d["field"], "rows": rows, "detail": d["detail"] or "",
+                      "anchor": d["row_id"], "scope": "row"})
     for it in items:
         cands: dict[str, list[str]] = defaultdict(list)
         for rw in it["rows"]:
@@ -117,6 +133,7 @@ button.save{font-size:14px;padding:6px 14px;background:#1b7f2e;color:#fff;border
 .cands small{color:#888;font-size:11px}
 input.free{font-size:15px;padding:5px;width:12em}
 .detail{font-size:11px;color:#999;margin-top:4px}
+.head .row{color:#a35a00;font-size:12px}
 """
 
 _SCRIPT = """
@@ -130,6 +147,7 @@ function pick(id, value) {
   const el = document.getElementById(id);
   el.querySelectorAll('.cands button').forEach(b => b.classList.toggle('sel', b.dataset.v === value));
   decided[id] = {anchor_row: el.dataset.anchor, field: el.dataset.field, value: value,
+                 scope: el.dataset.scope || '',
                  seconds: ((Date.now() - (seen[id] || T0)) / 1000)};
   el.classList.add('done'); upd();
 }
@@ -181,11 +199,16 @@ def build_html(root: Path) -> str:
         btns.append(f'<input class="free" placeholder="どれも違う→入力">'
                     f'<button onclick="free(\'i{k}\')">決定</button>')
         names = "・".join(it["names"][:3])
+        # 巻の間で食い違った行: 左端の画像（この巻）の印字どおりの値を選ぶ。
+        # 他の巻と違っていても、この巻の原本がそう書いてあればそれが正しい翻刻。
+        note = ("" if it["scope"] != "row" else
+                f' ｜ <span class="row">この巻（{html.escape(it["anchor"])}）だけの確認: '
+                "左端の画像の印字どおりに選ぶ（他の巻と違ってよい）</span>")
         blocks.append(
             f'<div class="item" id="i{k}" data-anchor="{html.escape(it["anchor"])}" '
-            f'data-field="{html.escape(f)}">'
+            f'data-field="{html.escape(f)}" data-scope="{it["scope"]}">'
             f'<div class="head"><b>{html.escape(LABELS.get(f, f))}</b> ｜ {html.escape(names)}'
-            f' ｜ {len(it["rows"])}巻</div>'
+            f' ｜ {len(it["rows"])}巻{note}</div>'
             f'<div class="imgs">{"".join(figs)}</div>'
             f'<div class="cands">{"".join(btns)}</div>'
             f'<div class="detail">{html.escape(it["detail"])}</div></div>')
@@ -213,7 +236,8 @@ def apply_decisions(root: Path, decisions: list[dict]) -> dict:
         secs = d.get("seconds")
         con.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?)",
                     (anchor, field, value, now,
-                     float(secs) if isinstance(secs, (int, float)) else None, ""))
+                     float(secs) if isinstance(secs, (int, float)) else None,
+                     "row" if d.get("scope") == "row" else ""))
         n += 1
     con.commit()
     return {"ok": True, "saved": n}

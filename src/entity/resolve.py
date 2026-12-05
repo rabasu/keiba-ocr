@@ -115,6 +115,24 @@ def _votes(rows: list[RowInfo], field: str, readers: set[str]) -> list[Vote]:
     return out
 
 
+def _row_decision(r: RowInfo, f: str, d: Decision, readers: set[str]) -> Decision:
+    """馬の値をこの行（その巻の翻刻）に書いてよいか。
+
+    この行の読みのどれも馬の値と一致しないときは書き戻さない。誤読かもしれないが、
+    原本の誤植や巻ごとの表記の違い（産地「北海道静内村」/「日高静内村」、
+    イワヲの登録区分「六秋札呼」/「七秋札抽」）かもしれない。翻刻は原本どおりが
+    原則（CLAUDE.md §3.11）なので、行の値はこの行の読みのまま「未確定」にして
+    人の確認に回す。馬の値は多数決のまま。
+    """
+    own = _votes([r], f, readers)
+    if d.status == "unresolved" or not own or any(v.key == d.key for v in own):
+        return d
+    od = decide(own, f)
+    return Decision(od.key, od.value, od.norm, "unresolved", od.n_support, 0,
+                    f"巻の間で食い違い: この巻は「{od.norm or '(空)'}」、"
+                    f"馬の値は「{d.norm or '(空)'}」（誤読か原本の誤植）")
+
+
 @dataclass
 class Resolution:
     horse: dict[tuple[str, str], Decision]       # (horse_id, field) -> Decision
@@ -140,7 +158,7 @@ def resolve_all(rows: list[RowInfo], horse_of: dict[str, str],
                     row_dec[(r.row_id, f)] = Decision(d.key, v, v, d.status, d.n_support,
                                                       d.n_rival, d.detail)
                 else:
-                    row_dec[(r.row_id, f)] = d
+                    row_dec[(r.row_id, f)] = _row_decision(r, f, d, readers)
         for r in rs:
             for f in PER_SEASON:
                 row_dec[(r.row_id, f)] = decide(_votes([r], f, readers), f)

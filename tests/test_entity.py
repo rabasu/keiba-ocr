@@ -113,6 +113,33 @@ def test_taikou_is_per_season():
     assert res.row[("v7:1", "taikou")].value == "一、五八"
 
 
+def test_row_disagreeing_with_horse_keeps_its_own_reading():
+    # イワヲの登録区分: 6秋は「六秋札呼」（誤植の疑い）、7春・7秋は「七秋札抽」。
+    # 馬の値は多数決で「七秋札抽」。6秋の行は上書きせず、その行の読みのまま確認に回す。
+    common = dict(uma_mei="イワヲ", haha_uma="内洋、初音", chichi_uma="サラ、イボア",
+                  sei="牡", keiro="鹿")
+    a = _row("v6:1", "v6", 6, 13, nenrei="二", kubun_touroku="六秋札呼", **common)
+    b = _row("v7:1", "v7", 7, 14, nenrei="三", kubun_touroku="七秋札抽", **common)
+    c = _row("v8:1", "v8", 7, 15, nenrei="三", kubun_touroku="七秋札抽", **common)
+    rows = [a, b, c]
+    lk = link_rows(rows)
+    assert len(set(lk.horse_of.values())) == 1
+    res = resolve_all(rows, lk.horse_of, {"B"})
+    hid = lk.horse_of["v6:1"]
+    assert res.horse[(hid, "kubun_touroku")].value == "七秋札抽"
+    assert res.horse[(hid, "kubun_touroku")].status == "confirmed"
+    d6 = res.row[("v6:1", "kubun_touroku")]
+    assert d6.value == "六秋札呼" and d6.status == "unresolved"
+    assert d6.detail.startswith("巻の間で食い違い")
+    assert res.row[("v7:1", "kubun_touroku")].value == "七秋札抽"
+    # 行の読みの1つが馬の値と一致するなら、その行も馬の値でよい（片方の読み手の誤読）
+    a2 = _row("v6:1", "v6", 6, 13, nenrei="二",
+              kubun_touroku={"A": "七秋札抽", "B": "六秋札呼"}, **common)
+    res2 = resolve_all([a2, b, c], lk.horse_of, {"A", "B"})
+    assert res2.row[("v6:1", "kubun_touroku")].value == "七秋札抽"
+    assert res2.row[("v6:1", "kubun_touroku")].status != "unresolved"
+
+
 def test_age_resolved_via_birth_year():
     # 年齢の誤読（六→八）があっても、他の手がかりが揃えば同じ馬にまとまり、
     # 年齢は生年の多数から引き直される
@@ -183,6 +210,30 @@ def test_reviews_override_resolution(tmp_path):
     assert res.row[("v7:1", "nenrei")].value == "六"
     assert res.row[("v6:1", "nenrei")].value == "五"
     assert res.row[("v6:1", "nenrei")].status == "reviewed"
+
+
+def test_row_scope_review_applies_to_that_row_only(tmp_path):
+    from src.entity import db as dbm
+    from src.entity.pipeline import apply_reviews
+    common = dict(uma_mei="イワヲ", haha_uma="内洋、初音", chichi_uma="サラ、イボア",
+                  sei="牡", keiro="鹿")
+    rows = [_row("v6:1", "v6", 6, 13, nenrei="二", kubun_touroku="六秋札呼", **common),
+            _row("v7:1", "v7", 7, 14, nenrei="三", kubun_touroku="七秋札抽", **common),
+            _row("v8:1", "v8", 7, 15, nenrei="三", kubun_touroku="七秋札抽", **common)]
+    lk = link_rows(rows)
+    res = resolve_all(rows, lk.horse_of, {"B"})
+    con = dbm.connect(tmp_path / "t.sqlite")
+    # 6秋の行は原本どおり「六秋札呼」（誤植でも翻刻はそのまま）。馬全体の判断より後に当てる
+    con.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?)",
+                ("v6:1", "kubun_touroku", "六秋札呼", "2026-12-05T00:00:00", 2.0, "row"))
+    con.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?)",
+                ("v7:1", "kubun_touroku", "七秋札抽", "2026-12-05T00:00:01", 2.0, ""))
+    assert apply_reviews(con, rows, lk.horse_of, res) == 2
+    hid = lk.horse_of["v6:1"]
+    assert res.horse[(hid, "kubun_touroku")].value == "七秋札抽"
+    assert res.row[("v6:1", "kubun_touroku")].value == "六秋札呼"
+    assert res.row[("v6:1", "kubun_touroku")].status == "reviewed"
+    assert res.row[("v8:1", "kubun_touroku")].value == "七秋札抽"
 
 
 def test_reader_b_dash_cleanup():

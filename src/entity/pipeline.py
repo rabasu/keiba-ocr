@@ -90,7 +90,8 @@ def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path) -> list[R
 def apply_reviews(con, rows: list[RowInfo], horse_of: dict[str, str], res) -> int:
     """人の判断（reviews。tools/pilot_review.py）を確定値として上書きする（状態 reviewed）。
 
-    同じ対象への判断が複数あれば新しいものを採る。年齢は「その行の年齢」として
+    同じ対象への判断が複数あれば新しいものを採る。note='row' の判断（巻の間で
+    食い違った行）はその行の翻刻だけに効く。年齢は「その行の年齢」として
     記録されるので、生年に直して同じ馬の各行の年齢を引き直す。
     """
     by_id = {r.row_id: r for r in rows}
@@ -98,13 +99,15 @@ def apply_reviews(con, rows: list[RowInfo], horse_of: dict[str, str], res) -> in
     for r in rows:
         members[horse_of[r.row_id]].append(r)
     n = 0
-    for rv in con.execute("SELECT * FROM reviews ORDER BY decided_at"):
+    # 馬全体の判断を先に、行だけの判断を後に当てる（行の判断が馬の判断で消えないように）
+    for rv in con.execute("SELECT * FROM reviews ORDER BY note = 'row', decided_at"):
         anchor, f, value = rv["anchor_row"], rv["field"], rv["value"]
         if anchor not in by_id:
             continue
         d = Decision(None, value, norm(value, f), "reviewed", 0, 0, "人の判断")
         n += 1
-        if f in PER_SEASON:
+        if f in PER_SEASON or rv["note"] == "row":
+            # 季ごとの項目と、巻の間で食い違った行の判断は、その行だけに効く
             res.row[(anchor, f)] = d
             continue
         hid = horse_of[anchor]
@@ -159,8 +162,8 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
         con.execute("INSERT INTO resolved VALUES (?,?,?,?,?,?,?,?)",
                     (hid, f, d.value, d.norm, d.status, d.n_support, d.n_rival, d.detail))
     for (rid, f), d in res.row.items():
-        con.execute("INSERT INTO row_values VALUES (?,?,?,?,?)",
-                    (rid, f, d.value, d.norm, d.status))
+        con.execute("INSERT INTO row_values VALUES (?,?,?,?,?,?)",
+                    (rid, f, d.value, d.norm, d.status, d.detail))
     con.commit()
 
     report = build_report(con, rows, lk, res, readers, vols, seed, n_reviews)
@@ -254,14 +257,23 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
     unres_h = sum(1 for d in res.horse.values() if d.status == "unresolved")
     unres_r = sum(1 for (rid, f), d in res.row.items()
                   if f in PER_SEASON and d.status == "unresolved")
+    conflict = [(rid, f, d) for (rid, f), d in res.row.items()
+                if f not in PER_SEASON and d.status == "unresolved"
+                and res.horse[(lk.horse_of[rid], f)].status != "unresolved"]
     w("")
     w(f"- 人が見る件数: 馬×項目 {unres_h} 件 ＋ 行×季ごとの項目 {unres_r} 件 "
-      f"＝ 1頭あたり {(unres_h + unres_r) / len(members):.2f} 件"
+      f"＋ 巻の間で食い違った行 {len(conflict)} 件 "
+      f"＝ 1頭あたり {(unres_h + unres_r + len(conflict)) / len(members):.2f} 件"
       f"（全体 {st['confirmed'] + st['single'] + st['unresolved']} 件中）")
     if n_reviews:
         secs = [r[0] for r in con.execute("SELECT seconds FROM reviews") if r[0] is not None]
         w(f"- 人の判断を反映済み: {n_reviews} 件"
           + (f"（1件あたり中央値 {sorted(secs)[len(secs) // 2]:.0f} 秒）" if secs else ""))
+    if conflict:
+        cf = Counter(f for _, f, _ in conflict)
+        w("- 巻の間で食い違った行（馬の値は多数決で決まったが、その行の読みが一致しない。"
+          "誤読か原本の誤植で、行の値は上書きせずその行の読みのまま）: "
+          + "、".join(f"{LABELS[f]} {n}" for f, n in cf.most_common()))
     tier = Counter(TIER[f] for (h, f), d in res.horse.items() if d.status == "unresolved")
     w(f"- 優先度別（馬×項目）: 馬名・血統 {tier[1]} / 産地・出走 {tier[2]} / 体高・特徴 {tier[3]}\n")
 
@@ -291,6 +303,16 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
         w(f"| **全体** | " + " | ".join("" for _ in readers)
           + f" | {_pct(tot['auto'], tot['n'])} | {tot['wrong']} | {_pct(tot['wrong'], tot['n'])} |")
         w("")
+        cg = [(k, res.row[k], gt[k]) for k in gt if k in res.row and k[1] not in PER_SEASON
+              and res.row[k].detail.startswith("巻の間で食い違い")]
+        if cg:
+            row_ok = sum(1 for k, d, g in cg if d.norm == g)
+            horse_ok = sum(1 for k, d, g in cg
+                           if res.horse[(lk.horse_of[k[0]], k[1])].norm == g)
+            w(f"- 巻の間で食い違った行のうち正解データのある {len(cg)} 件: "
+              f"その行の読みが正解 {row_ok} 件（馬の値で上書きすると誤りになっていた）／"
+              f"馬の値が正解 {horse_ok} 件（その行の誤読）／どちらも違う "
+              f"{len(cg) - row_ok - horse_ok} 件\n")
         w("### 自動確定したのに正解と違ったもの（H5: 癖・正解データ側の疑いを含む）\n")
         for (rid, f), d, g in wrong_samples[:60]:
             w(f"- {rid} {LABELS[f]}: 確定「{d.norm}」({d.status}) ≠ 正解「{g}」 ｜ {d.detail}")

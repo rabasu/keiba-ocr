@@ -28,10 +28,11 @@ CREATE TABLE IF NOT EXISTS resolved (
     PRIMARY KEY (horse_id, field)
 );
 CREATE TABLE IF NOT EXISTS row_values (
-    row_id TEXT, field TEXT, value TEXT, norm TEXT, status TEXT,
+    row_id TEXT, field TEXT, value TEXT, norm TEXT, status TEXT, detail TEXT,
     PRIMARY KEY (row_id, field)
 );
 -- 人の判断。anchor_row はその馬（季ごとの項目ならその行）に属する行の1つ。
+-- note='row' はその行（その巻の翻刻）だけの判断（巻の間で食い違った行）。
 -- 馬IDは対応付けのやり直しで変わりうるので、行で覚えておき、適用時に今の馬IDへ引き直す。
 CREATE TABLE IF NOT EXISTS reviews (
     anchor_row TEXT, field TEXT, value TEXT, decided_at TEXT, seconds REAL, note TEXT
@@ -51,6 +52,8 @@ def connect(path: Path | str) -> sqlite3.Connection:
 
 
 def reset_derived(con: sqlite3.Connection) -> None:
+    # 作り直すテーブルは消して作り直す（列の追加など定義の変更もこれで反映される）
     for t in DERIVED:
-        con.execute(f"DELETE FROM {t}")
+        con.execute(f"DROP TABLE IF EXISTS {t}")
+    con.executescript(SCHEMA)
     con.commit()
