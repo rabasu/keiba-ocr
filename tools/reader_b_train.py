@@ -132,9 +132,24 @@ def cmd_make_data(args) -> None:
                     continue                       # 複合欄（昭和7の毛色・性・年齢など）は対象外
                 key = cell["keys"][0]
                 value = (g.get(key) or "").strip()
-                if not value:
-                    continue
                 lines = segment.split_cell_lines(cell_img, max_lines=cell["max_lines"])
+                if not value:
+                    # 空欄なのに行が見つかるのは、汚れ・隣の列のはみ込み・罫線。これを
+                    # 「何も書いていない」（空の文字列）として教える。教えないと、学習後の
+                    # モデルは汚れも何かの字として読むようになる（実測: 出馬倶楽部の空欄を
+                    # 「中」「ア」と読んだ。学習前は記号として読み、後処理で捨てられていた）。
+                    split = "val" if rng.random() < VAL_FRAC else "train"
+                    px = 0 if key in NO_TRIM_KEYS else TRIM_PX
+                    for li, ln in enumerate(lines):
+                        im = _trim(ln, px)
+                        h, w = im.shape[:2]
+                        if h > w * 0.8:
+                            im = cv2.rotate(im, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                        rel = f"img/p{page:02d}{side[0]}_c{ci:02d}_{key}_{li}_empty.png"
+                        cv2.imwrite(str(out / rel), im)
+                        records.append((split, rel, "", key + "#empty", im.shape[0]))
+                        stats["lines_empty"] = stats.get("lines_empty", 0) + 1
+                    continue
                 parts = value.split("／")
                 stats["cells"] += 1
                 if len(lines) != len(parts):
@@ -162,6 +177,8 @@ def cmd_make_data(args) -> None:
     import numpy as np
     med = {k: float(np.median([r[4] for r in records if r[3] == k]))
            for k in {r[3] for r in records}}
+    for k in [k for k in med if k.endswith("#empty")]:
+        med[k] = float("inf")
     kept = []
     stats["lines_merged_dropped"] = 0
     for r in records:
