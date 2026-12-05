@@ -331,17 +331,32 @@ def _patch_eval_for_empty_labels() -> None:
 
 def _export(ckpt: str, out: str) -> None:
     import torch
-    model = _load_model(ckpt).eval()
-    model.refine_iters = 1
-    model.decode_ar = True
+    system = _load_model(ckpt).eval()
+    system.model.refine_iters = 1
+    system.model.decode_ar = True
     _patch_mask_for_onnx()
-    h, w = model.hparams.img_size
+    h, w = system.hparams.img_size
+    max_len = system.model.max_label_length
+
+    class _FullLength(torch.nn.Module):
+        """書き出しは見本入力で1回実行した流れを写し取る。そのまま（max_length 無し）だと、
+        全行が終端に達した時点で逐次生成を打ち切る分岐が見本入力で判定され、打ち切った
+        短い手順のまま固定される（空欄を教えたモデルは乱数画像をすぐ「空」と読むので、
+        逐次生成が1歩で終わる ONNX になっていた）。max_length を渡して打ち切りを無効にし、
+        常に最後まで回す（終端より後ろは捨てるだけなので読みは変わらない）。"""
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+
+        def forward(self, x):
+            return self.m(x, max_length=max_len)
+
     dummy = torch.randn([1, 3, h, w])
     kw = {}
     if "dynamo" in torch.onnx.export.__code__.co_varnames:
         kw["dynamo"] = False                    # 旧来の書き出し方式（国会図書館の手順と同じ）
-    torch.onnx.export(model, dummy, out, do_constant_folding=True, opset_version=17,
-                      input_names=["input"], output_names=["output"], **kw)
+    torch.onnx.export(_FullLength(system), dummy, out, do_constant_folding=True,
+                      opset_version=17, input_names=["input"], output_names=["output"], **kw)
     print(f"書き出し: {out}")
 
 
@@ -383,9 +398,14 @@ def cmd_check_export(args) -> None:
         lo = sess.run(None, {sess.get_inputs()[0].name: x})[0][0]
         with torch.no_grad():
             lt = model(torch.from_numpy(x))[0].numpy()
-        same += bool((lo.argmax(1) == lt.argmax(1)).all())
-        worst = max(worst, float(np.abs(lo - lt).max()))
-    print(f"PyTorch と同じ読み: {same}/{len(items)}（出力の差の最大 {worst:.4f}）")
+        # 比べるのは読み（終端記号までの文字列）。PyTorch は全行が終端に達すると逐次生成を
+        # 打ち切るが、ONNX は最後まで回すので、終端より後ろの出力（捨てられる位置）は違ってよい。
+        so, st = (model.tokenizer.decode(torch.from_numpy(v[None]).softmax(-1))[0][0]
+                  for v in (lo, lt))
+        same += so == st
+        n = len(st) + 1
+        worst = max(worst, float(np.abs(lo[:n] - lt[:n]).max()))
+    print(f"PyTorch と同じ読み: {same}/{len(items)}（終端までの出力の差の最大 {worst:.4f}）")
     if same < len(items):
         sys.exit(1)
 
