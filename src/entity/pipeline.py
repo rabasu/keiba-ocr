@@ -36,6 +36,12 @@ TIER = {"uma_mei": 1, "chichi_uma": 1, "haha_uma": 1, "haha_no_fubo": 1, "shurui
         "shutsuba_club_mei": 2, "taikou": 3, "tokuchou": 3}
 
 
+# 昭和6秋以外の巻の正解データ（tools/pilot_gt.py）で人が確かめた項目。CSV には他の欄も
+# 入っているが、それは読み手Aの下書きのままなので正解として使わない。
+PILOT_GT_FIELDS = ["uma_mei", "shurui", "keiro", "sei", "nenrei", "sanchi",
+                   "kubun_touroku", "chichi_uma", "haha_uma", "haha_no_fubo"]
+
+
 def gt_path(samples: Path, vol: Volume, koma: int, side: str) -> Path | None:
     """正解データのパス。昭和6秋は samples/pageXX_<side>_manual.csv（コマ111右 = page02_right。
     以降コマ+1で誌面+2）。他の巻は samples/pilot/<vid>_<コマ4桁>_<side>_manual.csv
@@ -82,6 +88,8 @@ def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path,
                                      vol.season_order))
                     for f in ALL_FIELDS:
                         if f not in rec:
+                            continue
+                        if reader == "GT" and not vol.ground_truth and f not in PILOT_GT_FIELDS:
                             continue
                         raw = rec.get(f) or ""
                         nv = norm(raw, f)
@@ -289,7 +297,27 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
     # --- 正確さ（H3・H5）
     gt = _gt(con)
     if gt:
-        w("## 正解データとの比較（昭和6秋、H3・H5）\n")
+        w("## 正解データとの比較（H3・H5）\n")
+        # 巻ごと（3巻とも正解データのある主要10項目で揃えて比べる）
+        w("巻ごと（主要10項目。7春・7秋の正解データはこの10項目だけ）:\n")
+        w("| 巻 | セル | " + " | ".join(f"{rd}単独の一致率" for rd in sorted(readers))
+          + " | 自動確定率 | 確定値の誤り | 残る誤り率 |")
+        w("|---" * (len(readers) + 5) + "|")
+        obs = defaultdict(dict)
+        for r in con.execute("SELECT row_id, field, reader, norm FROM observations"):
+            obs[(r["row_id"], r["field"])][r["reader"]] = r["norm"]
+        for vid in vols:
+            keys = [k for k in gt if k[0].split(":")[0] == vid and k[1] in PILOT_GT_FIELDS
+                    and k in res.row]
+            if not keys:
+                continue
+            auto = [k for k in keys if res.row[k].status in ("confirmed", "single")]
+            wrong = [k for k in auto if res.row[k].norm != gt[k]]
+            cols = " | ".join(_pct(sum(obs[k].get(rd) == gt[k] for k in keys), len(keys))
+                              for rd in sorted(readers))
+            w(f"| {vols[vid].title} | {len(keys)} | {cols} | {_pct(len(auto), len(keys))} "
+              f"| {len(wrong)} | {_pct(len(wrong), len(keys))} |")
+        w("\n項目ごと（全巻。昭和6秋は全項目、7春・7秋は主要10項目）:\n")
         w("確定値（確定・単独）の誤り率と、1回読みの誤り率。未確定は人が直す前提で"
           "「残る誤り」には数えない。\n")
         base = {rd: _single_reader_acc(con, rd, gt) for rd in sorted(readers)}

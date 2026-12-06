@@ -349,3 +349,23 @@ def test_line_detector_assigns_boxes_to_cells_right_to_left():
     assert boxes[2] == [(10, 5, 20, 95)]
     lines = detected_lines(cells[0], boxes[0])
     assert [ln.shape[:2] for ln in lines] == [(84, 12), (64, 12)]
+
+
+def test_pilot_gt_uses_only_reviewed_fields(tmp_path):
+    """6秋以外の巻の正解データは、人が確かめた10項目だけを正解として取り込む
+    （CSV の他の欄は読み手Aの下書きのまま）。"""
+    from src.entity import db as dbm
+    from src.entity.pipeline import ingest
+    from src.volumes import Volume
+    vol = Volume("s07s", "t", "1", 1932, "春", 1, (121, 121), (0.1, 0.2), "x")
+    out = tmp_path / "out"
+    (out / "A").mkdir(parents=True)
+    (tmp_path / "samples" / "pilot").mkdir(parents=True)
+    head = "column_index,uma_mei,tokuchou\n"
+    (out / "A" / "s07s_0121_right.csv").write_text(head + "0,イロハ,星\n", encoding="utf-8")
+    (tmp_path / "samples" / "pilot" / "s07s_0121_right_manual.csv").write_text(
+        head + "0,イロハ,星\n", encoding="utf-8")
+    con = dbm.connect(tmp_path / "t.sqlite")
+    ingest(con, out, {"s07s": vol}, tmp_path / "samples")
+    got = {r["field"] for r in con.execute("SELECT field FROM observations WHERE reader='GT'")}
+    assert got == {"uma_mei"}

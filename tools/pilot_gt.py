@@ -41,8 +41,7 @@ PID_RE = re.compile(r"^(s\d{2}[sa])_(\d{4})_(right|left)$")
 GT_DIR_REL = Path("samples") / "pilot"
 A_DIR_REL = Path("output") / "pilot" / "A"
 B_DIR = "B_ft6s"            # 第二の読みに使う読み手Bの出力（本番用モデル）
-EVAL_FIELDS = ["uma_mei", "shurui", "keiro", "sei", "nenrei", "sanchi",
-               "kubun_touroku", "chichi_uma", "haha_uma", "haha_no_fubo"]
+from src.entity.pipeline import PILOT_GT_FIELDS as EVAL_FIELDS  # noqa: E402
 
 
 def parse_pid(pid: str) -> tuple[str, int, str]:
