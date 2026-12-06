@@ -369,3 +369,41 @@ def test_pilot_gt_uses_only_reviewed_fields(tmp_path):
     ingest(con, out, {"s07s": vol}, tmp_path / "samples")
     got = {r["field"] for r in con.execute("SELECT field FROM observations WHERE reader='GT'")}
     assert got == {"uma_mei"}
+
+
+def test_row_stages_ledger_picks_the_reading_humans_confirmed():
+    from src.entity import evaluate as ev
+    from src.entity.ledger import Ledger
+
+    def row(rid, vid, a, b):
+        r = RowInfo(rid, vid, 1932, 1)
+        r.reads["sanchi"] = {"A": a, "B": b}
+        return r
+    r1 = row("v1:1:right:0", "v1", "鹿児島始良村", "鹿児島姶良村")   # 食い違い
+    r2 = row("v1:1:right:1", "v1", "日高静内村", "日高静内村")       # 一致
+    r3 = row("v1:1:right:2", "v1", "十勝芽室村", "十勝茅室村")       # どちらも台帳に無い
+    horse_of = {r.row_id: r.row_id for r in (r1, r2, r3)}
+    led = Ledger()
+    led.add("sanchi", "鹿児島姶良村")
+    led.add("chichi_uma", "鹿児島始良村")     # 系統が違う値は効かない
+    cells = ev.row_stages([r1, r2, r3], horse_of, ["sanchi"], led)
+    assert (cells[(r1.row_id, "sanchi")].stage, cells[(r1.row_id, "sanchi")].value) == ("台帳", "鹿児島姶良村")
+    assert cells[(r2.row_id, "sanchi")].stage == "確定"
+    assert (cells[(r3.row_id, "sanchi")].stage, cells[(r3.row_id, "sanchi")].value) == ("要確認", "十勝芽室村")
+    # 両方の読みが台帳にあるときは決めない
+    led.add("sanchi", "鹿児島始良村")
+    assert ev.row_stages([r1], {r1.row_id: "h"}, ["sanchi"], led)[(r1.row_id, "sanchi")].stage == "要確認"
+
+
+def test_row_stages_cross_volume_and_age():
+    from src.entity import evaluate as ev
+    a = RowInfo("v1:1:right:0", "v1", 1931, 2)
+    b = RowInfo("v2:1:right:0", "v2", 1932, 1)
+    a.reads = {"uma_mei": {"A": "イツ", "B": "イヅ"}, "nenrei": {"A": "三", "B": "三"}}
+    b.reads = {"uma_mei": {"A": "イヅ", "B": "イヅ"}, "nenrei": {"A": "四", "B": "四"}}
+    cells = ev.row_stages([a, b], {a.row_id: "h", b.row_id: "h"}, ["uma_mei", "nenrei"])
+    assert (cells[(a.row_id, "uma_mei")].stage, cells[(a.row_id, "uma_mei")].value) == ("裏付け", "イヅ")
+    assert cells[(a.row_id, "nenrei")].stage == "確定"     # 年齢は他巻と照らさない
+    gt = {(a.row_id, "uma_mei"): "イヅ", (b.row_id, "uma_mei"): "イヅ"}
+    t = ev.stage_table(cells, gt)
+    assert t["v1"]["裏付け"] == 1 and t["v1"]["err"] == 0

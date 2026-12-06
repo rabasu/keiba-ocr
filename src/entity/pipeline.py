@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from src.entity import db as dbm
+from src.entity import evaluate
 from src.entity.link import RowInfo, link_rows
 from src.entity.resolve import BIRTH, HORSE_FIELDS, PER_SEASON, Decision, resolve_all
 from src.entity.textutil import int_to_kansuji, kansuji_to_int
@@ -184,6 +185,8 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
     con.commit()
 
     report = build_report(con, rows, lk, res, readers, vols, seed, n_reviews)
+    report += "\n" + evaluate.report_section(rows, lk.horse_of, _gt(con), PILOT_GT_FIELDS,
+                                             vols, samples)
     export_links_sample(con, rows, lk, out_dir / "links_sample.csv", seed)
     export_horses(con, rows, lk, res, out_dir / "horses.csv")
     return report
