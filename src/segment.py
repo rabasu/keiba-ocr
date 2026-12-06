@@ -1352,3 +1352,88 @@ def build_row_grid_pattern(
         positions = sorted(int(round(per_line[j][i])) for j in range(n_rules))
         grid.append([min(max(p, 0), h - 1) for p in positions])
     return grid
+
+
+def split_side_by_side(
+    line_bgr: np.ndarray,
+    min_width: int = 34,
+    min_gap_frac: float = 0.25,
+    pad: int = 3,
+) -> list[np.ndarray]:
+    """1本にまとめられた行画像が、実は左右に並ぶ2本の行なら、右→左の順に2枚に分ける。
+
+    母ノ父母のぶら下げ小字（母の父の折り返し）は、母の母の行のすぐ右に上下の位置を
+    重ねて組まれ、左右の隙間が数pxしかない。列方向の射影（split_cell_lines）では1本の
+    帯になり、縦一直線の谷も無いので割れない（実例 6秋 page03左 列8「クヱーア」と
+    「内洋、藤花」）。字の塊（連結成分）の横位置で2群に分け、大きな塊の横位置に
+    min_gap_frac×行幅 以上の開きがあれば分ける。読点・濁点などの小さな塊は、いちばん
+    近い大きな塊の側に付ける（縦書きの「、」は字の右上に付くので、横位置だけで決めると
+    隣の行に取られる）。分けない場合は [line_bgr] を返す。
+    """
+    h, w = line_bgr.shape[:2]
+    if w < min_width:
+        return [line_bgr]
+    gray = cv2.cvtColor(line_bgr, cv2.COLOR_BGR2GRAY) if line_bgr.ndim == 3 else line_bgr
+    lo, hi = np.percentile(gray, 5), np.percentile(gray, 95)
+    if hi - lo < 40:
+        return [line_bgr]
+    ink = (gray < (lo + hi) / 2).astype(np.uint8)
+    # 字の中の小さな切れ目（画と画の間）を縦方向にだけつなぐ。横にもつなぐと、数pxしか
+    # 離れていない隣の行の字と1つの塊になる（実例 6秋 page07左 列6「ル」と「チ」）。
+    joined = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)))
+    n, lab, st, cen = cv2.connectedComponentsWithStats(joined, connectivity=8)
+    # セルの上下の罫線（横長で薄い）は字ではない。2列の中間に横位置が来て隙間を埋めるので除く。
+    comps = [i for i in range(1, n) if st[i, cv2.CC_STAT_AREA] >= 8
+             and not (st[i, cv2.CC_STAT_WIDTH] >= 0.6 * w and st[i, cv2.CC_STAT_HEIGHT] <= 12)]
+    if len(comps) < 2:
+        return [line_bgr]
+    areas = np.array([st[i, cv2.CC_STAT_AREA] for i in comps])
+    big_min = max(40.0, 0.3 * float(np.median(areas[areas >= np.percentile(areas, 50)])))
+    big = [i for i in comps if st[i, cv2.CC_STAT_AREA] >= big_min]
+    if len(big) < 2:
+        return [line_bgr]
+    xs = sorted((cen[i][0], i) for i in big)
+    char_area = 0.5 * float(np.median([st[i, cv2.CC_STAT_AREA] for i in big]))
+
+    def is_line(grp: list[int]) -> bool:
+        # 字1つ分以上あるか。縦書きの「、」は字の右に離れて付き（幅9px前後）、横位置だけ
+        # 見ると1本の行に見える（実例 6秋 koma113右 父馬「サラ、ガロン」の「、」）。
+        x0 = min(st[i, cv2.CC_STAT_LEFT] for i in grp)
+        x1 = max(st[i, cv2.CC_STAT_LEFT] + st[i, cv2.CC_STAT_WIDTH] for i in grp)
+        return sum(st[i, cv2.CC_STAT_AREA] for i in grp) >= char_area and x1 - x0 >= 10
+
+    gaps = sorted(((xs[k + 1][0] - xs[k][0], k) for k in range(len(xs) - 1)), reverse=True)
+    for gap, k in gaps:
+        if gap < min_gap_frac * w:
+            return [line_bgr]
+        right = {i for _, i in xs[k + 1:]}
+        left = {i for _, i in xs[: k + 1]}
+        if is_line(list(right)) and is_line(list(left)):
+            break
+    else:
+        return [line_bgr]
+
+    def dist(a: int, b: int) -> float:
+        ax, ay, aw, ah = st[a, :4]
+        bx, by, bw, bh = st[b, :4]
+        dx = max(0, max(ax, bx) - min(ax + aw, bx + bw))
+        dy = max(0, max(ay, by) - min(ay + ah, by + bh))
+        return float(np.hypot(dx, dy))
+
+    for i in comps:
+        if i in right or i in left:
+            continue
+        j = min(big, key=lambda b: dist(i, b))
+        (right if j in right else left).add(i)
+    out = []
+    for grp in (right, left):
+        mask = np.isin(lab, list(grp)) & (ink > 0)
+        if not mask.any():
+            continue
+        xs_ = np.where(mask.any(axis=0))[0]
+        x0, x1 = max(0, xs_[0] - pad), min(w, xs_[-1] + 1 + pad)
+        img = line_bgr.copy()
+        other = (ink > 0) & ~mask
+        img[other] = 255
+        out.append(img[:, x0:x1])
+    return out if len(out) == 2 else [line_bgr]

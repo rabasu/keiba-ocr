@@ -231,6 +231,21 @@ def clean_row(row: dict) -> dict:
     return row
 
 
+# 左右に並んだ2本の行が1本にまとめられていたら分ける項目（ぶら下げ小字。segment.split_side_by_side）。
+# 環境変数 NDLOCR_SIDE_SPLIT（カンマ区切り。空なら分けない）で差し替えられる（効果の測定用）。
+SIDE_SPLIT_KEYS = {"haha_no_fubo", "uma_mei"}
+
+
+def cell_lines(cell_img: np.ndarray, cell: dict) -> list[np.ndarray]:
+    """セル画像を右→左の行画像に分ける（読み取りと教材づくりで共通）。"""
+    lines = segment.split_cell_lines(cell_img, max_lines=cell["max_lines"])
+    env = os.environ.get("NDLOCR_SIDE_SPLIT")
+    keys = set(filter(None, env.split(","))) if env is not None else SIDE_SPLIT_KEYS
+    if set(cell["keys"]) & keys:
+        lines = [part for ln in lines for part in segment.split_side_by_side(ln)]
+    return lines
+
+
 def read_page(
     reader: ParseqReader, page_bgr: np.ndarray, vol: Volume
 ) -> list[dict]:
@@ -246,7 +261,7 @@ def read_page(
     for ci, col in enumerate(cols):
         values, confs = [], []
         for cell_img, cell in zip(segment.crop_cells(col, grid[ci]), layout):
-            lines = segment.split_cell_lines(cell_img, max_lines=cell["max_lines"])
+            lines = cell_lines(cell_img, cell)
             px = 0 if set(cell["keys"]) & NO_TRIM_KEYS else TRIM_PX
             texts, cs = [], []
             for ln in lines:

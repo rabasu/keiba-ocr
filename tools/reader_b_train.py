@@ -87,7 +87,7 @@ def cmd_make_data(args) -> None:
     import yaml
 
     from src import segment
-    from src.reader_ndl import NO_TRIM_KEYS, TRIM_PX, ParseqReader, _trim
+    from src.reader_ndl import NO_TRIM_KEYS, TRIM_PX, ParseqReader, _trim, cell_lines
     from src.volumes import cell_layout, load_volumes, segment_volume_page
 
     vol = load_volumes()["s06a"]           # 正解データは昭和6秋（巻の型は同じ巻のもの）
@@ -132,7 +132,7 @@ def cmd_make_data(args) -> None:
                     continue                       # 複合欄（昭和7の毛色・性・年齢など）は対象外
                 key = cell["keys"][0]
                 value = (g.get(key) or "").strip()
-                lines = segment.split_cell_lines(cell_img, max_lines=cell["max_lines"])
+                lines = cell_lines(cell_img, cell)
                 if not value:
                     # 空欄なのに行が見つかるのは、汚れ・隣の列のはみ込み・罫線。これを
                     # 「何も書いていない」（空の文字列）として教える。教えないと、学習後の
