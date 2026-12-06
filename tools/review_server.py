@@ -114,6 +114,11 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
         return ("nameaudit", None)
     if rest == "/nameaudit/save":
         return ("nameaudit_save", None)
+    # HackGen フォント（レビューUIの仮名判別用。webフォントとして配信し、
+    # ブラウザに長期キャッシュさせる。assets/fonts/ が無ければ 404＝CSSは既定
+    # フォントにフォールバック）。
+    if rest == "/font/hackgen.woff2":
+        return ("font", None)
     m2 = re.match(r"^/(review|save)/([^/]+)$", rest)
     if m2 is None or not PAGE_ID_RE.fullmatch(m2.group(2)):
         return None
@@ -533,6 +538,19 @@ class ReviewHandler(BaseHTTPRequestHandler):
                                  f"{type(e).__name__}: {e}</p>").encode("utf-8"))
                 return
             self._send(200, body.encode("utf-8"))
+        elif action == "font":
+            # HackGen woff2 を長期キャッシュ付きで配信（静的・不変）。
+            fp = self.server.root / "assets" / "fonts" / "HackGen-Regular.woff2"
+            if not fp.exists():
+                self._send(404, _NOT_FOUND)
+                return
+            data = fp.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "font/woff2")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.end_headers()
+            self.wfile.write(data)
         elif action == "nameaudit":
             from tools import name_audit as na
             q = parse_qs(urlparse(self.path).query)

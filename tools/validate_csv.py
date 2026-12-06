@@ -202,6 +202,28 @@ def _check_breed_prefixes(value: str, frule: dict, rules: dict) -> list[str]:
     return reasons
 
 
+def _matches_breed_grammar(value: str, cfg: dict) -> bool:
+    """種類名の合成規則に適合するか。文法 `雑` | `[国名]?[品種名][雑]?`。
+
+    value は正規化済み（旧字体 雜→雑・fold・「／」除去済み）を想定。
+    国名は cfg["origins"]（実績のある1字の国名/内国産のみ）、品種名は cfg["bases"]。
+    例: サラ→① / 内サラ→② / サラ雑→③ / 内アノ→②（アノ∈品種名）/ 内呼→不適合（フラグ）。
+    ユーザー方針 2026-07-27（validation.yaml の shurui コメント参照）。
+    """
+    if not value:
+        return False
+    if value == "雑":
+        return True
+    origins = set(cfg.get("origins") or [])
+    bases = set(cfg.get("bases") or [])
+    # 末尾の「雑」を任意で剥がす（品種名+雑）
+    core = value[:-1] if (value.endswith("雑") and len(value) > 1) else value
+    # 先頭の国名（1字）を任意で剥がす（国名+品種名）
+    if core and core[0] in origins:
+        core = core[1:]
+    return core in bases
+
+
 def check_global(value: str, rules: dict, key: str | None = None) -> list[str]:
     """全フィールド共通ルール。正規化前の生の値に対して判定する。
 
@@ -262,6 +284,10 @@ def check_field(key: str, value: str, rules: dict,
                 reasons.append(EMPTY_REASON)
         else:
             if "vocab" in frule and norm not in frule["vocab"]:
+                reasons.append(frule["reason"])
+            # 種類名の合成規則（閉語彙の代替。品種名×国名。§ shurui コメント）
+            if ("breed_grammar" in frule
+                    and not _matches_breed_grammar(norm, frule["breed_grammar"])):
                 reasons.append(frule["reason"])
             if "pattern" in frule and not re.search(frule["pattern"], norm):
                 reasons.append(frule["reason"])

@@ -8,3 +8,7 @@ samples/ndl/*.json
 !samples/.gitkeep
 .env
 .review_token
+
+# HackGen フォント（レビューUIの仮名判別用・3.3MBバイナリはgit管理外）
+assets/fonts/*.woff2
+assets/fonts/*.ttf
