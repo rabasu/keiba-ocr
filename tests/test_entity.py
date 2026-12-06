@@ -243,6 +243,9 @@ def test_reader_b_dash_cleanup():
     assert c("サラ、パーナムビ／一ユコー一", "chichi_uma") == "サラ、パーナムビ／ユコー"
     assert c("内サラ、第二十一／インタグリオー", "chichi_uma") == "内サラ、第二十一／インタグリオー"
     assert c("内アア、第八一ブ／ラマンテー", "chichi_uma") == "内アア、第八一ブ／ラマンテー"
+    # 番号名（4字まで）の末尾の「一」は本物。5字になる「一」は罫線
+    assert c("サラ、ダルゲチー／トロ雑、一三八一", "haha_no_fubo") == "サラ、ダルゲチー／トロ雑、一三八一"
+    assert c("サラ雑、二四二八一", "haha_no_fubo") == "サラ雑、二四二八"
     # 年齢: 位取りの「一〇」は残す
     assert c("八一", "nenrei") == "八" and c("一五一", "nenrei") == "五"
     assert c("一〇", "nenrei") == "一〇"
@@ -321,3 +324,28 @@ def test_tie_placeholder_prefers_b_for_pedigree_and_a_otherwise():
     assert d.status == "unresolved" and d.norm == "y"
     d = decide(list(reversed(votes)), "uma_mei")
     assert d.status == "unresolved" and d.norm == "x"
+
+
+def test_line_detector_assigns_boxes_to_cells_right_to_left():
+    """行検出の箱を、横に並べた帯から各セル（右→左の列順）に戻す。二重の箱は落とす。"""
+    import numpy as np
+    from src.reader_ndl import LineDetector, detected_lines
+
+    cells = [np.full((100, 50, 3), 255, np.uint8) for _ in range(3)]   # 列0=右端
+    # 帯は [列2 | 列1 | 列0]（右の列が右）。列0の箱は x=100..150 の範囲に来る
+    fake = [
+        {"class_name": "line_main", "box": [130, 10, 140, 90], "confidence": 0.9},  # 列0・右の行
+        {"class_name": "line_main", "box": [110, 20, 120, 80], "confidence": 0.8},  # 列0・左の行
+        {"class_name": "line_main", "box": [111, 21, 121, 81], "confidence": 0.5},  # 二重の箱
+        {"class_name": "line_main", "box": [10, 5, 20, 95], "confidence": 0.7},     # 列2
+        {"class_name": "block_table", "box": [0, 0, 150, 100], "confidence": 0.9},  # 行でない
+        {"class_name": "line_main", "box": [96, 5, 108, 95], "confidence": 0.9},    # 列0と列1の境目
+    ]
+    det = LineDetector.__new__(LineDetector)
+    det.det = type("D", (), {"detect": lambda self, img: fake})()
+    boxes = det.cell_boxes(cells)
+    assert boxes[0] == [(30, 10, 40, 90), (10, 20, 20, 80)]
+    assert boxes[1] == []
+    assert boxes[2] == [(10, 5, 20, 95)]
+    lines = detected_lines(cells[0], boxes[0])
+    assert [ln.shape[:2] for ln in lines] == [(84, 12), (64, 12)]

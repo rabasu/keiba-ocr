@@ -169,8 +169,9 @@ def alignment_warning(rows: list[dict]) -> str:
 def cmd_read_b(args) -> None:
     if args.repost:
         return _repost_b(args)
-    from src.reader_ndl import ParseqReader, read_page
+    from src.reader_ndl import LineDetector, ParseqReader, read_page
     reader = ParseqReader(rec30=args.rec30, squeeze=args.squeeze)
+    detector = None if args.no_detect else LineDetector()
     bdir = f"B_{args.tag}" if args.tag else "B"
     for vol in _select(args.vol):
         for koma, side in vol.pages():
@@ -178,7 +179,7 @@ def cmd_read_b(args) -> None:
             if out.exists() and not args.force:
                 continue
             t = time.time()
-            rows = read_page(reader, _load_page(vol, koma, side), vol)
+            rows = read_page(reader, _load_page(vol, koma, side), vol, detector)
             write_rows(out, rows)
             warn = alignment_warning(rows)
             print(f"[B] {out.name}: {len(rows)}列 {time.time() - t:.0f}秒"
@@ -249,6 +250,8 @@ def main() -> None:
             sp.add_argument("--squeeze", action="store_true",
                             help="字間の空白を詰めてから読む（そう学習したモデルと組で使う）")
             sp.add_argument("--tag", help="出力を B_<tag> に書く（公開モデルの B と並べて比べる）")
+            sp.add_argument("--no-detect", action="store_true",
+                            help="母ノ父母で行検出（DEIM）を併用しない（以前の読み方）")
             sp.add_argument("--repost", action="store_true",
                             help="読み直さず既存の出力に後処理だけ掛け直す")
         if name == "read-a":

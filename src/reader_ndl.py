@@ -172,11 +172,17 @@ DASH_NAME_FIELDS = {"uma_mei", "chichi_uma", "haha_uma", "haha_no_fubo", "sanchi
                     "shutsuba_club_mei"}
 
 
-def _strip_line_dashes(s: str, keep_trailing_after: str = _NUM_FOR_TRAIL):
+# 数字だけの名前（番号名。「トロ雑、一三八一」）は4字までで、末尾の「一」も本物
+_NUMBER_NAME = re.compile(r"(?:^|、)[一二三四五六七八九〇]{1,3}一$")
+
+
+def _strip_line_dashes(s: str, keep_trailing_after: str = _NUM_FOR_TRAIL,
+                       number_names: bool = False):
     lead = trail = False
     while s.startswith("一") and len(s) > 1 and s[1] not in "十〇":
         s, lead = s[1:], True
-    while s.endswith("一") and len(s) > 1 and s[-2] not in keep_trailing_after:
+    while (s.endswith("一") and len(s) > 1 and s[-2] not in keep_trailing_after
+           and not (number_names and _NUMBER_NAME.search(s))):
         s, trail = s[:-1], True
     return s, lead, trail
 
@@ -195,7 +201,7 @@ def clean_dashes(value: str, field: str) -> str:
         return value
     lines = value.split("／")
     if field in DASH_NAME_FIELDS:
-        out = [_strip_line_dashes(ln)[0] for ln in lines]
+        out = [_strip_line_dashes(ln, number_names=True)[0] for ln in lines]
         return "／".join(x for x in out if x)
     if field == "nenrei":
         return _strip_line_dashes(value.replace("／", ""), keep_trailing_after="十")[0]
@@ -246,8 +252,97 @@ def cell_lines(cell_img: np.ndarray, cell: dict) -> list[np.ndarray]:
     return lines
 
 
+# 行検出（NDLOCR-Lite のレイアウト検出 DEIM）を併用する項目。母ノ父母は 7春 で行どうしが
+# 接して空白が無く、列方向の射影では2行が1行に融合する・短いぶら下げ片が落ちる
+# （docs/pilot_3vol_design.md「母ノ父母の行の切り出し」）。
+DETECT_KEYS = {"haha_no_fubo"}
+DEIM_MODEL = "deim-s-1024x1024-261124.onnx"
+EDGE_PX = 8
+
+
+def _overlap(a, b) -> float:
+    """重なりの面積を、小さい方の箱の面積で割った値（大きい箱の一部を切った重複も拾う）。"""
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return ix * iy / small if small else 0.0
+
+
+class LineDetector:
+    """DEIM で行の箱を出す。1ページ分の同じ欄のセルを横に並べた帯で検出する
+    （ページに近い縮尺のときが最もよく当たる。セル1つずつ・拡大は悪化した）。"""
+
+    def __init__(self, ndl_src: str | None = None):
+        import sys
+        src = Path(ndl_src or os.environ.get("NDLOCR_SRC", DEFAULT_NDLOCR_SRC))
+        if str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+        from deim import DEIM  # NDLOCR-Lite の clone（読み手Bの文字認識と同じ場所）
+        self.det = DEIM(str(src / "model" / DEIM_MODEL), str(src / "config" / "ndl.yaml"),
+                        score_threshold=0.2, conf_threshold=0.2, iou_threshold=0.4)
+
+    def cell_boxes(self, cells: list[np.ndarray]) -> list[list[tuple]]:
+        """セル（右→左の列順）ごとに、行の箱 (x0, y0, x1, y1) を右→左に並べて返す。"""
+        if not cells:
+            return []
+        h = max(c.shape[0] for c in cells)
+        w = max(c.shape[1] for c in cells)
+        padded = [cv2.copyMakeBorder(c, 0, h - c.shape[0], 0, w - c.shape[1],
+                                     cv2.BORDER_CONSTANT, value=(255, 255, 255)) for c in cells]
+        strip = np.hstack(padded[::-1])   # 右の列が右に来るように並べる
+        n = len(cells)
+        per: list[list[tuple]] = [[] for _ in range(n)]
+        for d in self.det.detect(strip):
+            if not str(d["class_name"]).startswith("line"):
+                continue
+            x0, y0, x1, y1 = (int(v) for v in d["box"])
+            k = int(((x0 + x1) / 2) // w)
+            cx = (x0 + x1) / 2 - k * w
+            # 中心がセルの端に寄った箱は隣の列のはみ出し（3巻の全ページで端から8px未満の
+            # 箱6本はすべてそれ。本物の行は12px以上内側）
+            if 0 <= k < n and EDGE_PX <= cx <= w - EDGE_PX:
+                per[n - 1 - k].append((x0 - k * w, y0, x1 - k * w, y1, float(d["confidence"])))
+        out = []
+        for boxes in per:
+            kept = []
+            for b in sorted(boxes, key=lambda b: -b[4]):   # 同じ行の二重の箱を落とす
+                if all(_overlap(b, o) < 0.5 for o in kept):
+                    kept.append(b)
+            out.append(sorted((b[:4] for b in kept), key=lambda b: -(b[0] + b[2])))
+        return out
+
+
+def detected_lines(cell_img: np.ndarray, boxes: list[tuple]) -> list[np.ndarray]:
+    w = cell_img.shape[1]
+    return [cell_img[max(0, y0 - 2):y1 + 2, max(0, x0 - 1):min(w, x1 + 1)]
+            for x0, y0, x1, y1 in boxes]
+
+
+def _read_lines(reader: ParseqReader, lines: list[np.ndarray], keys: list[str],
+                px: int) -> tuple[list[str], list[float]]:
+    texts, cs = [], []
+    for ln in lines:
+        t, c = reader.read_line(_trim(ln, px))
+        t = _post(t, keys)
+        # 英数字・記号だけの行は罫線・ノンブル・汚れの誤読（原本の本文に
+        # 算用数字・ラテン文字は無い。特徴欄の烙印「S」は他の字と同じ行に出る）。
+        # ただし名前の折り返しの「ー」1字だけの行（キリーグレ／ー）は、ほぼ空の
+        # 行画像になり「-」「}}}」と読まれる。カナに続く棒状の行は「ー」とみなす。
+        if t and all(ord(ch) < 128 for ch in t):
+            if (_is_lone_bar(t) and texts and _KATA.match(texts[-1][-1])
+                    and set(keys) <= DASH_NAME_FIELDS):
+                t = "ー"
+            else:
+                continue
+        if t.strip("、"):          # 読点だけの行は汚れ・隣の行のはみ出し
+            texts.append(t)
+            cs.append(c)
+    return texts, cs
+
+
 def read_page(
-    reader: ParseqReader, page_bgr: np.ndarray, vol: Volume
+    reader: ParseqReader, page_bgr: np.ndarray, vol: Volume,
+    detector: LineDetector | None = None,
 ) -> list[dict]:
     """1ページを読む。戻り値は列ごとの dict（column_index・各項目・conf_各項目）。
 
@@ -257,29 +352,25 @@ def read_page(
     layout = cell_layout(vol)
     n = len(layout)
     cols, grid = segment_volume_page(page_bgr, vol)
+    page_cells = [segment.crop_cells(col, grid[ci]) for ci, col in enumerate(cols)]
+    # 行検出の箱（欄ごと・列ごと）。今の行分割で読めた行より多くの行を見つけたセルだけ
+    # 箱で切って読み直す
+    # （箱で全部切ると、きつい切り出し・二重の箱で字の誤読が増える。実測で6秋が悪化）。
+    det_boxes = {}
+    if detector is not None:
+        for j, cell in enumerate(layout):
+            if set(cell["keys"]) & DETECT_KEYS:
+                det_boxes[j] = detector.cell_boxes([cells[j] for cells in page_cells])
     rows = []
     for ci, col in enumerate(cols):
         values, confs = [], []
-        for cell_img, cell in zip(segment.crop_cells(col, grid[ci]), layout):
-            lines = cell_lines(cell_img, cell)
+        for j, (cell_img, cell) in enumerate(zip(page_cells[ci], layout)):
             px = 0 if set(cell["keys"]) & NO_TRIM_KEYS else TRIM_PX
-            texts, cs = [], []
-            for ln in lines:
-                t, c = reader.read_line(_trim(ln, px))
-                t = _post(t, cell["keys"])
-                # 英数字・記号だけの行は罫線・ノンブル・汚れの誤読（原本の本文に
-                # 算用数字・ラテン文字は無い。特徴欄の烙印「S」は他の字と同じ行に出る）。
-                # ただし名前の折り返しの「ー」1字だけの行（キリーグレ／ー）は、ほぼ空の
-                # 行画像になり「-」「}}}」と読まれる。カナに続く棒状の行は「ー」とみなす。
-                if t and all(ord(ch) < 128 for ch in t):
-                    if (_is_lone_bar(t) and texts and _KATA.match(texts[-1][-1])
-                            and set(cell["keys"]) <= DASH_NAME_FIELDS):
-                        t = "ー"
-                    else:
-                        continue
-                if t:
-                    texts.append(t)
-                    cs.append(c)
+            texts, cs = _read_lines(reader, cell_lines(cell_img, cell), cell["keys"], px)
+            boxes = det_boxes[j][ci] if j in det_boxes else []
+            if len(boxes) > len(texts):
+                texts, cs = _read_lines(reader, detected_lines(cell_img, boxes),
+                                        cell["keys"], px)
             values.append("／".join(texts))
             confs.append(min(cs) if cs else 1.0)
         row = {"column_index": ci}
