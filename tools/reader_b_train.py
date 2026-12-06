@@ -286,12 +286,16 @@ def cmd_train(args) -> None:
     val_dl = DataLoader(val_ds, shuffle=False, **kw)
     out = Path(args.out)
     ckpt_cb = ModelCheckpoint(dirpath=out, filename="best", monitor="val_accuracy",
-                              mode="max", save_last=True)
+                              mode="max")
+    # 学習を終えた時点のモデル。Lightning 2.6 の save_last は「最良を更新したとき」にしか
+    # 書かれず、最初のエポックが最良のまま並ばれると last も最初のエポックのまま残っていた
+    # （run6）。確認用の行の正解率は数百行で揺れるので、本番には学習を終えたモデルを使う。
+    final_cb = ModelCheckpoint(dirpath=out, filename="final", monitor=None, save_top_k=1)
     trainer = pl.Trainer(
         max_epochs=args.epochs, max_steps=args.max_steps or -1,
         accelerator="gpu" if torch.cuda.is_available() and not args.cpu else "cpu",
         devices=1, precision="16-mixed" if torch.cuda.is_available() and not args.cpu else 32,
-        gradient_clip_val=20, callbacks=[ckpt_cb], default_root_dir=out,
+        gradient_clip_val=20, callbacks=[ckpt_cb, final_cb], default_root_dir=out,
         log_every_n_steps=10, num_sanity_val_steps=0,
         limit_val_batches=args.limit_val or 1.0,
     )
@@ -299,7 +303,7 @@ def cmd_train(args) -> None:
         print("学習前の確認用の成績:", flush=True)
         trainer.validate(model, val_dl)
     trainer.fit(model, train_dl, val_dl)
-    print(f"保存先: {ckpt_cb.best_model_path}（最良）／ {out / 'last.ckpt'}（最後）")
+    print(f"保存先: {ckpt_cb.best_model_path}（確認用の成績が最良）／ {final_cb.best_model_path}（学習を終えた時点）")
 
 
 def _patch_mask_for_onnx() -> None:
