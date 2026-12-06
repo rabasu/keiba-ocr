@@ -5,8 +5,11 @@
 読み手A・Bが食い違ったセルで、片方の読みだけが台帳にあれば、その読みを採る根拠になる
 （同じ画像の2つの読みのどちらを採るかを選ぶだけで、新しい値は作らない。CLAUDE.md §3.4）。
 
-いまの台帳はセル全体の値（比較用の正規化後）を単位にする。血統を「種類、名前」の単位に
-分けた台帳は計画の段階1で足す（§13）。
+台帳は2段: セル全体の値（比較用の正規化後）と、血統欄を「種類、名前」に分けた名前
+（種牡馬＝父馬・母の父、繁殖牝馬＝母馬・母の母。分割は tools.name_dict.split_pedigree、
+CLAUDE.md §3.5）。名前単位の判定は、同じ数に分かれた2つの読みを名前ごとに比べ、
+すべての名前が台帳にある組み合わせがちょうど1つに決まるときだけ採る（読みの元の文字列を
+つなぐだけで、字は作らない）。
 """
 
 from __future__ import annotations
@@ -16,6 +19,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from src.entity.textutil import norm
+
+BLOOD = ("chichi_uma", "haha_uma", "haha_no_fubo")
 
 # 項目 → 台帳の系統。同じ系統の値は互いに裏付けになる。
 FAMILY = {
@@ -27,36 +32,107 @@ FAMILY = {
 }
 
 
+def _vocab() -> list[str]:
+    global _VOCAB
+    if _VOCAB is None:
+        from tools import name_dict as nd
+        _VOCAB = nd.load_breed_vocab()
+    return _VOCAB
+
+
+_VOCAB: list[str] | None = None
+
+
+def entries(raw: str, field: str) -> list[tuple[str, str, str]]:
+    """血統欄の生の値を [(種類, 名前の正規化値, 元の文字列), ...] に分ける。"""
+    from tools import name_dict as nd
+    if not raw:
+        return []
+    ents, _, groups = nd.split_pedigree(raw, _vocab(), max_entries=nd.FIELD_MAX_ENTRIES[field],
+                                        return_raw=True)
+    return [(t or "", norm(n, "uma_mei"), "／".join(g)) for (t, n), g in zip(ents, groups)]
+
+
+def name_family(field: str, i: int) -> str:
+    return "sire" if field == "chichi_uma" or (field == "haha_no_fubo" and i == 0) else "mare"
+
+
 class Ledger:
     def __init__(self) -> None:
         self.values: dict[str, set[str]] = defaultdict(set)
+        self.names: dict[str, set[str]] = defaultdict(set)
         self.sources: set[str] = set()
 
-    def add(self, field: str, value_norm: str) -> None:
+    def add(self, field: str, value_norm: str, raw: str | None = None) -> None:
         fam = FAMILY.get(field)
         if fam and value_norm:
             self.values[fam].add(value_norm)
+        if field in BLOOD and raw:
+            for i, (_, name, _) in enumerate(entries(raw, field)):
+                if name:
+                    self.names[name_family(field, i)].add(name)
 
     def __contains__(self, item: tuple[str, str]) -> bool:
         field, value_norm = item
         fam = FAMILY.get(field)
         return bool(fam and value_norm and value_norm in self.values[fam])
 
-    def pick(self, field: str, reads: dict[str, str]) -> str | None:
-        """読みのうち台帳にあるものがちょうど1種類ならそれを返す。決まらなければ None。"""
+    def pick(self, field: str, reads: dict[str, str],
+             raws: dict[str, str] | None = None) -> str | None:
+        """読みのうち台帳にあるものがちょうど1種類ならその正規化値を返す。血統欄なら名前
+        単位でも照らす（pick_entries）。決まらなければ None。"""
+        got = self.pick_raw(field, reads, raws)
+        return got[0] if got else None
+
+    def pick_raw(self, field: str, reads: dict[str, str],
+                 raws: dict[str, str] | None = None) -> tuple[str, str] | None:
+        """pick と同じ判定で (正規化値, 元の表記) を返す。"""
+        raws = raws or {}
         hits = {v for v in reads.values() if v and (field, v) in self}
-        return next(iter(hits)) if len(hits) == 1 else None
+        if len(hits) == 1:
+            v = next(iter(hits))
+            rd = next(r for r, x in reads.items() if x == v)
+            return v, raws.get(rd, v)
+        if not hits and field in BLOOD and raws.get("A") and raws.get("B"):
+            return self.pick_entries(field, raws["A"], raws["B"])
+        return None
+
+    def pick_entries(self, field: str, raw_a: str, raw_b: str) -> tuple[str, str] | None:
+        """2つの読みを名前ごとに比べる。各名前について、同じならそれが台帳にあること、
+        違うなら片方だけが台帳にあることを求め、選んだ名前の元の文字列をつなぐ。
+        種類が食い違う名前は決めない（名前は台帳で決まっても種類は決まらない）。"""
+        ea, eb = entries(raw_a, field), entries(raw_b, field)
+        if not ea or len(ea) != len(eb):
+            return None
+        parts = []
+        for i, (x, y) in enumerate(zip(ea, eb)):
+            known = self.names[name_family(field, i)]
+            ix, iy = x[1] in known, y[1] in known
+            if x[1] == y[1] and ix:
+                pick = x if x[0] else y
+            elif x[1] != y[1] and ix != iy:
+                pick = x if ix else y
+            else:
+                return None
+            if x[0] and y[0] and norm(x[0], field) != norm(y[0], field):
+                return None
+            if not pick[2]:
+                return None
+            parts.append(pick[2])
+        raw = "／".join(parts)
+        return norm(raw, field), raw
 
     def size(self) -> int:
         return sum(len(v) for v in self.values.values())
 
 
-def from_gt(gt: dict[tuple[str, str], str], vids: set[str]) -> Ledger:
-    """正解データ（row_id, field → 正規化値）のうち、指定した巻の行から台帳を作る。"""
+def from_gt(gt: dict[tuple[str, str], str], vids: set[str],
+            gt_raw: dict[tuple[str, str], str] | None = None) -> Ledger:
+    """正解データ（row_id, field → 正規化値。gt_raw は生の値）のうち、指定した巻の行から台帳を作る。"""
     led = Ledger()
     for (rid, f), v in gt.items():
         if rid.split(":")[0] in vids:
-            led.add(f, v)
+            led.add(f, v, (gt_raw or {}).get((rid, f)))
     led.sources |= vids
     return led
 
@@ -67,6 +143,7 @@ def add_manual_pages(led: Ledger, paths: list[Path], label: str) -> Ledger:
         with open(p, encoding="utf-8-sig") as f:
             for rec in csv.DictReader(f):
                 for fld in FAMILY:
-                    led.add(fld, norm(rec.get(fld) or "", fld))
+                    raw = rec.get(fld) or ""
+                    led.add(fld, norm(raw, fld), raw)
     led.sources.add(label)
     return led

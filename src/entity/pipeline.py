@@ -143,8 +143,8 @@ def apply_reviews(con, rows: list[RowInfo], horse_of: dict[str, str], res) -> in
     return n
 
 
-def _gt(con) -> dict[tuple[str, str], str]:
-    return {(r["row_id"], r["field"]): r["norm"]
+def _gt(con, raw: bool = False) -> dict[tuple[str, str], str]:
+    return {(r["row_id"], r["field"]): r["raw" if raw else "norm"]
             for r in con.execute("SELECT * FROM observations WHERE reader='GT'")}
 
 
@@ -186,9 +186,11 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
 
     report = build_report(con, rows, lk, res, readers, vols, seed, n_reviews)
     report += "\n" + evaluate.report_section(rows, lk.horse_of, _gt(con), PILOT_GT_FIELDS,
-                                             vols, samples)
+                                             vols, samples, _gt(con, raw=True))
     export_links_sample(con, rows, lk, out_dir / "links_sample.csv", seed)
     export_horses(con, rows, lk, res, out_dir / "horses.csv")
+    evaluate.export_translation(rows, lk.horse_of, _gt(con), _gt(con, raw=True), PILOT_GT_FIELDS,
+                                vols, samples, out_dir / "translation.csv")
     return report
 
 
@@ -262,7 +264,9 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
 
     # --- 確定（H2・H4）
     st = Counter(d.status for (hid, f), d in res.horse.items())
-    w("## 確定判定（H2・H4）\n")
+    w("## 名寄せ: 馬ごとの代表値（H2）\n")
+    w("巻をまたいだ多数決で馬ごとの代表値を決めた結果。翻刻（行ごとの値）の確定には使わない"
+      "（設計書 §13。行ごとの段階は末尾の「計画の物差し」と output/pilot/translation.csv）。\n")
     w("馬 × 項目（季ごとに変わる項目を除く）:\n")
     w("| 項目 | 確定 | 単独 | 未確定 |\n|---|---|---|---|")
     for f in HORSE_FIELDS:
@@ -300,7 +304,7 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
     # --- 正確さ（H3・H5）
     gt = _gt(con)
     if gt:
-        w("## 正解データとの比較（H3・H5）\n")
+        w("## 名寄せの代表値を行に書き戻した場合の正解データとの比較（参考）\n")
         # 巻ごと（3巻とも正解データのある主要10項目で揃えて比べる）
         w("巻ごと（主要10項目。7春・7秋の正解データはこの10項目だけ）:\n")
         w("| 巻 | セル | " + " | ".join(f"{rd}単独の一致率" for rd in sorted(readers))

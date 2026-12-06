@@ -407,3 +407,23 @@ def test_row_stages_cross_volume_and_age():
     gt = {(a.row_id, "uma_mei"): "イヅ", (b.row_id, "uma_mei"): "イヅ"}
     t = ev.stage_table(cells, gt)
     assert t["v1"]["裏付け"] == 1 and t["v1"]["err"] == 0
+
+
+def test_ledger_picks_blood_cell_by_entry_names():
+    from src.entity.ledger import Ledger
+    led = Ledger()
+    led.add("chichi_uma", norm("サラ、ガロン", "chichi_uma"), "サラ、ガロン")       # 種牡馬
+    led.add("haha_uma", norm("内洋、第二綾波", "haha_uma"), "内洋、第二綾波")       # 繁殖牝馬
+    a = "サラ、ガロン／内洋、第二綾波"
+    b = "サラ、ガロン／内洋、第二駿波"
+    reads = {"A": norm(a, "haha_no_fubo"), "B": norm(b, "haha_no_fubo")}
+    got = led.pick_raw("haha_no_fubo", reads, {"A": a, "B": b})
+    assert got == (norm(a, "haha_no_fubo"), a)
+    # 名前が台帳に無い組み合わせは決めない
+    c = "サラ、ガロソ／内洋、第二駿波"
+    assert led.pick_raw("haha_no_fubo", {"A": norm(c, "haha_no_fubo"), "B": reads["B"]},
+                        {"A": c, "B": b}) is None
+    # 種類が食い違えば、名前が台帳にあっても決めない
+    d = "米サラ、ガロン／内洋、第二綾波"
+    assert led.pick_raw("haha_no_fubo", {"A": norm(d, "haha_no_fubo"), "B": reads["B"]},
+                        {"A": d, "B": b}) is None
