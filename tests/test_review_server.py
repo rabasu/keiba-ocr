@@ -394,3 +394,30 @@ def test_server_loopback_get_and_post():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_pilot_gt_routes_and_paths(tmp_path=None):
+    """3巻実証の正解データ作り（/pgt）: ページIDの検証と保存先・gt_path の対応。"""
+    import tempfile
+    from pathlib import Path
+    from tools import pilot_gt as pg
+    from src.entity.pipeline import gt_path
+    from src.volumes import load_volumes
+    assert rs.route("/t/tok/pgt", "tok") == ("pgt", None)
+    assert rs.route("/t/tok/pgt/review/s07s_0121_right", "tok") == ("pgt_review", "s07s_0121_right")
+    assert rs.route("/t/tok/pgt/save/s07a_0120_left", "tok") == ("pgt_save", "s07a_0120_left")
+    assert rs.route("/t/tok/pgt/review/..%2Fx", "tok") is None
+    assert rs.route("/t/tok/pgt/save/page02_right", "tok") is None
+    root = Path(tmp_path or tempfile.mkdtemp())
+    vol = load_volumes()["s07s"]
+    assert gt_path(root / "samples", vol, 121, "right") is None
+    r1 = pg.save(root, "s07s_0121_right", "column_index,uma_mei\r\n0,イチ\r\n")
+    assert r1["path"].replace("\\", "/") == "samples/pilot/s07s_0121_right_manual.csv"
+    assert gt_path(root / "samples", vol, 121, "right") == root / r1["path"]
+    pg.save(root, "s07s_0121_right", "column_index,uma_mei\r\n0,イチニ\r\n")
+    assert len(list((root / "samples" / "pilot" / "backup").iterdir())) == 1
+    try:
+        pg.save(root, "../evil", "a\r\n")
+        assert False, "不正なページIDを受け付けた"
+    except ValueError:
+        pass

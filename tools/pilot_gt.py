@@ -1,0 +1,220 @@
+"""
+pilot_gt.py
+
+3巻実証の昭和7春・7秋（正解データの無い巻）の正解データを作るページ。review_server の /pgt。
+
+6秋の正解データ作り（tools/make_review_html.py の全項目レビュー）と同じ画面を、巻の型
+（config/volumes.yaml の layout・row_heights）で切り出したセルで出す:
+- 下書きは読み手A（Claude、output/pilot/A/）の読み。保存済みの正解データがあれば
+  それを下書きにする（続きから作業できる）。
+- 読み手B（output/pilot/<B_DIR>/）の読みを第二の読みとして表示する（Aと違うセルは
+  紫「B不一致」＋「B: …」の差し替えボタン、同じセルは緑「B一致」）。
+- 対象は3巻実証で評価する10項目（EVAL_FIELDS）。毛色・性・年齢は1つの欄なので、
+  同じセル画像を3項目に並べて出す。
+- 保存先は samples/pilot/<vid>_<コマ4桁>_<side>_manual.csv（6秋の pageXX_*.csv とは
+  別のフォルダ。6秋向けの道具が拾わないように）。src.entity.pipeline.gt_path が拾い、
+  `python -m tools.pilot run` の評価に入る。
+
+正解データは原本どおりに書く（CLAUDE.md §3.11・§3.12）。他の巻の表記に合わせない。
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import cv2  # noqa: E402
+
+from src import segment  # noqa: E402
+from src.volumes import cell_layout, load_volumes, segment_volume_page  # noqa: E402
+from tools import make_review_html as mrh  # noqa: E402
+from tools import name_dict as nd  # noqa: E402
+from tools import validate_csv as vcsv  # noqa: E402
+from tools.eval_csv import normalize as eval_normalize  # noqa: E402
+
+PID_RE = re.compile(r"^(s\d{2}[sa])_(\d{4})_(right|left)$")
+GT_DIR_REL = Path("samples") / "pilot"
+A_DIR_REL = Path("output") / "pilot" / "A"
+B_DIR = "B_ft6s"            # 第二の読みに使う読み手Bの出力（本番用モデル）
+EVAL_FIELDS = ["uma_mei", "shurui", "keiro", "sei", "nenrei", "sanchi",
+               "kubun_touroku", "chichi_uma", "haha_uma", "haha_no_fubo"]
+
+
+def parse_pid(pid: str) -> tuple[str, int, str]:
+    m = PID_RE.fullmatch(pid or "")
+    if m is None:
+        raise ValueError(f"ページIDが不正です: {pid!r}")
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
+def gt_csv(root: Path, pid: str) -> Path:
+    parse_pid(pid)
+    return root / GT_DIR_REL / f"{pid}_manual.csv"
+
+
+def pages(root: Path) -> list[dict]:
+    """正解データの無い巻のページ（読み手Aの出力があるもの）と、作成済みかどうか。"""
+    out = []
+    for vol in load_volumes().values():
+        if vol.ground_truth:
+            continue
+        for koma, side in vol.pages():
+            pid = f"{vol.vid}_{koma:04d}_{side}"
+            if not (root / A_DIR_REL / f"{pid}.csv").exists():
+                continue
+            out.append({"pid": pid, "title": vol.title, "koma": koma, "side": side,
+                        "done": gt_csv(root, pid).exists()})
+    return out
+
+
+def _read(path: Path) -> list[dict]:
+    with open(path, encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def _layout(vol) -> tuple[list[dict], list[int]]:
+    """巻の欄を「1項目=1要素」に広げる。戻り値: (make_review_html 形式の layout, 物理セルの添字)。"""
+    labels = {c["keys"][0]: c["label"] for c in mrh.build_cell_layout()}
+    lay, phys = [], []
+    for j, c in enumerate(cell_layout(vol)):
+        for k in c["keys"]:
+            if k not in EVAL_FIELDS:
+                continue
+            lay.append({"label": labels.get(k, k), "keys": [k],
+                        "max_lines": c["max_lines"] if len(c["keys"]) == 1 else 1,
+                        "exclude": False})
+            phys.append(j)
+    return lay, phys
+
+
+# 6秋の画面の「NDL」（国会図書館のOCR）表示を、ここでは読み手Bの表示として読み替える
+_RELABEL = [
+    ("NDL不一致", "B不一致"),
+    ("NDL一致", "B一致"),
+    (">NDL: ", ">B: "),
+    (">Claude: ", ">A: "),
+    ("国会図書館の独立したOCR", "読み手B（NDLOCR-Lite、追加学習済み）"),
+    ("<b>OCR:</b>", "<b>A:</b>"),
+]
+
+
+def build_html(root: Path, pid: str) -> str:
+    vid, koma, side = parse_pid(pid)
+    vol = load_volumes()[vid]
+    gt = gt_csv(root, pid)
+    a_path = root / A_DIR_REL / f"{pid}.csv"
+    rows = _read(gt if gt.exists() else a_path)
+    b_path = root / "output" / "pilot" / B_DIR / f"{pid}.csv"
+    b_rows = {str(r["column_index"]): r for r in _read(b_path)} if b_path.exists() else None
+
+    rules = vcsv.load_rules()
+    errata = vcsv.load_errata()
+    errata_index = {(k[1], k[2]): e for k, e in errata.items() if k[0] == pid}
+    flags = vcsv.validate_rows(rows, rules, page_id=pid, errata=errata)
+    flags = [f for f in flags if f.get("field") in EVAL_FIELDS]
+    flag_index = mrh.build_flag_index(flags)
+
+    vocab = nd.load_breed_vocab(rules)
+    _, tokens = nd.build_dictionary(vocab=vocab)
+    sires = nd.build_sire_dictionary(vocab=vocab)
+    sgs = nd.find_suggestions(rows, sires, tokens, vocab,
+                              conf_pairs=mrh.mr.build_confusable_pairs(rules))
+    suggest_index = mrh.build_suggestion_index(sgs, rows)
+
+    ndl_index = None
+    if b_rows is not None:
+        ndl_index = {}
+        for r in rows:
+            idx = str(r.get("column_index", ""))
+            br = b_rows.get(idx)
+            if br is None:
+                continue
+            for f in EVAL_FIELDS:
+                bv = br.get(f, "") or ""
+                ndl_index[(idx, f)] = {
+                    "text": bv,
+                    "agree": (eval_normalize(bv, fold_variants=True)
+                              == eval_normalize(r.get(f, "") or "", fold_variants=True)),
+                }
+
+    lay, phys = _layout(vol)
+    data = mrh.build_review_data(rows, lay, flag_index, flagged_only=False,
+                                 suggest_index=suggest_index, errata_index=errata_index,
+                                 ndl_index=ndl_index)
+
+    img = cv2.imread(str(root / "samples" / vol.image_name(koma)))
+    if img is None:
+        raise FileNotFoundError(f"画像がありません: samples/{vol.image_name(koma)}"
+                                "（python -m tools.pilot fetch で取得）")
+    right, left = segment.split_spread(img)
+    cols, grid = segment_volume_page(right if side == "right" else left, vol)
+    vlay = cell_layout(vol)
+    for col in data:
+        ci = int(col["column_index"])
+        cells = segment.crop_cells(cols[ci], grid[ci])
+        for cell in col["cells"]:
+            j = phys[cell["cell_pos"]]
+            spans = segment.split_cell_line_spans(cells[j], max_lines=vlay[j]["max_lines"])
+            cell["img_uri"] = mrh.render_cell_image(cells[j], spans)
+
+    header = list(rows[0].keys()) if rows else ["column_index"]
+    text = mrh.render_html(data, csv_name=f"{pid}.csv", header=header, rows=rows,
+                           flag_total=len(flags), flagged_only=False)
+    for old, new in _RELABEL:
+        if old == "<b>OCR:</b>" and gt.exists():
+            new = "<b>保存済み:</b>"          # 続きから作業するときの下書きは保存済みの値
+        text = text.replace(old, new)
+    title = f"正解データ作り: {vol.title} コマ{koma} {'右' if side == 'right' else '左'}"
+    return text.replace(f"OCRレビュー: {pid}.csv", title, 2)
+
+
+def save(root: Path, pid: str, manual_csv: str, diff_csv: str = "",
+         now: datetime.datetime | None = None) -> dict:
+    """正解データを samples/pilot/ に書く（既存は samples/pilot/backup/ に退避）。"""
+    path = gt_csv(root, pid)
+    if not manual_csv.strip():
+        raise ValueError("manual_csv が空です")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        ts = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+        bdir = path.parent / "backup"
+        bdir.mkdir(exist_ok=True)
+        backup = bdir / f"{pid}_manual.{ts}.csv"
+        n = 1
+        while backup.exists():
+            backup = bdir / f"{pid}_manual.{ts}-{n}.csv"
+            n += 1
+        path.replace(backup)
+    path.write_text(manual_csv.lstrip("﻿"), encoding="utf-8-sig", newline="")
+    if diff_csv.strip():
+        ddir = root / "output" / "pilot" / "gt_diff"
+        ddir.mkdir(parents=True, exist_ok=True)
+        (ddir / f"{pid}_diff.csv").write_text(diff_csv.lstrip("﻿"),
+                                              encoding="utf-8-sig", newline="")
+    return {"ok": True, "path": str(path.relative_to(root))}
+
+
+def render_index(root: Path, token: str) -> str:
+    import html as _h
+    items = pages(root)
+    n_done = sum(p["done"] for p in items)
+    lis = []
+    for p in items:
+        badge = ('<span class="badge done">済</span>' if p["done"]
+                 else '<span class="badge pending">待ち</span>')
+        side = "右" if p["side"] == "right" else "左"
+        lis.append(f'<li><a href="/t/{token}/pgt/review/{_h.escape(p["pid"])}">'
+                   f'<span>{_h.escape(p["title"])} コマ{p["koma"]} {side}</span>'
+                   f'<span class="meta">{badge}</span></a></li>')
+    body = (f"<h2>3巻実証の正解データ作り（{n_done}/{len(items)} ページ作成済み）</h2>"
+            "<p class='empty'>下書きは読み手A。読み手Bと違う欄は紫「B不一致」。"
+            "原本どおりに直して「サーバに保存」（samples/pilot/ に保存されます）。</p>"
+            f"<ul>{''.join(lis)}</ul>")
+    from tools.review_server import _INDEX_TEMPLATE
+    return (_INDEX_TEMPLATE.replace("__BODY__", body)
+            .replace("OCRレビュー一覧", "3巻実証の正解データ作り"))

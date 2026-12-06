@@ -101,6 +101,15 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
         return ("pilot", None)
     if rest == "/pilot/save":
         return ("pilot_save", None)
+    # 3巻実証の正解データ作り（7春・7秋。tools/pilot_gt.py）。保存先は samples/pilot/。
+    if rest == "/pgt":
+        return ("pgt", None)
+    m3 = re.match(r"^/pgt/(review|save)/([^/]+)$", rest)
+    if m3 is not None:
+        from tools.pilot_gt import PID_RE
+        if not PID_RE.fullmatch(m3.group(2)):
+            return None
+        return ("pgt_" + m3.group(1), m3.group(2))
     if rest == "/nameaudit":
         return ("nameaudit", None)
     if rest == "/nameaudit/save":
@@ -361,6 +370,10 @@ def render_index(entries: list[dict], token: str) -> str:
                  f'<li><a href="/t/{token}/nameaudit">'
                  "<span>馬名の類似監査（コーパス掃除）</span>"
                  '<span class="meta">似た血統名の入力ミスを採用/却下</span>'
+                 "</a></li>"
+                 f'<li><a href="/t/{token}/pgt">'
+                 "<span>3巻実証の正解データ作り（7春・7秋）</span>"
+                 '<span class="meta">全項目・ページ単位</span>'
                  "</a></li></ul>")
     body = "\n".join(parts)
     return _INDEX_TEMPLATE.replace("__BODY__", body).replace("__TOKEN__", token)
@@ -508,6 +521,18 @@ class ReviewHandler(BaseHTTPRequestHandler):
                                  f"{type(e).__name__}: {e}</p>").encode("utf-8"))
                 return
             self._send(200, body)
+        elif action in ("pgt", "pgt_review"):
+            from tools import pilot_gt as pg
+            try:
+                if action == "pgt":
+                    body = pg.render_index(self.server.root, self.server.token)
+                else:
+                    body = pg.build_html(self.server.root, page_id)
+            except Exception as e:  # noqa: BLE001 — 画像欠落等。止めない
+                self._send(500, (f"<p>正解データ作りページの生成に失敗: "
+                                 f"{type(e).__name__}: {e}</p>").encode("utf-8"))
+                return
+            self._send(200, body.encode("utf-8"))
         elif action == "nameaudit":
             from tools import name_audit as na
             q = parse_qs(urlparse(self.path).query)
@@ -581,6 +606,21 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
                 return
             print(f"[save] 3巻実証の判断 {result['saved']}件")
+            self._send_json(200, result)
+            return
+        if r is not None and r[0] == "pgt_save":
+            from tools import pilot_gt as pg
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                manual, diff, _errata = parse_save_payload(self.rfile.read(length))
+                result = pg.save(self.server.root, r[1], manual, diff)
+            except ValueError as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+                return
+            print(f"[save] 正解データ {result['path']}")
             self._send_json(200, result)
             return
         if r is not None and r[0] == "nameaudit_save":

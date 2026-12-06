@@ -37,9 +37,12 @@ TIER = {"uma_mei": 1, "chichi_uma": 1, "haha_uma": 1, "haha_no_fubo": 1, "shurui
 
 
 def gt_path(samples: Path, vol: Volume, koma: int, side: str) -> Path | None:
-    """昭和6秋の正解データのパス（コマ111右 = page02_right。以降コマ+1で誌面+2）。"""
+    """正解データのパス。昭和6秋は samples/pageXX_<side>_manual.csv（コマ111右 = page02_right。
+    以降コマ+1で誌面+2）。他の巻は samples/pilot/<vid>_<コマ4桁>_<side>_manual.csv
+    （tools/pilot_gt.py で作る）。"""
     if not vol.ground_truth:
-        return None
+        p = samples / "pilot" / f"{vol.vid}_{koma:04d}_{side}_manual.csv"
+        return p if p.exists() else None
     page = 2 + (koma - 111) * 2 + (1 if side == "left" else 0)
     p = samples / f"page{page:02d}_{side}_manual.csv"
     return p if p.exists() else None
