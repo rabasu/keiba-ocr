@@ -456,3 +456,19 @@ def test_unwrap_half_pitch_fixes_widespread_aliasing_only():
     # 少数（3分の1未満）の外れは触らない
     paths2 = [[8, 4, 22], [3, 9, 22], [-3, 13, 19], [3, 12, 24], [5, 15, 25], [1, 13, -16], [2, 14, 18]]
     assert _unwrap_half_pitch(paths2, 92.5) == [list(p) for p in paths2]
+
+
+def test_split_cell_lines_drops_partial_height_rule():
+    """セルの一部の高さにだけ写り込んだ縦罫線は、本文より長くても行にしないこと。
+    実例: 7春 koma121右 列0 の馬名セル。下半分だけの罫線が小さな「イロハ」より
+    インクが多く、本文として選ばれて馬名が空欄になっていた。"""
+    cell = np.full((300, 100, 3), 255, np.uint8)
+    for y in (200, 230, 260):                                  # 小さな字3つ
+        cv2.rectangle(cell, (40, y), (55, y + 12), (0, 0, 0), -1)
+    cv2.rectangle(cell, (90, 140), (92, 292), (0, 0, 0), -1)   # 下半分だけの縦罫線
+    lines = segment.split_cell_lines(cell)
+    assert len(lines) == 1 and lines[0].shape[1] > 15
+    # ぶら下げの「ー」（1字分の縦画）は罫線とみなさない
+    cell2 = make_synthetic_cell([(40, 70)])
+    cv2.rectangle(cell2, (24, 60), (27, 100), (0, 0, 0), -1)
+    assert len(segment.split_cell_lines(cell2)) == 2

@@ -1011,6 +1011,14 @@ def crop_cells(
     return cells
 
 
+def _longest_run(mask: np.ndarray) -> int:
+    best = cur = 0
+    for v in mask:
+        cur = cur + 1 if v else 0
+        best = max(best, cur)
+    return best
+
+
 def detect_cell_line_bands(
     cell_bgr: np.ndarray,
     min_ink: float = 2.0,
@@ -1020,6 +1028,7 @@ def detect_cell_line_bands(
     group_gap: int = 15,
     edge_clip_width: int = 20,
     min_narrow_ink: float = 60.0,
+    rule_run_px: int = 60,
 ) -> tuple[list[tuple[int, int]], np.ndarray]:
     """
     セル画像から縦書き行の帯（x0, x1）のリスト（左→右の昇順）と
@@ -1086,11 +1095,16 @@ def detect_cell_line_bands(
         else:
             merged.append([x0, x1])
 
-    # 縦罫線（ほぼ全高がインクの細い帯）を除去
+    # 縦罫線（ほぼ全高がインクの細い帯、またはインクが縦に長く途切れず続く細い帯）を
+    # 除去。表の端の縦罫線はセルの一部の高さにだけ写り込むことがあり（実例: 7春 koma121右
+    # 列0 の馬名セル。下半分だけに罫線）、全高の条件では残って、本文（小さな「イロハ」）より
+    # インクが多いため本文として選ばれていた。文字は縦画でも1字分（〜40px）しか続かない
+    # （3巻の全セルの細い帯で、文字は 60px 未満）。
     bands = []
     for x0, x1 in merged:
         peak = float(col_density[x0:x1].max())
-        if x1 - x0 <= 12 and peak > 0.75 * interior_h:
+        if x1 - x0 <= 12 and (peak > 0.75 * interior_h
+                              or _longest_run(text_rows[:, x0:x1].any(axis=1)) >= rule_run_px):
             continue
         bands.append((x0, x1))
 
