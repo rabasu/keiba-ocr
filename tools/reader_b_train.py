@@ -101,6 +101,10 @@ def cmd_make_data(args) -> None:
              "cells": 0, "cells_count_mismatch": 0, "lines": 0, "lines_skipped": 0}
     records: list[tuple[str, str, str, str, int]] = []   # (split, 画像, 文字列, 項目, 高さ)
     exclude = set(EVAL_PAGES) if not args.include_eval else set()
+    if args.include_pages:                 # 評価用ページの一部だけを教材に入れる（残りで効果を測る）
+        for part in args.include_pages.split(","):
+            a, _, b = part.partition("-")
+            exclude -= set(range(int(a), int(b or a) + 1))
 
     for page, side, path in _page_files():
         if page in exclude:
@@ -426,6 +430,8 @@ def main() -> None:
     d.add_argument("--max-len", type=int, default=30, help="1行の最大字数（30字モデル）")
     d.add_argument("--include-eval", action="store_true",
                    help="評価用の6秋イ節も教材に入れる（評価が甘くなるので通常は使わない）")
+    d.add_argument("--include-pages", default="",
+                   help="評価用ページのうち教材に入れる範囲（例 6,7,9-11）。残りのページで効果を測る")
     t = sub.add_parser("train")
     t.add_argument("--ckpt", required=True, help="国会図書館の学習済みチェックポイント（.ckpt）")
     t.add_argument("--data", default=str(OUT / "data"))
