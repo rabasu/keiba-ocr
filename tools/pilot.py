@@ -169,7 +169,7 @@ def cmd_read_b(args) -> None:
     if args.repost:
         return _repost_b(args)
     from src.reader_ndl import ParseqReader, read_page
-    reader = ParseqReader(rec30=args.rec30)
+    reader = ParseqReader(rec30=args.rec30, squeeze=args.squeeze)
     bdir = f"B_{args.tag}" if args.tag else "B"
     for vol in _select(args.vol):
         for koma, side in vol.pages():
@@ -243,6 +243,8 @@ def main() -> None:
                             help="揃っていれば volumes.yaml の row_heights に書き込む")
         if name == "read-b":
             sp.add_argument("--rec30", help="30字モデルの差し替え（追加学習した .onnx）")
+            sp.add_argument("--squeeze", action="store_true",
+                            help="字間の空白を詰めてから読む（そう学習したモデルと組で使う）")
             sp.add_argument("--tag", help="出力を B_<tag> に書く（公開モデルの B と並べて比べる）")
             sp.add_argument("--repost", action="store_true",
                             help="読み直さず既存の出力に後処理だけ掛け直す")

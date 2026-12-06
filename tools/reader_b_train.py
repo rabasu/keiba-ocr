@@ -235,8 +235,9 @@ def _transform(img_size, augment: bool):
 
 
 class _LineDataset:
-    def __init__(self, root: Path, split: str, transform):
+    def __init__(self, root: Path, split: str, transform, squeeze: bool = False):
         self.root = root
+        self.squeeze = squeeze
         with open(root / f"{split}.tsv", encoding="utf-8") as f:
             self.items = [row for row in csv.reader(f, delimiter="\t") if len(row) == 2]
         self.transform = transform
@@ -247,7 +248,13 @@ class _LineDataset:
     def __getitem__(self, i):
         from PIL import Image
         rel, text = self.items[i]
-        img = Image.open(self.root / rel).convert("RGB")
+        if self.squeeze:   # 読み手Bの --squeeze と同じ前処理（字間の空白を詰める）
+            import cv2
+            from src.reader_ndl import squeeze_gaps
+            im = squeeze_gaps(cv2.imread(str(self.root / rel)))
+            img = Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
+        else:
+            img = Image.open(self.root / rel).convert("RGB")
         return self.transform(img), text
 
 
@@ -266,8 +273,8 @@ def cmd_train(args) -> None:
     model.warmup_pct = 0.05
     img_size = model.hparams.img_size
     data = Path(args.data)
-    train_ds = _LineDataset(data, "train", _transform(img_size, augment=True))
-    val_ds = _LineDataset(data, "val", _transform(img_size, augment=False))
+    train_ds = _LineDataset(data, "train", _transform(img_size, augment=True), args.squeeze)
+    val_ds = _LineDataset(data, "val", _transform(img_size, augment=False), args.squeeze)
     print(f"教材 {len(train_ds)} 行・確認用 {len(val_ds)} 行・画像 {img_size}", flush=True)
     kw = dict(batch_size=args.batch, num_workers=args.workers,
               persistent_workers=args.workers > 0)
@@ -431,6 +438,8 @@ def main() -> None:
     t.add_argument("--limit-val", type=float, default=0)
     t.add_argument("--cpu", action="store_true")
     t.add_argument("--no-baseline", action="store_true", help="学習前の確認用成績を省く")
+    t.add_argument("--squeeze", action="store_true",
+                   help="字間の空白を詰めて学習する（読むときも read-b --squeeze で使う）")
     e = sub.add_parser("export")
     e.add_argument("--ckpt", required=True)
     e.add_argument("--out", default=str(OUT / "parseq-keiba-30.onnx"))

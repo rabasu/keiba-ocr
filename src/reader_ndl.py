@@ -49,9 +49,12 @@ STRIP_CHARS = "{}[]\\|「」｛｝［］"
 class ParseqReader:
     """PARSeq の行認識。文字ごとの確率の最小値を確信度として返す。"""
 
-    def __init__(self, ndl_src: str | None = None, rec30: str | None = None):
+    def __init__(self, ndl_src: str | None = None, rec30: str | None = None,
+                 squeeze: bool = False):
         """rec30: 30字モデルの差し替え（追加学習したモデル。tools/reader_b_train.py）。
-        省略時は環境変数 NDLOCR_REC30、それも無ければ国会図書館の公開モデル。"""
+        省略時は環境変数 NDLOCR_REC30、それも無ければ国会図書館の公開モデル。
+        squeeze: 字間の空白を詰めてから読む（squeeze_gaps）。そのように学習したモデルと組で使う。"""
+        self.squeeze = squeeze
         import onnxruntime  # 遅延 import（読み手Bを使わない処理に依存を持ち込まない）
 
         src = Path(ndl_src or os.environ.get("NDLOCR_SRC", DEFAULT_NDLOCR_SRC))
@@ -74,6 +77,8 @@ class ParseqReader:
         h, w = img.shape[:2]
         if h > w * 0.8:   # 縦書きの行は横に倒して読む（NDLOCR-Lite と同じ）
             img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if self.squeeze:
+            img = squeeze_gaps(img)
         x = cv2.resize(img, (iw, ih), interpolation=cv2.INTER_LINEAR)
         x = np.ascontiguousarray(x[:, :, ::-1]).astype(np.float32) / 127.5 - 1.0
         x = x.transpose(2, 0, 1)[np.newaxis]
@@ -96,6 +101,35 @@ class ParseqReader:
         # 長い行（字数がおよそ縦横比で25字超）は50字モデルで読む
         long_line = max(h, w) / max(1, min(h, w)) > 25
         return self._run(img, MODEL_50 if long_line else MODEL_30)
+
+
+def squeeze_gaps(img: np.ndarray, ratio: float = 0.3) -> np.ndarray:
+    """横に倒した行画像（横長）から、字と字の間の長い空白を詰める。
+
+    馬名は欄いっぱいに字間を空けて組まれ（4字で約520px）、モデルの入力幅256に縮めると字が
+    約半分になり濁点が潰れる（実測、docs/reader_b_training.md）。空白は情報を持たないので、
+    行の太さの ratio 倍を超える空白の列を ratio 倍まで縮め、その分字を大きく残す。
+    字の中の隙間（偏と旁の間など）はこれより狭いので詰めない。"""
+    gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    lo, hi = np.percentile(gray, 5), np.percentile(gray, 95)
+    if hi - lo < 40:                     # ほぼ無地（空欄の汚れ程度）は触らない
+        return img
+    ink = (gray < (lo + hi) / 2).sum(axis=0) > 1
+    gmax = max(3, int(round(h * ratio)))
+    keep = np.ones(w, bool)
+    x = 0
+    while x < w:
+        if ink[x]:
+            x += 1
+            continue
+        e = x
+        while e < w and not ink[e]:
+            e += 1
+        if e - x > gmax:                 # 長い空白は中央を残して gmax 幅に
+            keep[x + gmax // 2: e - (gmax - gmax // 2)] = False
+        x = e
+    return img[:, keep] if keep.sum() >= 8 else img
 
 
 def _trim(img: np.ndarray, px: int) -> np.ndarray:
