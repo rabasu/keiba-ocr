@@ -352,3 +352,8 @@
 - 原本どおりに書く（他の巻の表記に合わせない。CLAUDE.md §3.11・§3.12）。
 - PC側の準備: `git pull` のあと `python -m tools.pilot fetch`（7春・7秋の画像を取得）→
   `python -m tools.review_server`。
+- 7春 koma122右は、列の窓の下半分が列と列の間にずれていた（母ノ父母の2行が接して組まれた帯で、
+  湾曲の測定が半ピッチ隣の空白を拾った）。`segment._unwrap_half_pitch` で直した（6秋の全ページを
+  含む60ページで、変わったのはこのページだけ）。このページの読み手Aは古い切り出しで読んだもの
+  なので、正解データを作る前に PC で `python -m tools.pilot read-a --vol s07s --page 122_right --force`
+  で読み直す（読み手Bは読み直し済み）。

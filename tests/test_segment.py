@@ -442,3 +442,17 @@ def test_lattice_centers_recovers_faint_column():
 def test_lattice_centers_passes_through_when_no_lattice():
     """候補が少なすぎる場合は素通しすること（合成テスト等の小さな入力）。"""
     assert segment._lattice_centers([10.0, 100.0]) == [10.0, 100.0]
+
+
+def test_unwrap_half_pitch_fixes_widespread_aliasing_only():
+    """下の帯で半ピッチずれた空白を拾った列が多ければ戻し、少数なら触らない（ならしに任せる）。"""
+    from src.segment import _unwrap_half_pitch
+    pitch = 84.0
+    # 昭和7春 koma122右の型: 上 0 / 中 -23 / 下は本当は約 -45 だが +36・-3 に割れた
+    paths = [[0, -23, 36], [0, -22, 35], [-2, -26, -7], [-5, -27, -5], [-4, -27, -44], [-2, -25, -45]]
+    out = _unwrap_half_pitch(paths, pitch)
+    assert all(abs(p[2] - (-46)) <= pitch / 4 for p in out), out
+    assert [p[:2] for p in out] == [p[:2] for p in paths]          # 上・中の帯は触らない
+    # 少数（3分の1未満）の外れは触らない
+    paths2 = [[8, 4, 22], [3, 9, 22], [-3, 13, 19], [3, 12, 24], [5, 15, 25], [1, 13, -16], [2, 14, 18]]
+    assert _unwrap_half_pitch(paths2, 92.5) == [list(p) for p in paths2]

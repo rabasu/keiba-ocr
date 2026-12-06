@@ -6,6 +6,7 @@ pilot.py — 3巻実証（docs/pilot_3vol_design.md）の実行CLI。
   python -m tools.pilot read-b [--vol s07s]   # 読み手B（NDLOCR-Lite）で読む → output/pilot/B/
   python -m tools.pilot read-b --repost       # 読み直さず後処理だけ掛け直す
   python -m tools.pilot read-a [--vol s07s]   # 読み手A（Claude）で読む → output/pilot/A/（要 APIキー）
+  python -m tools.pilot read-a --vol s07s --page 122_right --force   # 1ページだけ読み直す
   python -m tools.pilot run                   # 取り込み→対応付け→確定判定→評価・報告
   python -m tools.pilot report                # 報告だけ再表示
 
@@ -203,8 +204,10 @@ def cmd_read_a(args) -> None:
     from src.reader_claude import read_pages_claude
     total = 0.0
     for vol in _select(args.vol):
+        only = {x.strip() for x in (args.page or "").split(",") if x.strip()}
         todo = [(k, s) for k, s in vol.pages()
-                if args.force or not page_csv("A", vol, k, s).exists()]
+                if (not only or f"{k}_{s}" in only)
+                and (args.force or not page_csv("A", vol, k, s).exists())]
         if not todo:
             continue
         print(f"[A] {vol.vid}: {len(todo)}ページをバッチ投入（完了まで数分〜1時間）", flush=True)
@@ -250,6 +253,7 @@ def main() -> None:
                             help="読み直さず既存の出力に後処理だけ掛け直す")
         if name == "read-a":
             sp.add_argument("--model", default="claude-opus-5-5")
+            sp.add_argument("--page", help="読むページを絞る（例: 122_right。カンマ区切り）")
     rp = sub.add_parser("run")
     rp.add_argument("--b", help="読み手Bとして使う出力フォルダ（例: B_ft）。既定は B")
     sub.add_parser("report")

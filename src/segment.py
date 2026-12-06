@@ -387,6 +387,45 @@ def measure_drift(binary_img: np.ndarray, x0: int, x1: int,
     return top_c - bot_c
 
 
+def _unwrap_half_pitch(paths: list[list[float | None]], pitch: float) -> list[list[float | None]]:
+    """
+    下の帯の測定値のうち、列の間隔の半分（pitch/2）ずれた空白を拾ったものを戻す。
+
+    隙間の測定（measure_gap_paths）は「最も広い白いrun」を列の隙間とみなす。欄の中の行と
+    行の間の空白がそれより広いと、半ピッチ隣の空白を拾い、ずれが ±pitch/2 跳ぶ（実例:
+    昭和7春 koma122右。母ノ父母の2行が接して組まれた下の帯で +36 / -3 / -44 と3群に
+    割れ、列間のならし（_smooth_drifts）がそれを斜めの傾きとして全列に広げ、下半分の窓が
+    列と列の間に落ちた）。
+    基準は、上の2帯から直線で外挿した値の**全列の中央値**（ページ全体の湾曲の傾向）。
+    列ごとの外挿は中ほどの帯の揺れをそのまま拡大するので使わない（7秋 koma121右で
+    本物の値を動かしてしまった）。基準から pitch/4 以内の値は触らず、それより遠い値は
+    半ピッチの整数倍だけ動かして pitch/4 以内に入るときだけ動かす。帯0・帯1は触らない。
+    外れた列が3分の1未満の帯は触らない（少数の外れはならしが外れ値として除く。ここで
+    動かすと、もっともらしい値になって除かれなくなる。6秋 koma125左で確認）。
+    """
+    out = [list(p) for p in paths]
+    half = pitch / 2
+    n_bands = max((len(p) for p in out), default=0)
+    for j in range(2, n_bands):
+        ext = [p[j - 1] * 2 - p[j - 2] for p in out
+               if p[j - 1] is not None and p[j - 2] is not None]
+        if not ext:
+            continue
+        ref = float(np.median(ext))
+        vals = [p[j] for p in out if p[j] is not None]
+        far = sum(abs(v - ref) > pitch / 4 for v in vals)
+        if far * 3 < len(vals):
+            continue          # 外れが少数なら、列間のならし（_smooth_drifts）の外れ値処理に任せる
+        for p in out:
+            v = p[j]
+            if v is None or abs(v - ref) <= pitch / 4:
+                continue
+            cand = min((v + m * half for m in (-2, -1, 1, 2)), key=lambda c: abs(c - ref))
+            if abs(cand - ref) <= pitch / 4:
+                p[j] = cand
+    return out
+
+
 def _smooth_drifts(raw_drifts: list[float | None], max_residual: float = 15.0) -> list[float]:
     """
     列番号に対して drift はページの湾曲に由来し滑らかに変化するはず、という
@@ -466,7 +505,7 @@ def build_column_bounds(page_bgr: np.ndarray,
     # 測定は昇順の中心で行う（隙間は隣接列の間にあるため）。
     centers_asc = centers[::-1]
     paths_asc = measure_gap_paths(binary, centers_asc, pitch)
-    raw_paths = paths_asc[::-1]
+    raw_paths = _unwrap_half_pitch(paths_asc[::-1], pitch)
 
     n_bands = len(PATH_BANDS)
     smoothed_per_band = [
