@@ -311,3 +311,13 @@ def test_pattern_grid_stops_when_template_does_not_fit():
 def test_volumes_have_row_heights():
     for vol in load_volumes().values():
         assert vol.row_heights and len(vol.row_heights) == len(cell_layout(vol))
+
+
+def test_tie_placeholder_prefers_b_for_pedigree_and_a_otherwise():
+    """A・Bが1票ずつで決まらないとき、仮置きは血統名なら B、それ以外は A（印は付いたまま）。"""
+    from src.entity.resolve import Vote, decide
+    votes = [Vote("x", "r1", "A", "x", "x"), Vote("y", "r1", "B", "y", "y")]
+    d = decide(votes, "haha_no_fubo")
+    assert d.status == "unresolved" and d.norm == "y"
+    d = decide(list(reversed(votes)), "uma_mei")
+    assert d.status == "unresolved" and d.norm == "x"

@@ -33,6 +33,16 @@ PER_SEASON = ["shori_izen", "shori_dosuu", "taikou", "shutsuba_club_mei"]
 HORSE_FIELDS = INVARIANT + NONEMPTY + TOKENSET + BIRTH
 
 READER_PREF = {"A": 0, "B": 1}
+# 票が同数で決まらないとき、仮置きに使う読み手を項目ごとに選ぶ。6秋イ節でAとBが食い違った
+# セルの正誤（追加学習・ぶら下げ分割後の B）: 父馬 B正15/A正3、母馬 13/4、母ノ父母 31/9、
+# 馬名 1/9、産地 1/3。血統名は B、それ以外は A を先にする（印の付き方は変えない）。
+B_FIRST_FIELDS = {"chichi_uma", "haha_uma", "haha_no_fubo"}
+
+
+def _pref(reader: str, field: str) -> int:
+    if field in B_FIRST_FIELDS and reader in ("A", "B"):
+        return 1 - READER_PREF[reader]
+    return READER_PREF.get(reader, 9)
 
 
 @dataclass
@@ -72,10 +82,11 @@ def decide(votes: list[Vote], field: str) -> Decision:
     for v in votes:
         groups[v.key].append(v)
     ranked = sorted(groups.items(),
-                    key=lambda kv: (-len(kv[1]), -len({v.row_id for v in kv[1]})))
+                    key=lambda kv: (-len(kv[1]), -len({v.row_id for v in kv[1]}),
+                                    min(_pref(v.reader, field) for v in kv[1])))
     top_key, top = ranked[0]
     rival = len(ranked[1][1]) if len(ranked) > 1 else 0
-    rep = min(top, key=lambda v: READER_PREF.get(v.reader, 9))
+    rep = min(top, key=lambda v: _pref(v.reader, field))
     n_rows = len({v.row_id for v in top})
     summary = " / ".join(f"{g[0].norm or '(空)'}×{len(g)}" for _, g in ranked)
     if rival and rival == len(top):
