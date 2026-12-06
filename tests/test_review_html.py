@@ -228,6 +228,74 @@ def test_render_html_emits_ndl_badges():
     assert 'class="cellrow ndl-dis"' in html_text
 
 
+def test_apply_autofix_overlay_mutates_rows_and_indexes():
+    """replay 自動修正 overlay が rows を補正値に書き換え、autofix_index を返す。
+    tier は support で決まる（≥3=silent・==2=review）。"""
+    from tools import name_dict as nd
+    from collections import Counter
+    vocab = nd.load_breed_vocab()
+    ledger = {"ロイチユール": Counter({"ロイヂユール": 4}),
+              "ラピア": Counter({"ラピアス": 2})}
+    corpus = {"ロイヂユール", "ラピアス"}
+    rows = [_fake_row("1", chichi_uma="サラ、ロイチユール"),
+            _fake_row("2", chichi_uma="サラ、第二ラピア")]
+    idx = m.apply_autofix_overlay(rows, vocab, ledger, corpus)
+    # rows は補正後の値になる（保存＝埋め込み ROWS 経由で manual に載る）
+    assert rows[0]["chichi_uma"] == "サラ、ロイヂユール"
+    assert rows[1]["chichi_uma"] == "サラ、第二ラピアス"
+    assert idx[("1", "chichi_uma")]["tier"] == "silent"   # support4
+    assert idx[("2", "chichi_uma")]["tier"] == "review"   # support2
+    assert idx[("1", "chichi_uma")]["original"] == "サラ、ロイチユール"
+
+
+def test_build_review_data_autofix_review_surfaces_silent_hidden():
+    """flagged_only で要確認(review=support2)自動修正は残り、暗黙(silent=support≥3)は
+    他の理由が無ければ落ちる（値は既に補正済みなので保存には載る）。"""
+    layout = build_cell_layout()
+    rows = [_fake_row("1", chichi_uma="サラ、ロイヂユール"),
+            _fake_row("2", haha_uma="サラ、ラピアス")]
+    autofix_index = {
+        ("1", "chichi_uma"): {"original": "サラ、ロイチユール",
+                              "corrections": [{"from": "ロイチユール",
+                                               "to": "ロイヂユール", "support": 4,
+                                               "tier": "silent"}],
+                              "tier": "silent"},
+        ("2", "haha_uma"): {"original": "サラ、ラピア",
+                            "corrections": [{"from": "ラピア", "to": "ラピアス",
+                                             "support": 2, "tier": "review"}],
+                            "tier": "review"},
+    }
+    data = m.build_review_data(rows, layout, {}, flagged_only=True,
+                               autofix_index=autofix_index)
+    kept = {c["column_index"]: [x["field"] for x in c["cells"]] for c in data}
+    assert "2" in kept and "haha_uma" in kept["2"]   # 要確認は残る
+    assert "1" not in kept                            # 暗黙のみは落ちる
+
+
+def test_render_html_emits_autofix_badge_and_undo():
+    """自動修正セルにバッジ（要確認=review クラス）と『元に戻す』ボタンが出る。"""
+    layout = build_cell_layout()
+    row = _fake_row("1", chichi_uma="サラ、ラピアス")
+    autofix_index = {
+        ("1", "chichi_uma"): {"original": "サラ、ラピア",
+                              "corrections": [{"from": "ラピア", "to": "ラピアス",
+                                               "support": 2, "tier": "review"}],
+                              "tier": "review"},
+    }
+    data = m.build_review_data([row], layout, {}, autofix_index=autofix_index)
+    for col in data:
+        for c in col["cells"]:
+            c["img_uri"] = ""
+    html_text = m.render_html(data, "p.csv", list(row.keys()), [row], 0)
+    assert 'class="afbadge review"' in html_text
+    assert "自動修正・要確認" in html_text
+    assert 'class="fill afundo"' in html_text
+    assert 'data-val="サラ、ラピア"' in html_text    # 元値に戻す
+    assert 'class="cellrow autofix-review"' in html_text
+    # 「OCR:」行は生の original を表示する（透明性）
+    assert "サラ、ラピア" in html_text
+
+
 def test_render_html_emits_next_unreviewed_button():
     """未確認セルへ順にジャンプするボタンとそのJSが出ること。"""
     layout = build_cell_layout()

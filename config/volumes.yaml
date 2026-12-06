@@ -1,0 +1,84 @@
+# 巻（版）ごとの設定。3巻実証（docs/pilot_3vol_design.md）用。
+#
+# 巻によって表の欄の構成が違う（凡例・実画像で確認、2026-12-05）:
+# - 昭和6秋（layout L6）: 14欄。fields.yaml の並びどおり。
+# - 昭和7春・7秋（layout L7）: 13欄。
+#   - 勝利度数が2小欄（凡例で確認: 上＝「六秋以前」、下＝7春は「七春」・7秋は
+#     「七春以後」）。上を shori_izen、下を shori_dosuu に入れる。
+#   - 凡例列（コマ先頭ページの右端）は見出し帯に馬名が無いので列として検出されない
+#     （7春 koma121右・7秋 koma120右で確認。11列＝馬11頭）。
+#   - 毛色・性・年齢が1つの欄（縦1行に「栗牝七」のように続けて組まれる）。
+#     読み取り後に split: keiro_sei_nenrei で3項目に分ける。
+# - 左ページの余白に節見出し（「イ 駈歩、障碍」）が縦書きで入る巻があり、列として
+#   誤検出される → segment.select_table_columns で落とす。
+#
+# koma: その巻の登録馬名簿のうち実証に使うコマ範囲（両端を含む）。
+# season_year: 昭和の年（生年 = season_year − 年齢 の換算に使う。年齢は数え年）。
+# season_order: 季の通し番号（春=0, 秋=1 を年と合わせた比較用。6秋 < 7春 < 7秋）。
+
+volumes:
+  s06a:
+    title: 競馬成績書 昭和6年秋季
+    pid: "1031742"
+    season_year: 6
+    season: 秋
+    season_order: 13
+    koma: [111, 115]
+    header_band: [0.14, 0.22]
+    layout: L6
+    row_heights: [524, 65, 65, 65, 54, 54, 66, 125, 263, 95, 244, 245, 203, 345]
+    legend_column: {koma: 111, side: right, index: 0}
+    ground_truth: true
+  s07s:
+    title: 競馬成績書 昭和7年春季
+    pid: "1036107"
+    season_year: 7
+    season: 春
+    season_order: 14
+    koma: [121, 125]
+    header_band: [0.14, 0.22]
+    layout: L7
+    row_heights: [498, 62, 60, 62, 118, 61, 118, 248, 62, 230, 230, 192, 330]
+  s07a:
+    title: 競馬成績書 昭和7年秋季
+    pid: "1026115"
+    season_year: 7
+    season: 秋
+    season_order: 15
+    koma: [120, 125]
+    header_band: [0.14, 0.22]
+    layout: L7
+    row_heights: [488, 65, 65, 66, 126, 65, 126, 265, 66, 246, 247, 204, 380]
+
+# 欄（物理セル）の並び。keys はそのセルから出る項目。split があるセルは
+# 読み取った文字列を src/volumes.py の分割関数で複数項目に分ける。
+layouts:
+  L6:
+    - {keys: [uma_mei], max_lines: 1}
+    - {keys: [shori_dosuu]}
+    - {keys: [shurui]}
+    - {keys: [keiro], max_lines: 1}
+    - {keys: [sei], max_lines: 1}
+    - {keys: [nenrei], max_lines: 1}
+    - {keys: [taikou], max_lines: 1}
+    - {keys: [sanchi]}
+    - {keys: [tokuchou]}
+    - {keys: [kubun_touroku]}
+    - {keys: [chichi_uma]}
+    - {keys: [haha_uma]}
+    - {keys: [haha_no_fubo], whole_cell: true}
+    - {keys: [shutsuba_club_mei]}
+  L7:
+    - {keys: [uma_mei], max_lines: 1}
+    - {keys: [shori_izen]}
+    - {keys: [shori_dosuu]}
+    - {keys: [shurui]}
+    - {keys: [keiro, sei, nenrei], split: keiro_sei_nenrei, max_lines: 1}
+    - {keys: [taikou], max_lines: 1}
+    - {keys: [sanchi]}
+    - {keys: [tokuchou]}
+    - {keys: [kubun_touroku]}
+    - {keys: [chichi_uma]}
+    - {keys: [haha_uma]}
+    - {keys: [haha_no_fubo], whole_cell: true}
+    - {keys: [shutsuba_club_mei]}

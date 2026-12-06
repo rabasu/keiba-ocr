@@ -97,6 +97,60 @@ def levenshtein(a: str, b: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 折り返し「／」（物理行区切り）の位置の保存・再挿入
+# （コーパス名は「／」を除いて保持するため、素の名前を入れると折り返しが消える。
+#  辞書候補の適用・replay 自動修正の双方で、元値の折り返し位置を復元するのに使う）
+# ---------------------------------------------------------------------------
+
+_NORMALIZE_REMOVE = {"／", "/", " ", "　", "\t", "?", "？"}
+
+
+def _norm_break_offsets(raw_from: str) -> list[int]:
+    """生値 raw_from の**正規化文字列上での「／」（物理行区切り）位置**を返す。
+    1字ずつ写しながら正規化後の文字数を数え、「／」「/」に出会うたびその時点の
+    文字数を記録する（"[不明]" は1文字ぶん、除去文字は0文字ぶん、字体展開は
+    複数字ぶんに数える）。reinsert_breaks が候補側の分割位置に使う。"""
+    offsets: list[int] = []
+    norm_count = 0
+    i, n = 0, len(raw_from)
+    while i < n:
+        if raw_from.startswith("[不明]", i):
+            norm_count += 1
+            i += len("[不明]")
+            continue
+        ch = raw_from[i]
+        i += 1
+        if ch in ("／", "/"):
+            offsets.append(norm_count)
+        elif ch in _NORMALIZE_REMOVE:
+            continue
+        else:
+            norm_count += len(ch.translate(_GLYPH_VARIANTS))
+    return offsets
+
+
+def reinsert_breaks(raw_from: str, candidate: str) -> str:
+    """raw_from に含まれる「／」（折り返しの物理行区切り）を、同じ正規化文字
+    位置で candidate に再挿入する（辞書候補の適用・replay 自動修正の後も折り返し
+    位置を保つ。辞書/コーパスの名前は「／」を除いて保持されるため）。
+
+    例: raw_from="インタ／ダリオ", candidate="インタグリオー"
+        → "インタ／グリオー"（「／」は "インタ" の後＝オフセット3）。
+    オフセットが候補の範囲外（0 または末尾以降）になる「／」は落とす
+    （空セグメントを生むだけ）。"""
+    offsets = [o for o in _norm_break_offsets(raw_from)
+               if 0 < o < len(candidate)]
+    if not offsets:
+        return candidate
+    parts, prev = [], 0
+    for o in offsets:
+        parts.append(candidate[prev:o])
+        prev = o
+    parts.append(candidate[prev:])
+    return "／".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # 血統欄のエントリ分割
 # ---------------------------------------------------------------------------
 

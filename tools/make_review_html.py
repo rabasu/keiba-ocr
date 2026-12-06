@@ -67,6 +67,7 @@ from tools import ndl_text as ndl  # noqa: E402
 from tools.eval_csv import normalize as eval_normalize  # noqa: E402
 from tools import name_dict as nd  # noqa: E402  Layer 3 の提案をレビューに統合
 from tools import misreadings as mr  # noqa: E402  実観測誤読＋字形表（提案の質）
+from tools import name_autofix as af  # noqa: E402  種牡馬名 replay 自動修正の overlay
 from tools import repair as rpr  # noqa: E402  機能3: フラグ解消リペア提案
 from tools.eval_csv import _GLYPH_VARIANTS  # noqa: E402  字体正規化を提案照合と共有
 
@@ -258,59 +259,10 @@ def resolve_raw_span(raw_value: str, target: str) -> str | None:
     return raw_value[start:end]
 
 
-def _norm_break_offsets(raw_from: str) -> list[int]:
-    """
-    生値 raw_from の**正規化文字列上での「／」（物理行区切り）位置**を返す。
-
-    resolve_raw_span と同じ規則で raw_from を1字ずつ写しながら正規化後の
-    文字数を数え、「／」「/」に出会うたびその時点の文字数（オフセット）を
-    記録する（"[不明]" は1文字ぶん、除去文字は0文字ぶん、字体展開は複数字
-    ぶんに数える）。reinsert_breaks が候補側の分割位置に使う。
-    """
-    offsets: list[int] = []
-    norm_count = 0
-    i, n = 0, len(raw_from)
-    while i < n:
-        if raw_from.startswith("[不明]", i):
-            norm_count += 1
-            i += len("[不明]")
-            continue
-        ch = raw_from[i]
-        i += 1
-        if ch in ("／", "/"):
-            offsets.append(norm_count)
-        elif ch in _NORMALIZE_REMOVE:
-            continue
-        else:
-            norm_count += len(ch.translate(_GLYPH_VARIANTS))
-    return offsets
-
-
-def reinsert_breaks(raw_from: str, candidate: str) -> str:
-    """
-    raw_from に含まれる「／」（折り返しの物理行区切り）を、同じ正規化文字
-    位置で candidate に再挿入する。コーパス提案の適用後も折り返し位置を
-    保つための処理（辞書の名前は「／」を除いて保持されるため、素の候補を
-    そのまま入れると折り返しが消える）。
-
-    例: raw_from="インタ／ダリオ", candidate="インタグリオー"
-        → "インタ／グリオー"（「／」は "インタ" の後＝オフセット3にあり、
-          候補を3文字目で分割して再結合する）
-
-    候補は提案なので raw_from と長さ・字が異なりうる。オフセットが候補の
-    範囲外（0 または末尾以降）になる「／」は、分割すると空セグメントを生む
-    だけなので落とす（レビュー時に人が最終判断する前提の補助＝§3.4）。
-    """
-    offsets = [o for o in _norm_break_offsets(raw_from)
-               if 0 < o < len(candidate)]
-    if not offsets:
-        return candidate
-    parts, prev = [], 0
-    for o in offsets:
-        parts.append(candidate[prev:o])
-        prev = o
-    parts.append(candidate[prev:])
-    return "／".join(parts)
+# 折り返し「／」の位置保存・再挿入は name_dict と共有する（辞書候補の適用と
+# replay 自動修正の双方で同じ復元をするため。循環 import 回避で name_dict に置く）。
+_norm_break_offsets = nd._norm_break_offsets
+reinsert_breaks = nd.reinsert_breaks
 
 
 def build_suggestion_index(
@@ -403,6 +355,50 @@ def build_repair_index(
     return index
 
 
+def apply_autofix_overlay(rows: list[dict], vocab: list[str],
+                          ledger: dict, corpus: set,
+                          ndl_cell_text: dict[tuple[str, str], str] | None = None,
+                          corpus_freq=None) -> dict[tuple[str, str], dict]:
+    """rows の血統3欄に自動修正（tools/name_autofix）を当て、**rows をその場で
+    書き換える**。返り値 autofix_index: (col, field) -> {original, corrections, tier}。
+
+    2種の修正を順に当てる:
+      1. **replay**（correct_cell）: 台帳の確定した誤読→修正。tier=silent(≥3)/review(==2)。
+      2. **NDL穴埋め**（ndl_fill_cell）: [不明] を NDL一致ゲート付きで NDL 読みに埋める
+         （ndl_cell_text と corpus_freq がある時のみ）。tier=ndlfill（要確認）。
+    replay は非[不明]・穴埋めは[不明]で対象が排他なので競合しない。
+
+    output/{page}.csv（生OCR）は不変で、ここでは表示・保存用の rows だけを直す
+    （§3.4 の例外＝可逆。監査は output対manual の差分で常に取れる）。セルの tier は
+    含まれる修正のうち最も要確認寄り（review/ndlfill があれば要確認）にする。
+    """
+    index: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        col = str(row.get("column_index", ""))
+        for field in af.PEDIGREE_FIELDS:
+            orig = row.get(field, "") or ""
+            corrs: list[dict] = []
+            ntext = (ndl_cell_text or {}).get((col, field), "")
+            # replay（台帳support≥2＋NDL一致ゲート付き support==1）
+            new_val, replay_corrs = af.correct_cell(
+                orig, field, vocab, ledger, corpus, ndl_text=ntext)
+            corrs.extend(replay_corrs)
+            # NDL穴埋め（[不明] のみ。replay 済みの値に対して当てる）
+            if ndl_cell_text is not None and corpus_freq is not None:
+                new_val, fills = af.ndl_fill_cell(
+                    new_val, field, vocab, ntext, corpus_freq)
+                corrs.extend(fills)
+            if not corrs:
+                continue
+            row[field] = new_val
+            tier = ("review"
+                    if any(c["tier"] in ("review", "ndlfill") for c in corrs)
+                    else "silent")
+            index[(col, field)] = {
+                "original": orig, "corrections": corrs, "tier": tier}
+    return index
+
+
 def build_review_data(
     rows: list[dict],
     layout: list[dict],
@@ -412,6 +408,7 @@ def build_review_data(
     errata_index: dict[tuple[str, str], dict] | None = None,
     ndl_index: dict[tuple[str, str], dict] | None = None,
     repair_index: dict[tuple[str, str], list[dict]] | None = None,
+    autofix_index: dict[tuple[str, str], dict] | None = None,
 ) -> list[dict]:
     """
     CSVの行（現行キー）とフラグ・Layer 3 の提案を、HTML描画用の列ごとの
@@ -429,6 +426,7 @@ def build_review_data(
     suggest_index = suggest_index or {}
     errata_index = errata_index or {}
     repair_index = repair_index or {}
+    autofix_index = autofix_index or {}
     data = []
     for row in rows:
         idx = str(row.get("column_index", ""))
@@ -448,12 +446,17 @@ def build_review_data(
             ndl_cell = (ndl_index or {}).get((idx, field)) \
                 if ndl_index is not None else None
             ndl_disagree = ndl_cell is not None and not ndl_cell["agree"]
-            # 登録済みエラッタのあるセル・NDL不一致セルは flagged_only でも
-            # 残す（どちらもレビューで見るべき箇所）。辞書提案「だけ」のセルは
-            # 残さない（何万頭の馬名で必ず距離1提案が出るため。Claude と NDL の
+            autofix = autofix_index.get((idx, field))
+            # 自動修正の要確認 tier（support==2）は注目セルにする（暗黙修正
+            # ＝support≥3 は出さない。値は既に補正済みで manual に載る）。
+            autofix_review = autofix is not None and autofix["tier"] == "review"
+            # 登録済みエラッタのあるセル・NDL不一致セル・要確認自動修正セルは
+            # flagged_only でも残す（レビューで見るべき箇所）。辞書提案「だけ」の
+            # セルは残さない（何万頭の馬名で必ず距離1提案が出るため。Claude と NDL の
             # 2度読みで十分なrecall。docstring / §6 参照）。提案は、フラグ・
             # NDL不一致で残ったセルには併記される（下で cell に載る）。
-            if flagged_only and not reasons and not errata and not ndl_disagree:
+            if (flagged_only and not reasons and not errata and not ndl_disagree
+                    and not autofix_review):
                 continue
             cells.append({
                 "cell_pos": j,
@@ -475,6 +478,10 @@ def build_review_data(
                 # NDLの読み（第二の独立した読み。§3.16）。None=このページは
                 # NDL非対応。agree=正規化後にOCR出力と一致（≒ほぼ正しい）
                 "ndl": ndl_cell,
+                # 種牡馬名 replay 自動修正（§3.4 の例外）。None=補正なし。
+                # {original, corrections, tier}。要確認(review)はバッジ＋撤回で
+                # 目視、暗黙(silent)は控えめ表示（?all=1 でのみ見える）
+                "autofix": autofix,
                 "img_uri": None,  # 画像は後段（attach_images）で埋める
             })
         if flagged_only and not cells:
@@ -498,6 +505,18 @@ _TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 <style>
+  /* HackGen（白源）: 平仮名「べ」/片仮名「ベ」など酷似する仮名を判別しやすく
+     するため、OCR値・入力欄・候補ボタン等の**データ文字**にだけ適用する
+     （ラベル・本文は既定のゴシックのまま）。フォントは review_server が
+     ../font/hackgen.woff2 で配信（assets/fonts/ が無ければ既定にフォールバック。
+     file: 運用でも同様にフォールバック）。font-display:swap で読込中も即表示。 */
+  @font-face {
+    font-family: 'HackGen';
+    src: url('../font/hackgen.woff2') format('woff2');
+    font-display: swap;
+  }
+  .ocrval, input.fix, .fills button, button.apply, .afnote,
+  .cand-noapply { font-family: 'HackGen', "Hiragino Sans", monospace; }
   body { font-family: "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif;
          margin: 0; background: #f5f5f2; color: #222; }
   header { position: sticky; top: 0; z-index: 10; background: #fff;
@@ -535,6 +554,16 @@ _TEMPLATE = """<!DOCTYPE html>
   .cellrow.flagged { background: #fdecec; }
   /* フラグは無いが辞書提案があるセル（提案もレビュー対象）を淡く強調 */
   .cellrow.suggested { background: #eef4fb; }
+  /* 種牡馬名 replay 自動修正（§3.4 の例外）。要確認=橙・暗黙=灰の控えめ */
+  .cellrow.autofix-review { background: #fff6e9; }
+  .afrow { align-items: center; }
+  .afbadge { display: inline-block; font-size: 11px; color: #fff;
+             border-radius: 3px; padding: 1px 6px; margin: 1px 6px 1px 0; }
+  .afbadge.review { background: #d98014; }
+  .afbadge.silent { background: #9aa0a6; }
+  .afnote { font-size: 12px; color: #666; margin-right: 6px;
+            word-break: break-all; }
+  button.afundo { font-size: 12px; padding: 1px 8px; }
   .label { width: 120px; flex: none; font-size: 13px; padding-top: 2px; }
   .label .key { color: #999; font-size: 11px; }
   .imgwrap { flex: none; max-height: 320px; max-width: 340px;
@@ -1181,15 +1210,21 @@ def render_html(
             )
             # 機能1: 入力欄の値を Claude OCR / NDL OCR で切り替えるボタン。
             # NDLの読みがあり Claude と異なるときだけ出す（同一なら不要）。
-            # Claude 側も出して「NDLにしたが戻したい」を1タップで戻せるように。
+            # 「Claude:」は**生の Claude OCR**（補正前の読み）を出す。自動修正セルでは
+            # cell["ocr"]（＝補正後・入力欄の初期値）ではなく original を示さないと、
+            # 補正後の値を「Claude」と誤表示してしまう（ユーザー指摘 2026-07-26。
+            # 例: Claudeは「ゼヴアイキング」と誤読、自動修正で「ゼ、ヴアイキング」に
+            # したのに Claude ボタンが後者を出すと矛盾して見える）。
             ndl_text = ndl_cell["text"] if ndl_cell is not None else ""
+            af_cell = cell.get("autofix")
+            claude_raw = af_cell["original"] if af_cell else cell["ocr"]
             fills = ""
-            if ndl_text and ndl_text != cell["ocr"]:
+            if ndl_text and ndl_text != claude_raw:
                 fills = (
                     f'<div class="fills">'
                     f'<button type="button" class="fill" '
-                    f'data-val="{_esc(cell["ocr"])}">Claude: '
-                    f'{_esc(cell["ocr"] or "（空）")}</button>'
+                    f'data-val="{_esc(claude_raw)}">Claude: '
+                    f'{_esc(claude_raw or "（空）")}</button>'
                     f'<button type="button" class="fill" '
                     f'data-val="{_esc(ndl_text)}">NDL: {_esc(ndl_text)}</button>'
                     f'</div>'
@@ -1224,12 +1259,45 @@ def render_html(
                     f'<div class="fills recommend-row">'
                     f'<span class="rectag">推奨</span>{chips}</div>'
                 )
+            # 種牡馬名の自動修正（§3.4 の例外）のバッジ＋撤回ボタン。要確認
+            # （replay support2・NDL穴埋め）は目立つバッジ＋「元に戻す」で目視・撤回、
+            # 暗黙（replay support≥3）は控えめバッジのみ（値は既に補正済み・保存に載る）。
+            # 撤回は button.fill 機構でセルの元値(original)を入力欄に戻す（手修正扱い）。
+            autofix = cell.get("autofix")
+            autofix_review = autofix is not None and autofix["tier"] == "review"
+            autofix_html = ""
+            if autofix is not None:
+                is_ndlfill = any(c.get("tier") == "ndlfill"
+                                 for c in autofix["corrections"])
+                is_ndl_gated = any(c.get("ndl_gated")
+                                   for c in autofix["corrections"])
+                # replay は台帳support、NDL穴埋めはコーパス頻度を注記に出す
+                sup = max((c.get("support") or c.get("corpus_freq") or 0)
+                          for c in autofix["corrections"])
+                pairs = "、".join(
+                    f'{_esc(c["from"])}→{_esc(c["to"])}'
+                    for c in autofix["corrections"])
+                cls = "afbadge review" if autofix_review else "afbadge silent"
+                label = ("NDL穴埋め・要確認" if is_ndlfill
+                         else "自動修正・要確認" if autofix_review else "自動修正")
+                undo = (
+                    f'<button type="button" class="fill afundo" '
+                    f'data-val="{_esc(autofix["original"])}">元に戻す</button>'
+                )
+                autofix_html = (
+                    f'<div class="fills afrow">'
+                    f'<span class="{cls}">{label}</span>'
+                    f'<span class="afnote">{pairs}'
+                    f'（{"コーパス" if is_ndlfill else "台帳"}{sup}'
+                    f'{"・NDL一致" if is_ndl_gated else ""}）</span>'
+                    f'{undo}</div>'
+                )
             # セル単位の「確認済み」チェック（選別レビューの進捗管理）。
-            # フラグ・NDL不一致・提案・エラッタのある「注目セル」にだけ出す。
+            # フラグ・NDL不一致・提案・エラッタ・要確認自動修正のある「注目セル」に出す。
             attention = bool(
                 cell["reasons"] or cell.get("suggestions")
                 or (ndl_cell is not None and not ndl_cell["agree"])
-                or cell.get("errata")
+                or cell.get("errata") or autofix_review
             )
             reviewed_html = (
                 f'<label class="reviewed"><input type="checkbox" '
@@ -1241,11 +1309,13 @@ def render_html(
                 f'<img src="{cell["img_uri"]}" alt="{_esc(cell["label"])}">'
                 if cell["img_uri"] else "（画像なし）"
             )
-            # フラグ > NDL不一致 > 辞書提案 の順に強調する
+            # フラグ > NDL不一致 > 要確認自動修正 > 辞書提案 の順に強調する
             if cell["reasons"]:
                 rowcls = " flagged"
             elif ndl_cell is not None and not ndl_cell["agree"]:
                 rowcls = " ndl-dis"
+            elif autofix_review:
+                rowcls = " autofix-review"
             elif cell.get("suggestions"):
                 rowcls = " suggested"
             else:
@@ -1284,16 +1354,21 @@ def render_html(
                 f'判読不能な字を含む</label>'
                 f'</details>'
             )
+            # 「OCR:」表示は生の値（自動修正セルは補正前の original）を出して
+            # 透明にする。入力欄・data-ocr は補正後（＝保存値。手修正なしなら
+            # modified 扱いにしない）。
+            ocr_display = autofix["original"] if autofix is not None else cell["ocr"]
             cell_html.append(
                 f'<div class="cellrow{rowcls}">'
                 f'<div class="label">{_esc(cell["label"])}<br>'
                 f'<span class="key">{_esc(cell["field"])}</span></div>'
                 f'<div class="imgwrap">{img}</div>'
                 f'<div class="vals">'
-                f'<div class="ocrval"><b>OCR:</b> {_esc(cell["ocr"])}</div>'
+                f'<div class="ocrval"><b>OCR:</b> {_esc(ocr_display)}</div>'
                 f'<input class="fix" data-col="{_esc(idx)}" '
                 f'data-field="{_esc(cell["field"])}" '
                 f'data-ocr="{_esc(cell["ocr"])}" value="{_esc(cell["ocr"])}">'
+                f'{autofix_html}'
                 f'{repair_html}'
                 f'{fills}'
                 f'<div class="badges">{badges}</div>'
@@ -1387,14 +1462,76 @@ def build_html(
     errata = vcsv.load_errata()
     errata_index = {(k[1], k[2]): e for k, e in errata.items()
                     if k[0] == page_id}
+
+    # vocab（種類トークンの閉語彙）は rules 由来で常に用意する（機能3の
+    # トークン補完に使う。辞書 names/tokens は正解データ由来なので suggest 時のみ）。
+    vocab = nd.load_breed_vocab(rules)
+
+    # 画像のセグメンテーション（列境界・行グリッド）。NDLの2度読みのセル割当と
+    # 画像オーバーレイに使う（§3.16）。NDL穴埋め（後述）が overlay 段で NDL の
+    # セル読みを要るため、セグメンテーションと NDL 生テキスト抽出を overlay の前に置く。
+    spread_bgr = cv2.imread(str(image_path))
+    if spread_bgr is None:
+        raise FileNotFoundError(f"画像を読み込めませんでした: {image_path}")
+    if page in ("right", "left"):
+        right, left = segment.split_spread(spread_bgr)
+        page_bgr = right if page == "right" else left
+    else:
+        page_bgr = spread_bgr
+    bounds = segment.build_column_bounds(page_bgr, header_band_frac=header_band)
+    columns = [segment.crop_column_dewarped(page_bgr, b) for b in bounds]
+    layout = build_cell_layout()
+    cell_grid = segment.build_row_grid(
+        columns, len(layout), header_band_frac=header_band
+    )
+    # データセット除外欄はNDL照合もしない（fields.yaml の exclude）
+    field_of = {j: c["keys"][0] for j, c in enumerate(layout)
+                if not c.get("exclude")}
+
+    # NDL の生セル読み（§3.16 の機械変換適用済み）を (col, field) 引きで用意する。
+    # samples/ndl/ にキャッシュがあるページだけ（無ければ None＝NDL表示・穴埋めなし）。
+    ndl_cell_text: dict[tuple[str, str], str] | None = None
+    if page in ("right", "left"):
+        ndl_cells = ndl.page_cell_texts(
+            image_path, page, bounds, cell_grid,
+            page_w=page_bgr.shape[1], page_h=page_bgr.shape[0],
+            full_w=spread_bgr.shape[1],
+        )
+        if ndl_cells is not None:
+            ndl_cell_text = {}
+            for row in rows:
+                idx = str(row.get("column_index", ""))
+                for j, field in field_of.items():
+                    # NDL固有の明白な誤読を比較前に機械変換（小書き→大書き・縦棒/
+                    # 横棒/ホモグリフのフィールド依存変換・種類トークン閉語彙スナップ）
+                    ndl_cell_text[(idx, field)] = src_normalize.snap_breed_prefix(
+                        src_normalize.normalize_ndl(
+                            src_normalize.fold_kogaki(ndl_cells.get((idx, j), "")),
+                            field),
+                        field)
+
+    # Layer 3.5: 種牡馬・繁殖牝馬名の自動修正 overlay（§3.4 の例外＝可逆・全ログ。
+    # autofix-unlock）。errata適用 manual 由来の台帳の「確定した誤読→修正」を replay で
+    # 当て、さらに [不明] は NDL一致ゲート付きで NDL の読みに穴埋めする。rows を書き換え
+    # （生OCRは output/{page}.csv に不変で残る＝可逆・監査は output対manual 差分）、
+    # 二層運用: support≥3=暗黙修正・==2=要確認・NDL穴埋め=要確認。これを flags/NDL照合/
+    # suggest より前に当て、以降は補正後の値を見る（保存も埋め込み ROWS 経由で補正値が
+    # manual に載る）。
+    autofix_index: dict[tuple[str, str], dict] = {}
+    try:
+        af_ledger, af_corpus, _ = af.load_ledger_corpus(vocab=vocab)
+        corpus_freq = af.build_corpus_freq(vocab=vocab)
+        autofix_index = apply_autofix_overlay(
+            rows, vocab, af_ledger, af_corpus,
+            ndl_cell_text=ndl_cell_text, corpus_freq=corpus_freq)
+    except Exception:  # 台帳構築に失敗してもレビュー本流は止めない
+        autofix_index = {}
+
     flags = vcsv.validate_rows(rows, rules, page_id=page_id, errata=errata)
     flag_index = build_flag_index(flags)
 
     # Layer 3（血統名辞書）の修正提案を samples/*_manual.csv から生成して統合。
     # 正解データが無い等で辞書が空でも提案ゼロで動く（HTML生成は止めない）。
-    # vocab（種類トークンの閉語彙）は rules 由来で常に用意する（機能3の
-    # トークン補完に使う。辞書 names/tokens は正解データ由来なので suggest 時のみ）。
-    vocab = nd.load_breed_vocab(rules)
     # 母ノ父母の母父/母母が一意に分割できないセルを、既存のレビュー画面に
     # 「注目セル」として出す（別HTMLを作らずフラグに合流させる。ユーザー方針
     # 2026-07-25）。改行(／)を畳んで母父／母母の2エントリに整えれば解消する。
@@ -1428,68 +1565,31 @@ def build_html(
                                   conf_pairs=conf_pairs)
         suggest_index = build_suggestion_index(sgs, rows)
 
-    spread_bgr = cv2.imread(str(image_path))
-    if spread_bgr is None:
-        raise FileNotFoundError(f"画像を読み込めませんでした: {image_path}")
-    if page in ("right", "left"):
-        right, left = segment.split_spread(spread_bgr)
-        page_bgr = right if page == "right" else left
-    else:
-        page_bgr = spread_bgr
-    # segment_page 相当を bounds を手元に残す形で行う（NDLの2度読みの
-    # セル割当に列境界・湾曲シフトが要るため。§3.16）
-    bounds = segment.build_column_bounds(page_bgr, header_band_frac=header_band)
-    columns = [segment.crop_column_dewarped(page_bgr, b) for b in bounds]
-
-    layout = build_cell_layout()
-    # header_band を渡すと、最上段罫線が薄いページ（page09_left型）でも
-    # OCR時と同じ修復済みグリッドが再現される（segment.build_row_grid）
-    cell_grid = segment.build_row_grid(
-        columns, len(layout), header_band_frac=header_band
-    )
-
-    # NDLの2度読み（CLAUDE.md §3.16）。samples/ndl/ にキャッシュがある
-    # ページだけ有効（無ければ None ＝ 表示なし。ネットワークは使わない）
+    # NDLの2度読みの一致判定（§3.16）。ndl_cell_text は overlay 前に用意済み。
+    # 補正後の rows の値と突き合わせる（＝表示・保存する最終値との一致を示す）。
     ndl_index: dict[tuple[str, str], dict] | None = None
-    if page in ("right", "left"):
-        ndl_cells = ndl.page_cell_texts(
-            image_path, page, bounds, cell_grid,
-            page_w=page_bgr.shape[1], page_h=page_bgr.shape[0],
-            full_w=spread_bgr.shape[1],
-        )
-        if ndl_cells is not None:
-            ndl_index = {}
-            # データセット除外欄はNDL照合もしない（fields.yaml の exclude）
-            field_of = {j: c["keys"][0] for j, c in enumerate(layout)
-                        if not c.get("exclude")}
-            for row in rows:
-                idx = str(row.get("column_index", ""))
-                for j, field in field_of.items():
-                    # NDL固有の明白な誤読を比較前に機械変換する（§3.16/§3.17）:
-                    # 小書き→大書き（全セル）＋ 縦棒/横棒/ホモグリフのフィールド
-                    # 依存変換 ＋ 種類トークンの閉語彙スナップ（内祥→内洋等）。
-                    # Claude値は参照しないので独立性は保たれる。
-                    ntext = src_normalize.snap_breed_prefix(
-                        src_normalize.normalize_ndl(
-                            src_normalize.fold_kogaki(ndl_cells.get((idx, j), "")),
-                            field),
-                        field)
-                    ov = row.get(field, "") or ""
-                    agree = (eval_normalize(ntext, fold_variants=True)
-                             == eval_normalize(ov, fold_variants=True))
-                    # 牛耕式スクランブル（NDLが2列の改行を失い字を並べ替えただけ）は
-                    # 誤読ではなく同内容なので、NDL不一致の誤検知を抑制する（§3.16）。
-                    if (not agree and field in _BOUSTRO_FIELDS
-                            and _is_boustrophedon_scramble(ov, ntext)):
-                        agree = True
-                    # 血統欄で、相違が「NDL側の語彙外の種類トークン」だけに限られる
-                    # （＝Claudeは妥当な品種を読めており、NDLだけ品種を誤読）なら、
-                    # NDLの読みは第二の読みとして無意味なので不一致を抑制する。
-                    # 名前部の食い違い・NDL側も別の語彙内品種、は従来どおりフラグ。
-                    if (not agree and field in src_normalize._BREED_FIELDS
-                            and _is_ndl_breed_only_misread(ov, ntext, breed_vocab)):
-                        agree = True
-                    ndl_index[(idx, field)] = {"text": ntext, "agree": agree}
+    if ndl_cell_text is not None:
+        ndl_index = {}
+        for row in rows:
+            idx = str(row.get("column_index", ""))
+            for _j, field in field_of.items():
+                ntext = ndl_cell_text.get((idx, field), "")
+                ov = row.get(field, "") or ""
+                agree = (eval_normalize(ntext, fold_variants=True)
+                         == eval_normalize(ov, fold_variants=True))
+                # 牛耕式スクランブル（NDLが2列の改行を失い字を並べ替えただけ）は
+                # 誤読ではなく同内容なので、NDL不一致の誤検知を抑制する（§3.16）。
+                if (not agree and field in _BOUSTRO_FIELDS
+                        and _is_boustrophedon_scramble(ov, ntext)):
+                    agree = True
+                # 血統欄で、相違が「NDL側の語彙外の種類トークン」だけに限られる
+                # （＝Claudeは妥当な品種を読めており、NDLだけ品種を誤読）なら、
+                # NDLの読みは第二の読みとして無意味なので不一致を抑制する。
+                # 名前部の食い違い・NDL側も別の語彙内品種、は従来どおりフラグ。
+                if (not agree and field in src_normalize._BREED_FIELDS
+                        and _is_ndl_breed_only_misread(ov, ntext, breed_vocab)):
+                    agree = True
+                ndl_index[(idx, field)] = {"text": ntext, "agree": agree}
 
     # 機能3（フラグ解消リペア提案。tools/repair.py）。フラグの立ったセルにだけ
     # 「validation を通る（＝フラグを消す）候補」を作る。NDLそのまま（機能1）・
@@ -1504,7 +1604,8 @@ def build_html(
                              suggest_index=suggest_index,
                              errata_index=errata_index,
                              ndl_index=ndl_index,
-                             repair_index=repair_index)
+                             repair_index=repair_index,
+                             autofix_index=autofix_index)
     attach_images(data, columns, cell_grid, layout)
 
     header = list(rows[0].keys()) if rows else ["column_index"]

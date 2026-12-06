@@ -58,7 +58,8 @@ COLUMN_LINE_GAP_PX = 20
 EDGE_CLIP_DROP_PX = 15
 
 
-def _lattice_centers(centers_asc: list[float], tol: float = 6.0) -> list[float]:
+def _lattice_centers(centers_asc: list[float], tol: float = 6.0,
+                     img_width: int | None = None) -> list[float]:
     """
     列中心の候補を**等ピッチの格子**にロバストに当てはめ、格子から列中心を
     生成して返す（昇順）。候補が3つ未満・格子が当たらない場合は候補をそのまま返す。
@@ -116,7 +117,29 @@ def _lattice_centers(centers_asc: list[float], tol: float = 6.0) -> list[float]:
     inl = np.abs(resid) <= tol
     if inl.sum() < max(3, len(c) * 0.6):
         return centers_asc
-    ks = np.arange(k[inl].min(), k[inl].max() + 1)
+    k_lo, k_hi = int(k[inl].min()), int(k[inl].max())
+    # 端の延長: 格子の外側の隣の格子点に、少し緩い許容で候補があれば列として採る。
+    # 2行に折り返した長い馬名は2行目の分だけ塊の中点がずれ、tol を超えて外れ値に
+    # なる。内側の列は格子の生成範囲に入るので復元されるが、端の列だと範囲外として
+    # 丸ごと落ちる（実例 昭和7春 1036107 koma124右「※イヴニングプレス」: 格子から
+    # +11px で落ち、14列が13列になった）。ノイズは格子から pitch の半分近く外れる
+    # （上の docstring）ので、pitch*0.2 までなら区別できる。
+    # ただしページ端のノイズも格子から十数px外れた位置に出る（実例 6秋 koma126右の
+    # x=30、格子から -16px）。ノイズは画像の端際にしか出ないので、延長は
+    # **画像端から pitch*0.6 以上内側の候補**に限る（実例のイヴニングプレスは
+    # 画像の内側 x=1288）。img_width が無ければ延長しない。
+    ext_tol = max(tol, coef[0] * 0.2)
+    inner = ([coef[0] * 0.6 <= x <= img_width - coef[0] * 0.6 for x in c]
+             if img_width is not None else [False] * len(c))
+
+    def _ext(target: int) -> bool:
+        return any(int(kk) == target and abs(r) <= ext_tol and ok
+                   for kk, r, ok in zip(k, resid, inner))
+    while _ext(k_hi + 1):
+        k_hi += 1
+    while _ext(k_lo - 1):
+        k_lo -= 1
+    ks = np.arange(k_lo, k_hi + 1)
     return [float(coef[0] * x + coef[1]) for x in ks]
 
 
@@ -182,7 +205,8 @@ def find_glyph_centers(
             grp_start, grp_end = s, e
     centers.append((grp_start + grp_end) / 2)
     # 「列でないもの」を落とし、かすれて消えた列を復元する（_lattice_centers）
-    return _lattice_centers(centers) if use_lattice else centers
+    return (_lattice_centers(centers, img_width=header_band.shape[1])
+            if use_lattice else centers)
 
 
 def estimate_pitch(centers: list[float]) -> float:
@@ -363,6 +387,45 @@ def measure_drift(binary_img: np.ndarray, x0: int, x1: int,
     return top_c - bot_c
 
 
+def _unwrap_half_pitch(paths: list[list[float | None]], pitch: float) -> list[list[float | None]]:
+    """
+    下の帯の測定値のうち、列の間隔の半分（pitch/2）ずれた空白を拾ったものを戻す。
+
+    隙間の測定（measure_gap_paths）は「最も広い白いrun」を列の隙間とみなす。欄の中の行と
+    行の間の空白がそれより広いと、半ピッチ隣の空白を拾い、ずれが ±pitch/2 跳ぶ（実例:
+    昭和7春 koma122右。母ノ父母の2行が接して組まれた下の帯で +36 / -3 / -44 と3群に
+    割れ、列間のならし（_smooth_drifts）がそれを斜めの傾きとして全列に広げ、下半分の窓が
+    列と列の間に落ちた）。
+    基準は、上の2帯から直線で外挿した値の**全列の中央値**（ページ全体の湾曲の傾向）。
+    列ごとの外挿は中ほどの帯の揺れをそのまま拡大するので使わない（7秋 koma121右で
+    本物の値を動かしてしまった）。基準から pitch/4 以内の値は触らず、それより遠い値は
+    半ピッチの整数倍だけ動かして pitch/4 以内に入るときだけ動かす。帯0・帯1は触らない。
+    外れた列が3分の1未満の帯は触らない（少数の外れはならしが外れ値として除く。ここで
+    動かすと、もっともらしい値になって除かれなくなる。6秋 koma125左で確認）。
+    """
+    out = [list(p) for p in paths]
+    half = pitch / 2
+    n_bands = max((len(p) for p in out), default=0)
+    for j in range(2, n_bands):
+        ext = [p[j - 1] * 2 - p[j - 2] for p in out
+               if p[j - 1] is not None and p[j - 2] is not None]
+        if not ext:
+            continue
+        ref = float(np.median(ext))
+        vals = [p[j] for p in out if p[j] is not None]
+        far = sum(abs(v - ref) > pitch / 4 for v in vals)
+        if far * 3 < len(vals):
+            continue          # 外れが少数なら、列間のならし（_smooth_drifts）の外れ値処理に任せる
+        for p in out:
+            v = p[j]
+            if v is None or abs(v - ref) <= pitch / 4:
+                continue
+            cand = min((v + m * half for m in (-2, -1, 1, 2)), key=lambda c: abs(c - ref))
+            if abs(cand - ref) <= pitch / 4:
+                p[j] = cand
+    return out
+
+
 def _smooth_drifts(raw_drifts: list[float | None], max_residual: float = 15.0) -> list[float]:
     """
     列番号に対して drift はページの湾曲に由来し滑らかに変化するはず、という
@@ -442,7 +505,7 @@ def build_column_bounds(page_bgr: np.ndarray,
     # 測定は昇順の中心で行う（隙間は隣接列の間にあるため）。
     centers_asc = centers[::-1]
     paths_asc = measure_gap_paths(binary, centers_asc, pitch)
-    raw_paths = paths_asc[::-1]
+    raw_paths = _unwrap_half_pitch(paths_asc[::-1], pitch)
 
     n_bands = len(PATH_BANDS)
     smoothed_per_band = [
@@ -575,6 +638,10 @@ MIN_CELL_HEIGHT_PX = 35
 # 0.87）、文字画（位置がばらける）は平均化で埋もれる（同0.25〜0.37）。
 POOLED_RULE_MIN_FRAC = 0.5    # 上の実測 0.37 / 0.82 のほぼ中間
 POOLED_RULE_MAX_THICKNESS = 10
+# 下端際の線を罫線から外す幅（_consensus_template のコメント参照）。実測で表の下枠は
+# 下端から 85px 以上（昭和6秋 100〜117・昭和7秋 85〜101・昭和7春 120〜130）、
+# 下端際の偽線は 17〜49px。
+BOTTOM_EDGE_MARGIN_PX = 60
 
 
 def _template_aligned(
@@ -735,6 +802,20 @@ def _consensus_template(
     n_cols = len(column_images)
     n_vote = len(voting)
     strong = [c for c in _cluster_rules(voting) if c[1] >= max(2, n_vote / 2)]
+    # 見出し帯より上で表の上枠になれるのは帯に最も近い1本だけ。それより上は
+    # ページの飾り罫・柱の罫（昭和7春 1036107 で y≈32 に全列で出る）なので落とす。
+    # 6秋の巻は帯より上に1本しか無いので挙動は変わらない。
+    if band_y is not None:
+        above = [c for c in strong if c[0] < band_y[0]]
+        if len(above) > 1:
+            nearest = max(above, key=lambda c: c[0])
+            strong = [c for c in strong if c[0] >= band_y[0] or c is nearest]
+    # ページ下端際の線（綴じ・裁ち落としの影や台紙の縁）は表の罫線ではない。
+    # 昭和7春 1036107 では表の下枠の下、下端から 20〜50px に全列で出て、15本目の
+    # 罫線として採られ、本物の薄い罫線（登録区分と父馬の間など）が落ちて全列で
+    # セルが1つずれた（10ページ中8ページ）。他の巻の下枠は下端から 85px 以上。
+    h_img = column_images[0].shape[0]
+    strong = [c for c in strong if c[0] < h_img - BOTTOM_EDGE_MARGIN_PX]
     while len(strong) > expected:
         strong.remove(min(strong, key=lambda c: (c[1], -c[0])))
 
@@ -754,6 +835,24 @@ def _consensus_template(
                     break
                 ys.append(y)
                 overrides[y] = [y + off for off in offsets]
+            ys.sort()
+
+        if len(ys) < expected:
+            # 過半には届かないが複数列が一致して出した線（薄い罫線が一部の列でだけ
+            # 閾値を越えた）。実測 昭和7春 koma122右: 体高と産地の間の罫線が
+            # 14列中6列でだけ検出され、プーリングでもピークが閾値未満だった。
+            # 縦書きの本文はインク率0.55を越える行を作らないので、数列の一致で十分。
+            medium = sorted(
+                (c for c in _cluster_rules(voting)
+                 if max(3, n_vote / 4) <= c[1] < max(2, n_vote / 2)
+                 and c[0] < h_img - BOTTOM_EDGE_MARGIN_PX
+                 and (band_y is None or c[0] > band_y[1])
+                 and all(abs(c[0] - y) > RULE_CLUSTER_GAP_PX for y in ys)),
+                key=lambda c: -c[1])
+            for y, _support in medium:
+                if len(ys) >= expected:
+                    break
+                ys.append(y)
             ys.sort()
 
         if (len(ys) == expected - 1 and band_y is not None
@@ -788,6 +887,37 @@ def _consensus_template(
         }
         return template, idx_overrides
     return None
+
+
+def select_table_columns(
+    column_images: list[np.ndarray], n_cells: int, min_frac: float = 0.40
+) -> list[int]:
+    """
+    表の列だけを残すための index リストを返す（端から落とす）。
+
+    左ページの余白には節の見出し（例「イ 駈歩、障碍」、昭和7年の巻）が縦書きで
+    あり、見出し帯に掛かると列として検出される。表の外の「列」は、表の水平罫線
+    （過半の列が共有する位置）をほとんど持たない。大きな見出し文字の横画が
+    罫線もどきとして検出されることはあるが、表の罫線の位置には揃わない
+    （実測 koma121左 1026115: 余白の2列が表の罫線と一致したのは 0〜3本）。
+    そこで、過半の列で検出された罫線クラスタとの一致本数が期待本数の半分に
+    満たない列を、端から順に落とす（内側の列は対象外）。
+    """
+    expected = n_cells + 1
+    raw = [find_row_rules(img, min_frac=min_frac) for img in column_images]
+    shared = [y for y, n in _cluster_rules(raw) if n >= max(2, len(raw) / 2)]
+
+    def hits(rules: list[int]) -> int:
+        return sum(1 for y in shared
+                   if any(abs(r - y) <= RULE_CLUSTER_GAP_PX for r in rules))
+
+    counts = [hits(r) for r in raw]
+    lo, hi = 0, len(counts)
+    while hi - lo > 2 and counts[lo] < expected / 2:
+        lo += 1
+    while hi - lo > 2 and counts[hi - 1] < expected / 2:
+        hi -= 1
+    return list(range(lo, hi))
 
 
 def build_row_grid(
@@ -881,6 +1011,14 @@ def crop_cells(
     return cells
 
 
+def _longest_run(mask: np.ndarray) -> int:
+    best = cur = 0
+    for v in mask:
+        cur = cur + 1 if v else 0
+        best = max(best, cur)
+    return best
+
+
 def detect_cell_line_bands(
     cell_bgr: np.ndarray,
     min_ink: float = 2.0,
@@ -890,6 +1028,7 @@ def detect_cell_line_bands(
     group_gap: int = 15,
     edge_clip_width: int = 20,
     min_narrow_ink: float = 60.0,
+    rule_run_px: int = 60,
 ) -> tuple[list[tuple[int, int]], np.ndarray]:
     """
     セル画像から縦書き行の帯（x0, x1）のリスト（左→右の昇順）と
@@ -956,11 +1095,16 @@ def detect_cell_line_bands(
         else:
             merged.append([x0, x1])
 
-    # 縦罫線（ほぼ全高がインクの細い帯）を除去
+    # 縦罫線（ほぼ全高がインクの細い帯、またはインクが縦に長く途切れず続く細い帯）を
+    # 除去。表の端の縦罫線はセルの一部の高さにだけ写り込むことがあり（実例: 7春 koma121右
+    # 列0 の馬名セル。下半分だけに罫線）、全高の条件では残って、本文（小さな「イロハ」）より
+    # インクが多いため本文として選ばれていた。文字は縦画でも1字分（〜40px）しか続かない
+    # （3巻の全セルの細い帯で、文字は 60px 未満）。
     bands = []
     for x0, x1 in merged:
         peak = float(col_density[x0:x1].max())
-        if x1 - x0 <= 12 and peak > 0.75 * interior_h:
+        if x1 - x0 <= 12 and (peak > 0.75 * interior_h
+                              or _longest_run(text_rows[:, x0:x1].any(axis=1)) >= rule_run_px):
             continue
         bands.append((x0, x1))
 
@@ -1099,3 +1243,250 @@ def segment_page(
     """ページ画像から、右端を先頭とした列画像のリストを返す。"""
     bounds = build_column_bounds(page_bgr, header_band_frac=header_band_frac)
     return [crop_column_dewarped(page_bgr, b) for b in bounds]
+
+
+# --- 巻ごとの型（セル高さの並び）への当てはめ（3巻実証。docs/pilot_3vol_design.md） ---
+#
+# build_row_grid は各ページの罫線をゼロから検出し、薄い罫線・偽線・影のたびに
+# 例外規則を足してきた（CLAUDE.md §3.1・§3.13、昭和7春の下端際の偽線）。巻の中では
+# 表の形はほぼ同じ（実測: セル高さのページ間ばらつき ±3px 以内、3巻とも）なので、
+# 巻ごとに測った「型」を各ページに当てはめる。ページごとに推定するのは縮尺 a と
+# 上下位置 b の2つだけで、型に合わない線（飾り罫・下端際の線・影）は自然に無視され、
+# 検出できない薄い罫線は型の位置で補われる。
+PATTERN_SCALE_RANGE = (0.94, 1.06)   # 同じ巻の中の縮尺の揺れ（スキャンの差）
+PATTERN_MATCH_TOL_PX = 20            # 型の罫線と検出線の対応の許容（最小セル高 ~54px の4割弱）
+PATTERN_EDGE_TOL_PX = 40             # 上枠・下枠（馬名・倶楽部セルは高さの揺れが大きい）
+PATTERN_COLUMN_TOL_PX = 12           # 列ごとの湾曲を補正した後の許容
+PATTERN_MAX_MISSING = 2              # 型の位置で補ってよい内側の罫線の数
+PATTERN_MAX_RESIDUAL_PX = 12         # 型と検出の食い違いの許容（超えれば止める）
+
+
+def _pattern_candidates(column_images: list[np.ndarray]) -> list[np.ndarray]:
+    """列ごとの罫線候補（2つの閾値の和集合）。偽の候補は型に合わないので多くてよい。"""
+    out = []
+    for img in column_images:
+        ys = sorted(set(find_row_rules(img, min_frac=ROW_RULE_MIN_FRACS[0]))
+                    | set(find_row_rules(img, min_frac=ROW_RULE_MIN_FRACS[-1])))
+        out.append(np.array(ys, dtype=float))
+    return out
+
+
+def _count_matches(cands: list[np.ndarray], pos: np.ndarray, tol: float) -> int:
+    n = 0
+    for c in cands:
+        if len(c):
+            n += int(np.sum(np.min(np.abs(c[:, None] - pos[None, :]), axis=0) <= tol))
+    return n
+
+
+def fit_row_pattern(
+    cands: list[np.ndarray], heights: list[float]
+) -> tuple[float, float]:
+    """型（セル高さの並び）を罫線候補に当てはめ、y = a*Q + b の (a, b) を返す。
+
+    当てはめは内側の罫線だけで行う（上枠・下枠は高さの揺れが大きく、下枠の外には
+    下端際の偽線がある）。a は範囲内の格子探索、b は「候補 − a*Q」のヒストグラムの
+    山から選び、一致した (列, 罫線) の数が最大のものを採る。
+    """
+    q = np.concatenate([[0.0], np.cumsum(heights)])
+    inner = q[1:-1]
+    pts = np.concatenate([c for c in cands if len(c)]) if any(len(c) for c in cands) \
+        else np.zeros(0)
+    if not len(pts):
+        raise ValueError("罫線の候補が1本も検出できませんでした")
+    best = (-1, 1.0, 0.0)
+    for a in np.arange(PATTERN_SCALE_RANGE[0], PATTERN_SCALE_RANGE[1] + 1e-9, 0.0025):
+        bs = (pts[:, None] - a * inner[None, :]).ravel()
+        hist, edges = np.histogram(bs, bins=np.arange(bs.min() - 4, bs.max() + 8, 4.0))
+        for i in np.argsort(hist)[-6:]:
+            b = (edges[i] + edges[i + 1]) / 2
+            score = _count_matches(cands, a * inner + b, PATTERN_MATCH_TOL_PX)
+            if score > best[0]:
+                best = (score, float(a), float(b))
+    _, a, b = best
+    # 一致した線の中央値で最小二乗に詰める
+    for _ in range(2):
+        xs, ys = [], []
+        for qk in inner:
+            pred = a * qk + b
+            hits = [float(c[np.argmin(np.abs(c - pred))]) for c in cands
+                    if len(c) and np.min(np.abs(c - pred)) <= PATTERN_MATCH_TOL_PX]
+            if len(hits) >= 2:
+                xs.append(qk)
+                ys.append(float(np.median(hits)))
+        if len(xs) >= 2:
+            a, b = (float(v) for v in np.polyfit(xs, ys, 1))
+    return a, b
+
+
+def build_row_grid_pattern(
+    column_images: list[np.ndarray],
+    heights: list[float],
+    header_band_frac: tuple[float, float] | None = None,
+    info: dict | None = None,
+) -> list[list[int]]:
+    """巻の型を当てはめて、列ごとの罫線位置（len(heights)+1 本）を返す。
+
+    1. ページ全体で型の (a, b) を当てはめる（fit_row_pattern）
+    2. 列ごとの湾曲（列番号に対して滑らか）を、一致した線のずれの中央値から推定して
+       線形トレンドに均す
+    3. 各罫線・各列で、補正後の予測位置の近くの検出線を採り、列方向に均す
+       （_smooth_drifts）。どの列でも見つからない線は型の位置で補う
+    当てはめの検証（いずれかに反すれば例外＝止まって目視を促す）:
+    - 型の位置で補った内側の罫線が PATTERN_MAX_MISSING 本以下
+    - 検出と型の食い違いが PATTERN_MAX_RESIDUAL_PX 以下
+    - 見出し帯（馬名）が馬名セルの中に収まる
+    info を渡すと a・b・補った線・食い違いを書き込む（報告・点検用）。
+    """
+    n_rules = len(heights) + 1
+    cands = _pattern_candidates(column_images)
+    a, b = fit_row_pattern(cands, heights)
+    q = np.concatenate([[0.0], np.cumsum(heights)])
+    pred = a * q + b
+    tols = [PATTERN_EDGE_TOL_PX if j in (0, n_rules - 1) else PATTERN_MATCH_TOL_PX
+            for j in range(n_rules)]
+
+    def nearest(c: np.ndarray, y: float, tol: float) -> float | None:
+        if not len(c):
+            return None
+        k = int(np.argmin(np.abs(c - y)))
+        return float(c[k]) if abs(c[k] - y) <= tol else None
+
+    # 列ごとの湾曲（内側の罫線のずれの中央値）を線形トレンドに均す
+    drifts: list[float | None] = []
+    for c in cands:
+        d = [h - pred[j] for j in range(1, n_rules - 1)
+             if (h := nearest(c, pred[j], PATTERN_MATCH_TOL_PX)) is not None]
+        drifts.append(float(np.median(d)) if len(d) >= 3 else None)
+    col_drift = _smooth_drifts(drifts, max_residual=8.0)
+
+    missing, residuals = [], []
+    per_line: list[list[float]] = []
+    for j in range(n_rules):
+        tol = PATTERN_COLUMN_TOL_PX if 0 < j < n_rules - 1 else tols[j]
+        series = [nearest(c, pred[j] + col_drift[i], tol) for i, c in enumerate(cands)]
+        known = [s for s in series if s is not None]
+        if len(known) >= 2:
+            line = _smooth_drifts(series)
+            if 0 < j < n_rules - 1:    # 上枠・下枠は位置の揺れが本来大きいので数えない
+                residuals.append(abs(float(np.median(
+                    [s - (pred[j] + col_drift[i]) for i, s in enumerate(series)
+                     if s is not None]))))
+        else:
+            line = [float(pred[j] + col_drift[i]) for i in range(len(cands))]
+            missing.append(j)
+        per_line.append(line)
+
+    inner_missing = [j for j in missing if 0 < j < n_rules - 1]
+    max_res = max(residuals) if residuals else 0.0
+    if info is not None:
+        info.update(a=round(a, 4), b=round(b, 1), missing=missing,
+                    max_residual=round(max_res, 1))
+    problems = []
+    if len(inner_missing) > PATTERN_MAX_MISSING:
+        problems.append(f"型の位置で補った罫線が多すぎる {inner_missing}")
+    if max_res > PATTERN_MAX_RESIDUAL_PX:
+        problems.append(f"型と検出の食い違い {max_res:.1f}px")
+    if header_band_frac is not None:
+        h = column_images[0].shape[0]
+        top, bottom = header_band_frac[0] * h, header_band_frac[1] * h
+        if not (pred[0] < top and pred[1] > bottom):
+            problems.append(
+                f"見出し帯 {top:.0f}〜{bottom:.0f} が馬名セル {pred[0]:.0f}〜{pred[1]:.0f} に"
+                "収まらない")
+    if problems:
+        raise ValueError("巻の型がこのページに当てはまりません: " + "; ".join(problems)
+                         + f"（a={a:.4f}, b={b:.1f}）。画像を目視し、名簿のページか・"
+                         "型（volumes.yaml の row_heights）が正しいかを確認してください。")
+
+    grid = []
+    for i, img in enumerate(column_images):
+        h = img.shape[0]
+        positions = sorted(int(round(per_line[j][i])) for j in range(n_rules))
+        grid.append([min(max(p, 0), h - 1) for p in positions])
+    return grid
+
+
+def split_side_by_side(
+    line_bgr: np.ndarray,
+    min_width: int = 34,
+    min_gap_frac: float = 0.25,
+    pad: int = 3,
+) -> list[np.ndarray]:
+    """1本にまとめられた行画像が、実は左右に並ぶ2本の行なら、右→左の順に2枚に分ける。
+
+    母ノ父母のぶら下げ小字（母の父の折り返し）は、母の母の行のすぐ右に上下の位置を
+    重ねて組まれ、左右の隙間が数pxしかない。列方向の射影（split_cell_lines）では1本の
+    帯になり、縦一直線の谷も無いので割れない（実例 6秋 page03左 列8「クヱーア」と
+    「内洋、藤花」）。字の塊（連結成分）の横位置で2群に分け、大きな塊の横位置に
+    min_gap_frac×行幅 以上の開きがあれば分ける。読点・濁点などの小さな塊は、いちばん
+    近い大きな塊の側に付ける（縦書きの「、」は字の右上に付くので、横位置だけで決めると
+    隣の行に取られる）。分けない場合は [line_bgr] を返す。
+    """
+    h, w = line_bgr.shape[:2]
+    if w < min_width:
+        return [line_bgr]
+    gray = cv2.cvtColor(line_bgr, cv2.COLOR_BGR2GRAY) if line_bgr.ndim == 3 else line_bgr
+    lo, hi = np.percentile(gray, 5), np.percentile(gray, 95)
+    if hi - lo < 40:
+        return [line_bgr]
+    ink = (gray < (lo + hi) / 2).astype(np.uint8)
+    # 字の中の小さな切れ目（画と画の間）を縦方向にだけつなぐ。横にもつなぐと、数pxしか
+    # 離れていない隣の行の字と1つの塊になる（実例 6秋 page07左 列6「ル」と「チ」）。
+    joined = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)))
+    n, lab, st, cen = cv2.connectedComponentsWithStats(joined, connectivity=8)
+    # セルの上下の罫線（横長で薄い）は字ではない。2列の中間に横位置が来て隙間を埋めるので除く。
+    comps = [i for i in range(1, n) if st[i, cv2.CC_STAT_AREA] >= 8
+             and not (st[i, cv2.CC_STAT_WIDTH] >= 0.6 * w and st[i, cv2.CC_STAT_HEIGHT] <= 12)]
+    if len(comps) < 2:
+        return [line_bgr]
+    areas = np.array([st[i, cv2.CC_STAT_AREA] for i in comps])
+    big_min = max(40.0, 0.3 * float(np.median(areas[areas >= np.percentile(areas, 50)])))
+    big = [i for i in comps if st[i, cv2.CC_STAT_AREA] >= big_min]
+    if len(big) < 2:
+        return [line_bgr]
+    xs = sorted((cen[i][0], i) for i in big)
+    char_area = 0.5 * float(np.median([st[i, cv2.CC_STAT_AREA] for i in big]))
+
+    def is_line(grp: list[int]) -> bool:
+        # 字1つ分以上あるか。縦書きの「、」は字の右に離れて付き（幅9px前後）、横位置だけ
+        # 見ると1本の行に見える（実例 6秋 koma113右 父馬「サラ、ガロン」の「、」）。
+        x0 = min(st[i, cv2.CC_STAT_LEFT] for i in grp)
+        x1 = max(st[i, cv2.CC_STAT_LEFT] + st[i, cv2.CC_STAT_WIDTH] for i in grp)
+        return sum(st[i, cv2.CC_STAT_AREA] for i in grp) >= char_area and x1 - x0 >= 10
+
+    gaps = sorted(((xs[k + 1][0] - xs[k][0], k) for k in range(len(xs) - 1)), reverse=True)
+    for gap, k in gaps:
+        if gap < min_gap_frac * w:
+            return [line_bgr]
+        right = {i for _, i in xs[k + 1:]}
+        left = {i for _, i in xs[: k + 1]}
+        if is_line(list(right)) and is_line(list(left)):
+            break
+    else:
+        return [line_bgr]
+
+    def dist(a: int, b: int) -> float:
+        ax, ay, aw, ah = st[a, :4]
+        bx, by, bw, bh = st[b, :4]
+        dx = max(0, max(ax, bx) - min(ax + aw, bx + bw))
+        dy = max(0, max(ay, by) - min(ay + ah, by + bh))
+        return float(np.hypot(dx, dy))
+
+    for i in comps:
+        if i in right or i in left:
+            continue
+        j = min(big, key=lambda b: dist(i, b))
+        (right if j in right else left).add(i)
+    out = []
+    for grp in (right, left):
+        mask = np.isin(lab, list(grp)) & (ink > 0)
+        if not mask.any():
+            continue
+        xs_ = np.where(mask.any(axis=0))[0]
+        x0, x1 = max(0, xs_[0] - pad), min(w, xs_[-1] + 1 + pad)
+        img = line_bgr.copy()
+        other = (ink > 0) & ~mask
+        img[other] = 255
+        out.append(img[:, x0:x1])
+    return out if len(out) == 2 else [line_bgr]
