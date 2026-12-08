@@ -90,8 +90,7 @@ def cmd_make_data(args) -> None:
     from src.reader_ndl import NO_TRIM_KEYS, TRIM_PX, ParseqReader, _trim, cell_lines
     from src.volumes import cell_layout, load_volumes, segment_volume_page
 
-    vol = load_volumes()["s06a"]           # 正解データは昭和6秋（巻の型は同じ巻のもの）
-    layout = cell_layout(vol)
+    vols = load_volumes()
     reader = ParseqReader()
     charset = set(reader.charlist)
     out = Path(args.out)
@@ -105,22 +104,46 @@ def cmd_make_data(args) -> None:
         for part in args.include_pages.split(","):
             a, _, b = part.partition("-")
             exclude -= set(range(int(a), int(b or a) + 1))
+    if args.append:                        # 既にある教材に足す（同じ教材の上に巻を足して比べる）
+        for split in ("train", "val"):
+            with open(out / f"{split}.tsv", encoding="utf-8") as f:
+                for row in csv.reader(f, delimiter="\t"):
+                    if len(row) == 2:
+                        records.append((split, row[0], row[1], "#既存", 0))
+        n_old = len(records)
 
-    for page, side, path in _page_files():
-        if page in exclude:
-            continue
-        koma = _koma_of(page)
+    from tools.validate_csv import load_errata
+    errata = load_errata()
+    jobs = []      # (巻, コマ, 側, 正解データ, 画像名の頭, 使う項目, エラッタの page_id)
+    for vid in args.vols.split(","):
+        vol = vols[vid]
+        if vol.ground_truth:               # 昭和6秋: 単巻パイプラインの正解データ（全項目）
+            for page, side, path in _page_files():
+                if page not in exclude:
+                    jobs.append((vol, _koma_of(page), side, path, f"p{page:02d}{side[0]}",
+                                 None, f"page{page:02d}_{side}"))
+        else:                              # 他の巻: 3巻実証の正解データ（人が確かめた項目だけ）
+            from src.entity.pipeline import PILOT_GT_FIELDS, gt_path
+            for koma, side in vol.pages():
+                path = gt_path(SAMPLES, vol, koma, side)
+                if path:
+                    jobs.append((vol, koma, side, path, f"{vid}_{koma}{side[0]}",
+                                 set(PILOT_GT_FIELDS), f"{vid}_{koma:04d}_{side}"))
+
+    for vol, koma, side, path, tag, use_fields, page_id in jobs:
+        page = tag
+        layout = cell_layout(vol)
         img_path = SAMPLES / vol.image_name(koma)
         spread = cv2.imread(str(img_path))
         if spread is None:
-            stats["pages_skipped"].append(f"page{page:02d}_{side}: 画像なし（{img_path.name}）")
+            stats["pages_skipped"].append(f"{tag}: 画像なし（{img_path.name}）")
             continue
         right, left = segment.split_spread(spread)
         page_img = right if side == "right" else left
         try:
             cols, grid = segment_volume_page(page_img, vol)
         except ValueError as e:
-            stats["pages_skipped"].append(f"page{page:02d}_{side}: 切り出し失敗（{e}）")
+            stats["pages_skipped"].append(f"{tag}: 切り出し失敗（{e}）")
             continue
         with open(path, encoding="utf-8-sig") as f:
             gt_rows = list(csv.DictReader(f))
@@ -135,6 +158,11 @@ def cmd_make_data(args) -> None:
                 if len(cell["keys"]) != 1:
                     continue                       # 複合欄（昭和7の毛色・性・年齢など）は対象外
                 key = cell["keys"][0]
+                if use_fields is not None and key not in use_fields:
+                    continue                       # 人が確かめていない項目（読み手Aの下書き）
+                ent = errata.get((page_id, str(g.get("column_index", "")), key))
+                if ent and ent.get("kind") == "推定":
+                    continue                       # 版面で読めない字を他資料で補った値
                 value = (g.get(key) or "").strip()
                 lines = cell_lines(cell_img, cell)
                 if not value:
@@ -149,7 +177,7 @@ def cmd_make_data(args) -> None:
                         h, w = im.shape[:2]
                         if h > w * 0.8:
                             im = cv2.rotate(im, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                        rel = f"img/p{page:02d}{side[0]}_c{ci:02d}_{key}_{li}_empty.png"
+                        rel = f"img/{tag}_c{ci:02d}_{key}_{li}_empty.png"
                         cv2.imwrite(str(out / rel), im)
                         records.append((split, rel, "", key + "#empty", im.shape[0]))
                         stats["lines_empty"] = stats.get("lines_empty", 0) + 1
@@ -171,17 +199,17 @@ def cmd_make_data(args) -> None:
                     h, w = im.shape[:2]
                     if h > w * 0.8:                # 読み手Bと同じく縦の行は横に倒す
                         im = cv2.rotate(im, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                    rel = f"img/p{page:02d}{side[0]}_c{ci:02d}_{key}_{li}.png"
+                    rel = f"img/{tag}_c{ci:02d}_{key}_{li}.png"
                     cv2.imwrite(str(out / rel), im)
                     records.append((split, rel, text, key, im.shape[0]))
                     stats["lines"] += 1
-        print(f"[data] page{page:02d}_{side}: 列 {len(cols)}（対応 {len(match)}）"
+        print(f"[data] {tag}: 列 {len(cols)}（対応 {len(match)}）"
               f" 累計 {stats['lines']} 行", flush=True)
 
     import numpy as np
     med = {k: float(np.median([r[4] for r in records if r[3] == k]))
            for k in {r[3] for r in records}}
-    for k in [k for k in med if k.endswith("#empty")]:
+    for k in [k for k in med if k.endswith("#empty") or k == "#既存"]:
         med[k] = float("inf")
     kept = []
     stats["lines_merged_dropped"] = 0
@@ -193,6 +221,8 @@ def cmd_make_data(args) -> None:
             kept.append(r)
     records = kept
     stats["lines"] = len(records)
+    if args.append:
+        stats["lines_existing"] = n_old
     for split in ("train", "val"):
         with open(out / f"{split}.tsv", "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f, delimiter="\t", lineterminator="\n")
@@ -434,6 +464,10 @@ def main() -> None:
     d.add_argument("--max-len", type=int, default=30, help="1行の最大字数（30字モデル）")
     d.add_argument("--include-eval", action="store_true",
                    help="評価用の6秋イ節も教材に入れる（評価が甘くなるので通常は使わない）")
+    d.add_argument("--vols", default="s06a",
+                   help="教材にする巻（カンマ区切り）。s06a 以外は 3巻実証の正解データの、人が確かめた項目")
+    d.add_argument("--append", action="store_true",
+                   help="--out に既にある教材（train.tsv・val.tsv）に足す")
     d.add_argument("--include-pages", default="",
                    help="評価用ページのうち教材に入れる範囲（例 6,7,9-11）。残りのページで効果を測る")
     t = sub.add_parser("train")
