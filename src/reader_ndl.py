@@ -256,6 +256,9 @@ def cell_lines(cell_img: np.ndarray, cell: dict) -> list[np.ndarray]:
 # 接して空白が無く、列方向の射影では2行が1行に融合する・短いぶら下げ片が落ちる
 # （docs/pilot_3vol_design.md「母ノ父母の行の切り出し」）。
 DETECT_KEYS = {"haha_no_fubo"}
+# 箱で切るときに、箱の外に残ったインクも行として足す（union_lines）。箱＋残りの行が行分割より
+# 多ければそれで読む。環境変数 NDLOCR_UNION_CUT=0 で以前の読み方（箱の数だけで比べる。効果の測定用）。
+UNION_CUT = os.environ.get("NDLOCR_UNION_CUT", "1") != "0"
 DEIM_MODEL = "deim-s-1024x1024-261124.onnx"
 EDGE_PX = 8
 
@@ -318,6 +321,57 @@ def detected_lines(cell_img: np.ndarray, boxes: list[tuple]) -> list[np.ndarray]
             for x0, y0, x1, y1 in boxes]
 
 
+RESIDUAL_MIN_INK = 60.0      # 箱の外に残ったインクを行とみなす下限（segment の細帯救済と同じ）
+RESIDUAL_BOX_MARGIN = 2      # 箱の左右をこれだけ広げてから外を見る（箱の縁からはみ出た画の欠片を拾わない）
+
+
+def residual_spans(cell_img: np.ndarray, boxes: list[tuple], rule_margin: int = 8,
+                   rule_run_px: int = 60, edge_clip_width: int = 20) -> list[tuple[int, int]]:
+    """行検出の箱が覆っていない x 範囲に残ったインクの帯（行検出が拾わない1字だけの「ー」、
+    箱の漏れた行）。罫線・セル端のはみ込み・シミは segment.detect_cell_line_bands と同じ基準で捨てる。"""
+    gray = cv2.cvtColor(cell_img, cv2.COLOR_BGR2GRAY)
+    binary = segment.binarize(gray)
+    h, w = binary.shape
+    rows = binary[rule_margin:h - rule_margin] if h > rule_margin * 3 else binary
+    covered = np.zeros(w, dtype=bool)
+    for x0, _, x1, _ in boxes:
+        covered[max(0, x0 - RESIDUAL_BOX_MARGIN):min(w, x1 + RESIDUAL_BOX_MARGIN)] = True
+    dens = rows.sum(axis=0) / 255.0
+    ink = (dens > 2.0) & ~covered
+    runs, x = [], 0
+    while x < w:
+        if ink[x]:
+            x0 = x
+            while x < w and ink[x]:
+                x += 1
+            if runs and x0 - runs[-1][1] <= 2 and not covered[runs[-1][1]:x0].any():
+                runs[-1][1] = x              # かすれで割れた画をつなぐ（箱を挟んだものはつながない）
+            else:
+                runs.append([x0, x])
+        else:
+            x += 1
+    out = []
+    for x0, x1 in runs:
+        if x1 - x0 < 3 or dens[x0:x1].sum() < RESIDUAL_MIN_INK:
+            continue                                   # シミ・画の欠片
+        if (x0 <= 1 or x1 >= w - 1) and x1 - x0 < edge_clip_width:
+            continue                                   # セル端で切られた隣の列のはみ込み
+        if x1 - x0 <= 12 and segment._longest_run(rows[:, x0:x1].any(axis=1)) >= rule_run_px:
+            continue                                   # 縦罫線
+        out.append((x0, x1))
+    return out
+
+
+def union_lines(cell_img: np.ndarray, boxes: list[tuple], pad: int = 3) -> list[np.ndarray]:
+    """行検出の箱で切った行に、箱の外に残った帯（全高で切る）を足し、右→左に並べる。"""
+    h, w = cell_img.shape[:2]
+    items = [((x0 + x1) / 2, cell_img[max(0, y0 - 2):y1 + 2, max(0, x0 - 1):min(w, x1 + 1)])
+             for x0, y0, x1, y1 in boxes]
+    items += [((x0 + x1) / 2, cell_img[:, max(0, x0 - pad):min(w, x1 + pad)])
+              for x0, x1 in residual_spans(cell_img, boxes)]
+    return [im for _, im in sorted(items, key=lambda t: -t[0])]
+
+
 def _read_lines(reader: ParseqReader, lines: list[np.ndarray], keys: list[str],
                 px: int) -> tuple[list[str], list[float]]:
     texts, cs = [], []
@@ -368,7 +422,12 @@ def read_page(
             px = 0 if set(cell["keys"]) & NO_TRIM_KEYS else TRIM_PX
             texts, cs = _read_lines(reader, cell_lines(cell_img, cell), cell["keys"], px)
             boxes = det_boxes[j][ci] if j in det_boxes else []
-            if len(boxes) > len(texts):
+            union = union_lines(cell_img, boxes) if boxes and UNION_CUT else []
+            if len(union) > len(texts):
+                # 箱と、箱の外に残ったインク（行検出が拾わない1字だけの「ー」など）で数えた行が、
+                # 行分割より多い（行どうしが接している・「ー」が隣の行と2px以内で接している）
+                texts, cs = _read_lines(reader, union, cell["keys"], px)
+            elif not UNION_CUT and len(boxes) > len(texts):
                 texts, cs = _read_lines(reader, detected_lines(cell_img, boxes),
                                         cell["keys"], px)
             values.append("／".join(texts))
