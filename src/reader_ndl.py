@@ -350,8 +350,17 @@ def residual_spans(cell_img: np.ndarray, boxes: list[tuple], rule_margin: int = 
                 runs.append([x0, x])
         else:
             x += 1
+    # 点々と散ったシミ（小さな黒い点の集まり）は、帯全体のインクは多くても1つ1つの塊が小さい。
+    # 字の画（1字だけの「ー」でも縦の棒1本）は1つの塊として RESIDUAL_MIN_INK 以上ある
+    # （実例: 7秋 koma122左 列5「内サラ、ロングトム」の右に散ったシミ）
+    n_lab, labels, cc_stats, _ = cv2.connectedComponentsWithStats((rows > 0).astype(np.uint8),
+                                                                  connectivity=8)
     out = []
     for x0, x1 in runs:
+        lab = labels[:, x0:x1]
+        sizes = np.bincount(lab[lab > 0], minlength=n_lab)   # 帯の中にある各塊の画素数
+        if sizes.max(initial=0) < RESIDUAL_MIN_INK:
+            continue
         if x1 - x0 < 3 or dens[x0:x1].sum() < RESIDUAL_MIN_INK:
             continue                                   # シミ・画の欠片
         if (x0 <= 1 or x1 >= w - 1) and x1 - x0 < edge_clip_width:

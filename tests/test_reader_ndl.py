@@ -49,3 +49,13 @@ def test_union_lines_order_right_to_left():
     widths = [im.shape[1] for im in lines]
     # 右の箱（幅30）→「ー」（幅4＋左右の余白）→ 左の行（幅15＋余白）
     assert widths[0] == 30 and widths[1] == 10 and widths[2] == 21
+
+
+def test_residual_ignores_scattered_specks():
+    """帯全体のインクは多くても、1つ1つが小さい点の集まり（シミ）は行にしない。"""
+    img = _cell()
+    _line(img, 40, 64)
+    boxes = [(38, 18, 66, 182)]
+    for y in range(30, 170, 12):        # 3x3 の点を縦に12個（計108画素）
+        img[y:y + 3, 75:78] = 0
+    assert R.residual_spans(img, boxes) == []
