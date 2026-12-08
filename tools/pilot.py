@@ -7,6 +7,8 @@ pilot.py — 3巻実証（docs/pilot_3vol_design.md）の実行CLI。
   python -m tools.pilot read-b --repost       # 読み直さず後処理だけ掛け直す
   python -m tools.pilot read-a [--vol s07s]   # 読み手A（Claude）で読む → output/pilot/A/（要 APIキー）
   python -m tools.pilot read-a --vol s07s --page 122_right --force   # 1ページだけ読み直す
+  （read-a は2段: 全欄を opus で読み、母ノ父母だけ fable で読み直して置き換える）
+  python -m tools.pilot read-a --fubo-only    # 既存の A の母ノ父母だけ今の手順で読み直す
   python -m tools.pilot read-a --fields haha_no_fubo --tag fubo_up3 --upscale 3   # 欄を絞った条件実験
   python -m tools.pilot eval-a --tags fubo_up3       # 条件実験の出力を正解と比べる（基準 A_fubo_base）
   python -m tools.pilot fubo-exp                     # 母ノ父母の条件実験の全条件を同時に投入→比較
@@ -203,40 +205,67 @@ def _repost_b(args) -> None:
             print(f"[B] 後処理 {path.name}")
 
 
-def cmd_read_a(args) -> None:
-    """巻ごとに、未読のページをまとめて1回のバッチで読む（Batch API・半額）。
+# 本番の手順: 全欄を args.model（opus）で読み、母ノ父母だけを FUBO_MODEL で読み直して置き換える。
+# 母ノ父母はセル全体の2D画像から「折り返しか次の親か」「父と母の並べ方」を判断させる欄で、
+# モデルの地力の差が出る（3巻で +10pt。docs/pilot_3vol_design.md「段階2の結果」）。
+# 他の欄は1行ずつの字の判読なので opus のまま（費用を抑える）。
+FUBO_FIELD = "haha_no_fubo"
+FUBO_MODEL = "claude-fable-5-2"
 
-    --fields を付けると、その欄だけを読み直し、残りの欄は本番の読み手A（output/pilot/A）の
-    値をそのまま写して output/pilot/A_<tag>/ に書く（条件を変えた読み直しの実験用。
-    tools/pilot.py eval-a で比べ、run --a A_<tag> で段階表まで見られる）。"""
+
+def cmd_read_a(args) -> None:
+    """巻ごとに、未読のページをまとめてバッチで読む（Batch API・半額）。
+
+    本番の手順は2段: 全欄を --model で読み、母ノ父母だけ --fubo-model で読み直して置き換える
+    （--fubo-model none で1段だけ）。--fubo-only は既存の output/pilot/A の母ノ父母だけを
+    --fubo-model で読み直す（以前の手順で読んだページを今の手順にそろえる）。
+
+    --fields を付けると、その欄だけを --model で読み直し、残りの欄は本番の読み手A
+    （output/pilot/A）の値をそのまま写して output/pilot/A_<tag>/ に書く（条件を変えた
+    読み直しの実験用。tools/pilot.py eval-a で比べ、run --a A_<tag> で段階表まで見られる）。"""
     from src.reader_claude import read_pages_claude
     only = {x.strip() for x in (args.fields or "").split(",") if x.strip()} or None
     if only and not args.tag:
         sys.exit("--fields を使うときは --tag も付けてください（本番の A を上書きしないため）。")
+    fubo_model = None if args.fubo_model == "none" else args.fubo_model
+    if args.fubo_only and (only or not fubo_model):
+        sys.exit("--fubo-only は --fields・--fubo-model none と一緒に使えません。")
     reader = f"A_{args.tag}" if args.tag else "A"
     total = 0.0
     for vol in _select(args.vol):
         pages_only = {x.strip() for x in (args.page or "").split(",") if x.strip()}
         todo = [(k, s) for k, s in vol.pages()
                 if (not pages_only or f"{k}_{s}" in pages_only)
-                and (args.force or not page_csv(reader, vol, k, s).exists())]
-        if only:
+                and (args.force or args.fubo_only or not page_csv(reader, vol, k, s).exists())]
+        if only or args.fubo_only:
             todo = [(k, s) for k, s in todo if page_csv("A", vol, k, s).exists()]
         if not todo:
             continue
-        print(f"[{reader}] {vol.vid}: {len(todo)}ページをバッチ投入（完了まで数分〜1時間）",
-              flush=True)
         pages = [(f"{k}_{s}", _load_page(vol, k, s)) for k, s in todo]
-        rows_by_key, cost = read_pages_claude(
-            pages, vol, model=args.model, only_fields=only, effort=args.effort,
-            upscale=args.upscale)
+        if args.fubo_only:
+            rows_by_key = {f"{k}_{s}": _read_csv_rows(page_csv("A", vol, k, s)) for k, s in todo}
+        else:
+            print(f"[{reader}] {vol.vid}: {len(todo)}ページをバッチ投入（完了まで数分〜1時間）",
+                  flush=True)
+            rows_by_key, cost = read_pages_claude(
+                pages, vol, model=args.model, only_fields=only, effort=args.effort,
+                upscale=args.upscale)
+            total += cost
+            print(f"[{reader}] {vol.vid}: 完了 推定 ${cost:.2f}", flush=True)
+        if fubo_model and not only:
+            print(f"[{reader}] {vol.vid}: 母ノ父母を {fubo_model} で読み直し（{len(todo)}ページ）",
+                  flush=True)
+            fubo_by_key, cost = read_pages_claude(
+                pages, vol, model=fubo_model, only_fields={FUBO_FIELD})
+            total += cost
+            for key, rows in rows_by_key.items():
+                _replace_fubo(rows, fubo_by_key[key], fubo_model)
+            print(f"[{reader}] {vol.vid}: 母ノ父母 完了 推定 ${cost:.2f}", flush=True)
         for (k, s) in todo:
             rows = rows_by_key[f"{k}_{s}"]
             if only:
                 rows = _merge_into_base(page_csv("A", vol, k, s), rows)
             write_rows(page_csv(reader, vol, k, s), rows)
-        total += cost
-        print(f"[{reader}] {vol.vid}: 完了 推定 ${cost:.2f}", flush=True)
     print(f"[{reader}] 合計 推定 ${total:.2f}")
     if args.tag:
         (OUT / reader).mkdir(parents=True, exist_ok=True)
@@ -244,6 +273,30 @@ def cmd_read_a(args) -> None:
             f"model={args.model} effort={args.effort} upscale={args.upscale or 'default'} "
             f"fields={','.join(sorted(only)) if only else 'all'} cost_usd={total:.4f}\n",
             encoding="utf-8")
+
+
+def _read_csv_rows(path: Path) -> list[dict]:
+    with open(path, encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def _replace_fubo(rows: list[dict], fubo_rows: list[dict], model: str) -> None:
+    """全欄の読み取り結果の母ノ父母を、読み直した値で置き換える（列番号で突き合わせ）。
+    読み直しが失敗した列（error があって値が空。警告だけなら値がある）は元の値を残し、
+    error 欄にその旨を書く。前回の読み直しの記録（「母ノ父母」で始まる項目）は書き直す。"""
+    by_col = {int(r["column_index"]): r for r in fubo_rows}
+    for r in rows:
+        kept = [x for x in (r.get("error") or "").split("; ")
+                if x and not x.startswith("母ノ父母")]
+        f = by_col.get(int(r["column_index"]))
+        err = (f or {}).get("error", "")
+        if f is None or (err and not f.get(FUBO_FIELD)):
+            kept.append(f"母ノ父母の{model}読み直し失敗（元の値のまま）: {err or '列なし'}")
+        else:
+            r[FUBO_FIELD] = f.get(FUBO_FIELD, "")
+            if err:
+                kept.append(f"母ノ父母: {err}")
+        r["error"] = "; ".join(kept)
 
 
 # 母ノ父母の条件実験（docs/pilot_3vol_design.md「段階2: 読み手Aの母ノ父母の条件実験」）
@@ -407,6 +460,10 @@ def main() -> None:
         if name == "read-a":
             sp.add_argument("--model", default="claude-opus-5-5")
             sp.add_argument("--page", help="読むページを絞る（例: 122_right。カンマ区切り）")
+            sp.add_argument("--fubo-model", default=FUBO_MODEL,
+                            help=f"母ノ父母だけ読み直すモデル（既定 {FUBO_MODEL}。none で読み直さない）")
+            sp.add_argument("--fubo-only", action="store_true",
+                            help="既存の A の母ノ父母だけを --fubo-model で読み直す")
             sp.add_argument("--fields", help="この欄だけ読み直す（例: haha_no_fubo）。"
                                              "残りは本番の A から写す。--tag と組で使う")
             sp.add_argument("--tag", help="出力を A_<tag> に書く（条件違いの実験用）")
