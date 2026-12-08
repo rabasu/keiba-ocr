@@ -88,7 +88,7 @@ def cmd_make_data(args) -> None:
 
     from src import segment
     from src.reader_ndl import (DETECT_KEYS, NO_TRIM_KEYS, TRIM_PX, LineDetector, ParseqReader,
-                                _trim, cell_lines, detected_lines)
+                                _trim, cell_lines, union_lines)
     from src.volumes import cell_layout, load_volumes, segment_volume_page
 
     vols = load_volumes()
@@ -193,10 +193,11 @@ def cmd_make_data(args) -> None:
                 parts = value.split("／")
                 stats["cells"] += 1
                 boxes = det_boxes[j][ci] if j in det_boxes else []
-                if len(lines) != len(parts) and len(boxes) == len(parts):
-                    # 行分割では行数が合わず、行検出の箱なら合うセル（行どうしが接して組まれた
-                    # 母ノ父母など）。読み取りでも、行分割より多くの箱が出れば箱で切って読む
-                    lines = detected_lines(cell_img, boxes)
+                union = union_lines(cell_img, boxes) if boxes else []
+                if len(lines) != len(parts) and len(union) == len(parts):
+                    # 行分割では行数が合わず、行検出の箱（＋箱の外に残った「ー」など）なら合うセル
+                    # （行どうしが接して組まれた母ノ父母など）。読み取り（read_page）と同じ切り方
+                    lines = union
                     stats["cells_by_detect"] = stats.get("cells_by_detect", 0) + 1
                 if len(lines) != len(parts):
                     stats["cells_count_mismatch"] += 1
