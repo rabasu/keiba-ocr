@@ -87,11 +87,13 @@ def cmd_make_data(args) -> None:
     import yaml
 
     from src import segment
-    from src.reader_ndl import NO_TRIM_KEYS, TRIM_PX, ParseqReader, _trim, cell_lines
+    from src.reader_ndl import (DETECT_KEYS, NO_TRIM_KEYS, TRIM_PX, LineDetector, ParseqReader,
+                                _trim, cell_lines, detected_lines)
     from src.volumes import cell_layout, load_volumes, segment_volume_page
 
     vols = load_volumes()
     reader = ParseqReader()
+    detector = None if args.no_detect else LineDetector()
     charset = set(reader.charlist)
     out = Path(args.out)
     (out / "img").mkdir(parents=True, exist_ok=True)
@@ -149,12 +151,18 @@ def cmd_make_data(args) -> None:
             gt_rows = list(csv.DictReader(f))
         cells_by_col = [segment.crop_cells(col, grid[ci]) for ci, col in enumerate(cols)]
         names = [_name_text(reader, cells[0]) for cells in cells_by_col]
+        # 行検出の箱（読み取りの read_page と同じく、1ページ分の同じ欄を並べた帯で検出する）
+        det_boxes = {}
+        if detector is not None:
+            for j, cell in enumerate(layout):
+                if set(cell["keys"]) & DETECT_KEYS:
+                    det_boxes[j] = detector.cell_boxes([cells[j] for cells in cells_by_col])
         match = _align_columns(names, gt_rows)
         stats["pages"] += 1
         stats["columns"] += len(cols)
         stats["columns_unmatched"] += len(cols) - len(match)
         for ci, g in match.items():
-            for cell_img, cell in zip(cells_by_col[ci], layout):
+            for j, (cell_img, cell) in enumerate(zip(cells_by_col[ci], layout)):
                 if len(cell["keys"]) != 1:
                     continue                       # 複合欄（昭和7の毛色・性・年齢など）は対象外
                 key = cell["keys"][0]
@@ -184,6 +192,12 @@ def cmd_make_data(args) -> None:
                     continue
                 parts = value.split("／")
                 stats["cells"] += 1
+                boxes = det_boxes[j][ci] if j in det_boxes else []
+                if len(lines) != len(parts) and len(boxes) == len(parts):
+                    # 行分割では行数が合わず、行検出の箱なら合うセル（行どうしが接して組まれた
+                    # 母ノ父母など）。読み取りでも、行分割より多くの箱が出れば箱で切って読む
+                    lines = detected_lines(cell_img, boxes)
+                    stats["cells_by_detect"] = stats.get("cells_by_detect", 0) + 1
                 if len(lines) != len(parts):
                     stats["cells_count_mismatch"] += 1
                     continue
@@ -468,6 +482,8 @@ def main() -> None:
                    help="教材にする巻（カンマ区切り）。s06a 以外は 3巻実証の正解データの、人が確かめた項目")
     d.add_argument("--append", action="store_true",
                    help="--out に既にある教材（train.tsv・val.tsv）に足す")
+    d.add_argument("--no-detect", action="store_true",
+                   help="行検出（DEIM）を使わない（以前の教材づくり）")
     d.add_argument("--include-pages", default="",
                    help="評価用ページのうち教材に入れる範囲（例 6,7,9-11）。残りのページで効果を測る")
     t = sub.add_parser("train")
