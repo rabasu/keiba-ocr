@@ -427,3 +427,83 @@ def test_ledger_picks_blood_cell_by_entry_names():
     d = "米サラ、ガロン／内洋、第二綾波"
     assert led.pick_raw("haha_no_fubo", {"A": norm(d, "haha_no_fubo"), "B": reads["B"]},
                         {"A": d, "B": b}) is None
+
+
+def test_flag_kind_keeps_only_dakuten_long_vowel_and_we():
+    from src.entity.crossvol import flag_kind
+    assert flag_kind("イツ", "イヅ")                 # 濁点
+    assert flag_kind("プルダイン", "ブルダイン")     # 半濁点・濁点
+    assert flag_kind("キングスタ", "キングスター")   # 長音
+    assert flag_kind("スクヱーア", "スクエーア")     # ヱ・ヰ
+    assert not flag_kind("大瀧", "大龍")             # 別の字（巻ごとの印刷の違い）
+    assert not flag_kind("本庄村", "本城村")
+    assert not flag_kind("イヅ", "イヅ")
+
+
+def test_row_stages_conflict_flag_only_for_fragile_marks():
+    from src.entity import evaluate as ev
+    a = RowInfo("v1:1:right:0", "v1", 1931, 2)
+    b = RowInfo("v2:1:right:0", "v2", 1932, 1)
+    a.reads = {"uma_mei": {"A": "イツ", "B": "イツ"}, "sanchi": {"A": "本庄村", "B": "本庄村"}}
+    b.reads = {"uma_mei": {"A": "イヅ", "B": "イヅ"}, "sanchi": {"A": "本城村", "B": "本城村"}}
+    cells = ev.row_stages([a, b], {a.row_id: "h", b.row_id: "h"}, ["uma_mei", "sanchi"])
+    assert cells[(a.row_id, "uma_mei")].stage == "要確認"   # 濁点の差は A=B でも印を残す
+    assert cells[(a.row_id, "sanchi")].stage == "確定"      # 別の字は巻ごとの印刷の違い
+
+
+def test_fill_unknown_conditions():
+    from src.entity.crossvol import fill_unknown
+    # [不明] の箇所だけを埋める（「／」の位置は target のまま、旧字体は無視して照合）
+    assert fill_unknown("濠洋、[不明]／濠洋、フアーストキ／ングメーア",
+                        ["濠洋、ブルダイン／濠洋、フアーストキングメーア"]) == \
+        "濠洋、ブルダイン／濠洋、フアーストキ／ングメーア"
+    assert fill_unknown("サラ雜、[不明]花", ["サラ雑、櫻花"]) == "サラ雜、櫻花"
+    # [不明] の外が1字でも違えば補わない（長音・種類を持ち込まない）
+    assert fill_unknown("イチフ[不明]", ["イチフジー"]) == "イチフジー"
+    assert fill_unknown("イチフ[不明]ー", ["イチフジ"]) is None
+    assert fill_unknown("内洋、[不明]", ["サラ、ガロン"]) is None
+    # まるごと [不明] は補わない
+    assert fill_unknown("[不明]", ["イヅ"]) is None
+    assert fill_unknown("[不明]／[不明]", ["イヅ"]) is None
+    # 元が複数なら埋め方が一致すること・元に [不明] があれば補わない
+    assert fill_unknown("イ[不明]ル", ["イクル", "イクル"]) == "イクル"
+    assert fill_unknown("イ[不明]ル", ["イクル", "イボル"]) is None
+    assert fill_unknown("イ[不明]ル", ["イ[不明]ル"]) is None
+    # 埋め方が一通りに決まらなければ補わない
+    assert fill_unknown("イ[不明]ア[不明]", ["イアアアア"]) is None
+
+
+def test_row_stages_fills_unknown_from_other_volume():
+    from src.entity import evaluate as ev
+    from src.entity.ledger import Ledger
+    a = RowInfo("v1:1:right:0", "v1", 1931, 2)
+    b = RowInfo("v2:1:right:0", "v2", 1932, 1)
+    a.reads = {"uma_mei": {"A": "イチフ[不明]", "B": "イチフ[不明]"}}
+    a.raws = {"uma_mei": {"A": "イチフ[不明]", "B": "イチフ[不明]"}}
+    b.reads = {"uma_mei": {"A": "イチフヂ", "B": "イチフジ"}}
+    b.raws = {"uma_mei": {"A": "イチフヂ", "B": "イチフジ"}}
+    ho = {a.row_id: "h", b.row_id: "h"}
+    # 元が無い（b は A・B が食い違い、台帳にも無い）なら補わない
+    assert ev.row_stages([a, b], ho, ["uma_mei"])[(a.row_id, "uma_mei")].stage != "他巻で補完"
+    led = Ledger()
+    led.cells[(b.row_id, "uma_mei")] = "イチフジ"     # 人が確かめた値
+    c = ev.row_stages([a, b], ho, ["uma_mei"], led)[(a.row_id, "uma_mei")]
+    assert (c.stage, c.raw) == ("他巻で補完", "イチフジ")
+
+
+def test_prepare_truth_uses_errata_and_drops_estimates():
+    from src.entity import evaluate as ev
+    r1, r2 = "v1:1:right:0", "v2:1:right:0"
+    gt_raw = {(r1, "haha_uma"): "濠洋、プルダイン", (r2, "haha_uma"): "濠洋、ブルダイン",
+              (r1, "uma_mei"): "イチフ[不明]", (r2, "uma_mei"): "イチフジ"}
+    gt = {k: norm(v, k[1]) for k, v in gt_raw.items()}
+    errata = {(r1, "haha_uma"): {"kind": "推定", "corrected": ""}}
+    t = ev.prepare_truth(gt, gt_raw, {r1: "h", r2: "h"}, errata)
+    assert (r1, "haha_uma") not in t.score and (r1, "uma_mei") not in t.score
+    assert (r2, "uma_mei") in t.score
+    assert t.led_raw[(r1, "uma_mei")] == "イチフジ"
+    assert [x[:2] for x in t.filled] == [(r1, "uma_mei")]
+    errata = {(r1, "haha_uma"): {"kind": "誤字", "corrected": "濠洋、ブルダイン"}}
+    t = ev.prepare_truth(gt, gt_raw, {r1: "h", r2: "h"}, errata)
+    assert t.score[(r1, "haha_uma")] == gt[(r1, "haha_uma")]       # 評価は原本どおりの値
+    assert t.led_raw[(r1, "haha_uma")] == "濠洋、ブルダイン"        # 台帳は正しい値

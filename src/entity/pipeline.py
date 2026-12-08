@@ -148,6 +148,28 @@ def _gt(con, raw: bool = False) -> dict[tuple[str, str], str]:
             for r in con.execute("SELECT * FROM observations WHERE reader='GT'")}
 
 
+def page_id_of(vols: dict[str, Volume], row_id: str) -> tuple[str, str]:
+    """行ID（巻:コマ:側:列）→（正解データ・エラッタの page_id, 列番号）。"""
+    vid, koma, side, col = row_id.split(":")
+    if vols[vid].ground_truth:
+        return f"page{2 + (int(koma) - 111) * 2 + (1 if side == 'left' else 0):02d}_{side}", col
+    return f"{vid}_{int(koma):04d}_{side}", col
+
+
+def _truth(con, horse_of: dict[str, str], vols: dict[str, Volume]) -> "evaluate.Truth":
+    """正解データ＋エラッタ（samples/errata.csv）から評価用の Truth を作る。"""
+    from tools import validate_csv as vcsv
+    errata = vcsv.load_errata()
+    gt, gt_raw = _gt(con), _gt(con, raw=True)
+    cell = {}
+    for rid, f in gt_raw:
+        pid, col = page_id_of(vols, rid)
+        e = errata.get((pid, col, f))
+        if e:
+            cell[(rid, f)] = e
+    return evaluate.prepare_truth(gt, gt_raw, horse_of, cell, errata)
+
+
 def _single_reader_acc(con, reader: str, gt: dict) -> dict[str, tuple[int, int]]:
     acc: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for r in con.execute("SELECT * FROM observations WHERE reader=?", (reader,)):
@@ -185,11 +207,12 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
     con.commit()
 
     report = build_report(con, rows, lk, res, readers, vols, seed, n_reviews)
-    report += "\n" + evaluate.report_section(rows, lk.horse_of, _gt(con), PILOT_GT_FIELDS,
-                                             vols, samples, _gt(con, raw=True))
+    truth = _truth(con, lk.horse_of, vols)
+    report += "\n" + evaluate.report_section(rows, lk.horse_of, truth, PILOT_GT_FIELDS,
+                                             vols, samples)
     export_links_sample(con, rows, lk, out_dir / "links_sample.csv", seed)
     export_horses(con, rows, lk, res, out_dir / "horses.csv")
-    evaluate.export_translation(rows, lk.horse_of, _gt(con), _gt(con, raw=True), PILOT_GT_FIELDS,
+    evaluate.export_translation(rows, lk.horse_of, truth, PILOT_GT_FIELDS,
                                 vols, samples, out_dir / "translation.csv")
     return report
 
@@ -301,8 +324,8 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
     tier = Counter(TIER[f] for (h, f), d in res.horse.items() if d.status == "unresolved")
     w(f"- 優先度別（馬×項目）: 馬名・血統 {tier[1]} / 産地・出走 {tier[2]} / 体高・特徴 {tier[3]}\n")
 
-    # --- 正確さ（H3・H5）
-    gt = _gt(con)
+    # --- 正確さ（H3・H5）。推定のセル（エラッタ kind=推定・[不明] の補完）は除く
+    gt = _truth(con, lk.horse_of, vols).score
     if gt:
         w("## 名寄せの代表値を行に書き戻した場合の正解データとの比較（参考）\n")
         # 巻ごと（3巻とも正解データのある主要10項目で揃えて比べる）

@@ -4,12 +4,21 @@
 
 段階（行 × 項目ごと。年齢は季ごとに変わるので他巻と照らさない）:
 - 確定   : この行の読み手A・Bが一致し、同じ馬の他の巻の一致した読みと矛盾しない。
+           食い違っても、差が濁点・半濁点／長音／ヱ・ヰ 以外なら確定とする
+           （巻ごとの印刷の違いがほとんど。crossvol.flag_kind）。
+- 他巻で補完: 採った値の [不明] を、同じ馬の他の巻の値で埋めた（crossvol.fill_unknown）。
+           人は見ない。評価では推定と同じ扱い（正解の字と合っているかは数える）。
 - 台帳   : 確定でなく、この行の読みのうち人が確かめた値の台帳にあるものがちょうど1種類。
 - 裏付け : 上のどれでもなく、この行の A・B が食い違い、他の巻の一致した読みが片方を支持。
 - 要確認 : それ以外。仮置きは血統（父馬・母馬・母ノ父母）なら B、他は A。
 
 正解データは評価にだけ使う。台帳は評価する巻を除いた巻の正解データから作る
 （その巻を人がまだ確かめていない状態での効きを測るため）。
+
+正解データとエラッタ（Truth）: 読み手が読むのは版面の字なので、評価は正解データ（原本
+どおりの翻刻）と比べる。台帳と [不明] の補完の元には、エラッタの正しい値を採る（原本の
+誤植を台帳に入れない）。エラッタの kind=推定 のセル、および正解データの [不明] を他の巻の
+正解データで埋めたセルは、版面で確かめた値ではないので評価から外す。
 """
 
 from __future__ import annotations
@@ -18,11 +27,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.entity.crossvol import UNKNOWN, fill_unknown, flag_kind
 from src.entity.ledger import Ledger, add_manual_pages, from_gt
 from src.entity.link import RowInfo
-from src.entity.textutil import kansuji_to_int
+from src.entity.textutil import kansuji_to_int, norm
 
-STAGES = ("確定", "台帳", "裏付け", "要確認")
+STAGES = ("確定", "他巻で補完", "台帳", "裏付け", "要確認")
+NO_LOOK = ("確定", "他巻で補完")     # 人が見ない段階
 B_FIRST = {"chichi_uma", "haha_uma", "haha_no_fubo"}
 NO_CROSS = {"nenrei"}           # 季ごとに変わる（他巻と照らさない）
 REPORT_FIELDS = ("uma_mei", "sanchi", "chichi_uma", "haha_uma", "haha_no_fubo")
@@ -63,7 +74,7 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
             raws = r.raws.get(f, {})
             picked = ledger.pick_raw(f, reads, raws) if ledger is not None else None
             raw = None
-            if own is not None and all(x == own for x in others):
+            if own is not None and all(x == own or not flag_kind(own, x) for x in others):
                 stage, val = "確定", own
             elif picked is not None:
                 stage, (val, raw) = "台帳", picked
@@ -75,8 +86,73 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
                 rd = ("B" if f in B_FIRST else "A") if a == b or val not in (a, b) else \
                     ("A" if val == a else "B")
                 raw = raws.get(rd, val)
+            if UNKNOWN in (raw or "") and f not in NO_CROSS:
+                filled = fill_unknown(raw, _fill_sources(r, f, members[horse_of[r.row_id]], ledger))
+                if filled is not None:
+                    stage, raw, val = "他巻で補完", filled, norm(filled, f)
             out[(r.row_id, f)] = Cell(r.vid, r.row_id, f, stage, val, a, b, raw)
     return out
+
+
+def _fill_sources(r: RowInfo, f: str, members: list[RowInfo], ledger: Ledger | None) -> list[str]:
+    """[不明] の補完の元: 同じ馬の他の行の、人が確かめた値（台帳の巻）か、A・Bが一致した値。"""
+    out = []
+    for o in members:
+        if o.row_id == r.row_id:
+            continue
+        v = ledger.cells.get((o.row_id, f)) if ledger is not None else None
+        if v is None and _agreed(o, f) is not None:
+            v = o.raws.get(f, {}).get("A")
+        if v:
+            out.append(v)
+    return out
+
+
+@dataclass
+class Truth:
+    """評価に使う正解データ。score は比べる値（原本どおり。推定のセルを除く）、led・led_raw は
+    台帳と補完の元（エラッタの正しい値・補完後）。"""
+    score: dict
+    led: dict
+    led_raw: dict
+    suitei: list            # [(row_id, 項目, 翻刻, 正しい値)] エラッタ kind=推定
+    filled: list            # [(row_id, 項目, 翻刻, 補完後)] 正解データの [不明] を他巻で補完
+    errata: dict            # validate_csv.load_errata の形（単巻の正解データ用）
+
+
+def prepare_truth(gt: dict, gt_raw: dict, horse_of: dict[str, str],
+                  errata_cell: dict | None = None, errata: dict | None = None) -> Truth:
+    """errata_cell: (row_id, 項目) → エラッタの登録。"""
+    errata_cell = errata_cell or {}
+    led_raw = dict(gt_raw)
+    suitei = []
+    for k, e in errata_cell.items():
+        if k not in gt_raw:
+            continue
+        corr = (e.get("corrected") or "").strip()
+        if corr:
+            led_raw[k] = corr
+        if e.get("kind") == "推定":
+            suitei.append((k[0], k[1], gt_raw[k], corr))
+    members: dict[str, list[str]] = defaultdict(list)
+    for rid in {k[0] for k in gt_raw}:
+        if rid in horse_of:
+            members[horse_of[rid]].append(rid)
+    filled = []
+    for (rid, f), v in sorted(gt_raw.items()):
+        if UNKNOWN not in (led_raw[(rid, f)] or "") or f in NO_CROSS or rid not in horse_of:
+            continue
+        src = [led_raw[(o, f)] for o in members[horse_of[rid]]
+               if o != rid and led_raw.get((o, f))]
+        x = fill_unknown(led_raw[(rid, f)], src)
+        if x is not None:
+            filled.append((rid, f, v, x))
+            led_raw[(rid, f)] = x
+    drop = {(r, f) for r, f, *_ in suitei + filled}
+    led = {k: (norm(v, k[1]) if (k in errata_cell or k in drop) else gt[k])
+           for k, v in led_raw.items() if k in gt}
+    return Truth({k: v for k, v in gt.items() if k not in drop}, led, led_raw,
+                 suitei, filled, errata or {})
 
 
 def stage_table(cells: dict, gt: dict) -> dict[str, Counter]:
@@ -96,10 +172,11 @@ def stage_table(cells: dict, gt: dict) -> dict[str, Counter]:
 # 人が見るセルの範囲（見たセルは正しくなるとみなす）
 SCENARIOS = (
     ("なし", lambda c: False),
-    ("馬名の印だけ", lambda c: c.stage != "確定" and c.field == "uma_mei"),
-    ("馬名・母ノ父母の印", lambda c: c.stage != "確定" and c.field in ("uma_mei", "haha_no_fubo")),
+    ("馬名の印だけ", lambda c: c.stage not in NO_LOOK and c.field == "uma_mei"),
+    ("馬名・母ノ父母の印", lambda c: c.stage not in NO_LOOK
+     and c.field in ("uma_mei", "haha_no_fubo")),
     ("要確認すべて", lambda c: c.stage == "要確認"),
-    ("印すべて", lambda c: c.stage != "確定"),
+    ("印すべて", lambda c: c.stage not in NO_LOOK),
 )
 
 
@@ -149,27 +226,28 @@ def link_check(rows: list[RowInfo], horse_of: dict[str, str], gt: dict,
     return len(pairs), bad, miss
 
 
-def ledger_for(test_vid: str, gt: dict, vids: list[str], samples: Path | None,
-               manual_vid: str | None, train: tuple[str, ...] | None = None,
-               gt_raw: dict | None = None) -> Ledger:
+def ledger_for(test_vid: str, truth: Truth, vids: list[str], samples: Path | None,
+               manual_vid: str | None, train: tuple[str, ...] | None = None) -> Ledger:
     """test_vid を評価するための台帳。train を省くと test_vid 以外のすべての巻。
     manual_vid の巻（単巻パイプラインで人が確かめた巻）が台帳に入るときは、その巻の
     正解データ全ページ（samples/pageXX_side_manual.csv）も足す。"""
     use = set(train) if train is not None else {v for v in vids if v != test_vid}
-    led = from_gt(gt, use, gt_raw)
+    led = from_gt(truth.led, use, truth.led_raw)
     if samples is not None and manual_vid in use:
-        add_manual_pages(led, sorted(samples.glob("page*_manual.csv")), manual_vid + "(全ページ)")
+        add_manual_pages(led, sorted(samples.glob("page*_manual.csv")), manual_vid + "(全ページ)",
+                         truth.errata)
     return led
 
 
-def evaluate(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, fields: list[str],
+def evaluate(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth, fields: list[str],
              vids: list[str], samples: Path | None = None,
-             manual_vid: str | None = None, gt_raw: dict | None = None) -> dict:
+             manual_vid: str | None = None) -> dict:
     """台帳なし・台帳あり（評価する巻を除く）の段階表と、人が見るセルの表。"""
+    gt = truth.score
     plain = row_stages(rows, horse_of, fields)
     with_ledger: dict = {}
     for v in vids:
-        led = ledger_for(v, gt, vids, samples, manual_vid, gt_raw=gt_raw)
+        led = ledger_for(v, truth, vids, samples, manual_vid)
         cells = row_stages(rows, horse_of, fields, led)
         with_ledger.update({k: c for k, c in cells.items() if c.vid == v})
     n_rows = len({r.row_id for r in rows if any((r.row_id, f) in gt for f in fields)})
@@ -181,17 +259,17 @@ def evaluate(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, fields: li
     }
 
 
-def learning_curve(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, fields: list[str],
-                   test_vid: str, train_sets: list[tuple[str, ...]], vids: list[str],
-                   samples: Path | None = None, manual_vid: str | None = None,
-                   gt_raw: dict | None = None) -> list:
+def learning_curve(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
+                   fields: list[str], test_vid: str, train_sets: list[tuple[str, ...]],
+                   vids: list[str], samples: Path | None = None,
+                   manual_vid: str | None = None) -> list:
     """台帳に入れる巻を変えたときの、test_vid の要確認の件数と誤り。"""
     out = []
     for train in train_sets:
-        led = ledger_for(test_vid, gt, vids, samples, manual_vid, train, gt_raw)
+        led = ledger_for(test_vid, truth, vids, samples, manual_vid, train)
         cells = {k: c for k, c in row_stages(rows, horse_of, fields, led).items()
                  if c.vid == test_vid}
-        t = stage_table(cells, gt)[test_vid]
+        t = stage_table(cells, truth.score)[test_vid]
         out.append((train, led.size(), t["要確認"], t["err"], t["n"]))
     return out
 
@@ -204,15 +282,17 @@ LABEL = {"uma_mei": "馬名", "sanchi": "産地", "chichi_uma": "父馬", "haha_
          "haha_no_fubo": "母ノ父母"}
 
 
-def report_section(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, fields: list[str],
-                   vols: dict, samples: Path | None, gt_raw: dict | None = None) -> str:
-    """報告（report.md）に載せる §13 の物差し。gt は fields に絞ったもの。"""
-    gt = {k: v for k, v in gt.items() if k[1] in fields}
+def report_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
+                   fields: list[str], vols: dict, samples: Path | None) -> str:
+    """報告（report.md）に載せる §13 の物差し。"""
+    truth = Truth({k: v for k, v in truth.score.items() if k[1] in fields},
+                  truth.led, truth.led_raw, truth.suitei, truth.filled, truth.errata)
+    gt = truth.score
     vids = [v for v in vols if any(k[0].split(":")[0] == v for k in gt)]
     if not vids:
         return ""
     manual = next((v for v in vids if vols[v].ground_truth), None)
-    r = evaluate(rows, horse_of, gt, fields, vids, samples, manual, gt_raw)
+    r = evaluate(rows, horse_of, truth, fields, vids, samples, manual)
     out: list[str] = []
     w = out.append
     w("## 計画の物差し（設計書 §13）\n")
@@ -220,8 +300,8 @@ def report_section(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, fiel
       f"（{manual} は単巻パイプラインの正解データ全ページも含む）。\n")
     for key, title in (("stages_plain", "台帳なし"), ("stages_ledger", "台帳あり")):
         w(f"{title}:\n")
-        w("| 巻 | セル | 確定（誤り） | 台帳（誤り） | 裏付け（誤り） | 要確認（誤り） | 人が見ない場合の誤り |")
-        w("|---|---|---|---|---|---|---|")
+        w("| 巻 | セル | " + " | ".join(f"{st}（誤り）" for st in STAGES) + " | 人が見ない場合の誤り |")
+        w("|---" * (3 + len(STAGES)) + "|")
         for v in vids:
             t = r[key][v]
             n = t["n"]
@@ -240,21 +320,37 @@ def report_section(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, fiel
     for test in vids:
         others = [v for v in vids if v != test]
         sets = [()] + [(o,) for o in others] + ([tuple(others)] if len(others) > 1 else [])
-        for train, size, unres, err, n in learning_curve(rows, horse_of, gt, fields, test, sets,
-                                                         vids, samples, manual, gt_raw):
+        for train, size, unres, err, n in learning_curve(rows, horse_of, truth, fields, test, sets,
+                                                         vids, samples, manual):
             w(f"| {vols[test].title} | {'・'.join(vols[t].title for t in train) or 'なし'} "
               f"| {size} | {unres} | {err}（{_p(err / n)}） |")
     w("")
-    n, bad, miss = link_check(rows, horse_of, gt, {v: vols[v].season_year for v in vols})
+    n, bad, miss = link_check(rows, horse_of, truth.led, {v: vols[v].season_year for v in vols})
     w(f"対応付け（H1）を正解データで確かめた結果: 同じ馬にまとめた行の組 {n}、"
       f"矛盾（生年が違う、または馬名も母も違う） {len(bad)}、見落とし {len(miss)}。")
     for a, b in bad[:10]:
         w(f"- 矛盾: {a} {gt.get((a, 'uma_mei'))} ／ {b} {gt.get((b, 'uma_mei'))}")
     w("")
+    fills = sorted(((k, c) for k, c in r["ledger"].items() if c.stage == "他巻で補完"),
+                   key=lambda x: x[0])
+    w(f"[不明] を他の巻で補完したセル（台帳あり）: {len(fills)}件"
+      + (f"、うち正解データと合わない {sum(c.value != gt[k] for k, c in fills if k in gt)}件"
+         if fills else "") + "。\n")
+    for k, c in fills:
+        w(f"- {k[0]} {LABEL.get(k[1], k[1])}: A「{c.a}」B「{c.b}」→「{c.raw}」"
+          f"（正解データ: {truth.led_raw.get(k, 'なし')}）")
+    if fills:
+        w("")
+    w(f"正解データのうち評価から外したセル: エラッタの推定 {len(truth.suitei)}件、"
+      f"[不明] を他の巻の正解データで補完 {len(truth.filled)}件。\n")
+    for rid, f, before, after in truth.filled:
+        w(f"- 補完: {rid} {LABEL.get(f, f)}「{before}」→「{after}」")
+    if truth.filled:
+        w("")
     return "\n".join(out)
 
 
-def export_translation(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, gt_raw: dict,
+def export_translation(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
                        fields: list[str], vols: dict, samples: Path | None, path: Path) -> None:
     """翻刻の層の出力（行 × 項目ごとの段階と値、両方の読み）。台帳はその巻を除いた巻で
     人が確かめた値から作る。"""
@@ -264,7 +360,7 @@ def export_translation(rows: list[RowInfo], horse_of: dict[str, str], gt: dict, 
     rows_by = {r.row_id: r for r in rows}
     out = []
     for v in vids:
-        led = ledger_for(v, gt, vids, samples, manual, gt_raw=gt_raw)
+        led = ledger_for(v, truth, vids, samples, manual)
         cells = row_stages(rows, horse_of, fields, led)
         out += [c for c in cells.values() if c.vid == v]
     with open(path, "w", encoding="utf-8", newline="") as f:

@@ -62,6 +62,8 @@ class Ledger:
         self.values: dict[str, set[str]] = defaultdict(set)
         self.names: dict[str, set[str]] = defaultdict(set)
         self.sources: set[str] = set()
+        # (row_id, 項目) → 人が確かめた値（元の表記。[不明] の補完の元に使う）
+        self.cells: dict[tuple[str, str], str] = {}
 
     def add(self, field: str, value_norm: str, raw: str | None = None) -> None:
         fam = FAMILY.get(field)
@@ -132,18 +134,28 @@ def from_gt(gt: dict[tuple[str, str], str], vids: set[str],
     led = Ledger()
     for (rid, f), v in gt.items():
         if rid.split(":")[0] in vids:
-            led.add(f, v, (gt_raw or {}).get((rid, f)))
+            raw = (gt_raw or {}).get((rid, f))
+            led.add(f, v, raw)
+            if raw:
+                led.cells[(rid, f)] = raw
     led.sources |= vids
     return led
 
 
-def add_manual_pages(led: Ledger, paths: list[Path], label: str) -> Ledger:
-    """単巻パイプラインの正解データ（samples/pageXX_side_manual.csv）を台帳に足す。"""
+def add_manual_pages(led: Ledger, paths: list[Path], label: str,
+                     errata: dict | None = None) -> Ledger:
+    """単巻パイプラインの正解データ（samples/pageXX_side_manual.csv）を台帳に足す。
+    errata（validate_csv.load_errata の形）があれば、正しい値の登録されたセルはそれを採る
+    （原本の誤植を台帳に入れない）。"""
     for p in paths:
+        pid = p.name.replace("_manual.csv", "")
         with open(p, encoding="utf-8-sig") as f:
             for rec in csv.DictReader(f):
                 for fld in FAMILY:
                     raw = rec.get(fld) or ""
+                    e = (errata or {}).get((pid, str(rec.get("column_index", "")), fld))
+                    if e and (e.get("corrected") or "").strip():
+                        raw = e["corrected"].strip()
                     led.add(fld, norm(raw, fld), raw)
     led.sources.add(label)
     return led

@@ -1,0 +1,90 @@
+"""
+巻をまたいだ規則（docs/pilot_3vol_design.md §13）。
+
+1. 他の巻との食い違いで印を残す差の種類（flag_kind）
+   この行の読み手A・Bが一致し、同じ馬の他の巻の一致した読みと食い違うとき、印を残すのは
+   差が「濁点・半濁点」「長音（ー／一）」「ヱ・ヰ」だけのときに限る。この3種は版面で潰れ
+   やすく、読み手2人がそろって同じ側に読み違えることがある（実測: 3巻で A=B なのに
+   誤りだった8件はすべてこの3種）。それ以外の差（別の字・注記の有無など）は、巻ごとに
+   原本の印刷が違う場合がほとんどで、A=B の読みをそのまま採る。
+
+2. [不明] を他の巻で補完する（fill_unknown）
+   採った値に「[不明]」があり、同じ馬の他の巻の値でその箇所だけが埋まるときに限り補う。
+   条件（ユーザーと合意 2026-12-07）:
+   - 補う元は、人が確かめた値（正解データ。エラッタの正しい値があればそれ）か、その巻の
+     読み手A・Bが一致した値。元が複数あるときは、補った結果がすべて一致すること。
+   - [不明] の外に字があること（まるごと [不明] のセルは補わない）。
+   - 照合で無視するのは旧字体と「／」の位置だけ。[不明] の外の字が1字でも違えば補わない
+     （[不明] のついでに長音・種類などの違いを持ち込まないため）。
+   補った値は版面で確かめた値ではないので、評価では推定（エラッタの kind=推定）と同じ扱い。
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from functools import lru_cache
+
+UNKNOWN = "[不明]"
+_ANCHOR_DROP = set("／、 　")
+
+
+@lru_cache(maxsize=None)
+def _fold_map() -> dict[str, str]:
+    from tools import validate_csv as vcsv
+    m = (vcsv.load_rules().get("normalize") or {}).get("fold_variants") or {}
+    return {k: v for k, v in m.items() if len(k) == 1 and len(v) == 1}
+
+
+def _fold(s: str) -> str:
+    m = _fold_map()
+    return "".join(m.get(c, c) for c in s)
+
+
+def _plain(s: str) -> str:
+    """「／」と空白を除き NFC にする（旧字体は畳まない）。"""
+    return "".join(c for c in unicodedata.normalize("NFC", s) if c not in "／/ 　\t")
+
+
+def _strip_daku(s: str) -> str:
+    return unicodedata.normalize(
+        "NFC", "".join(c for c in unicodedata.normalize("NFD", s) if c not in "゙゚"))
+
+
+def _loose(s: str) -> str:
+    s = _strip_daku(s).replace("ヱ", "エ").replace("ヰ", "イ")
+    return re.sub("[ー一]", "", s)
+
+
+def flag_kind(a: str, b: str) -> bool:
+    """比較用の値 a・b の差が、濁点・半濁点／長音（ー・一）／ヱ・ヰ の組み合わせだけなら True。"""
+    return a != b and _loose(a) == _loose(b)
+
+
+def fill_unknown(target: str, sources: list[str]) -> str | None:
+    """target の [不明] を sources で補った値。条件を満たさなければ None。"""
+    if not target or UNKNOWN not in target or not sources:
+        return None
+    parts = target.split(UNKNOWN)
+    if not any(c not in _ANCHOR_DROP for p in parts for c in p):
+        return None
+    pat = "(.+?)".join(re.escape(_fold(_plain(p))) for p in parts)
+    rx_lazy, rx_greedy = re.compile(pat), re.compile(pat.replace("(.+?)", "(.+)"))
+    fills: set[tuple[str, ...]] = set()
+    for src in sources:
+        if not src or UNKNOWN in src:
+            return None
+        plain = _plain(src)
+        key = _fold(plain)
+        m1, m2 = rx_lazy.fullmatch(key), rx_greedy.fullmatch(key)
+        if not m1 or not m2 or m1.span(0) != m2.span(0) or \
+                [m1.span(i) for i in range(1, len(parts))] != [m2.span(i) for i in range(1, len(parts))]:
+            return None             # 合わない、または埋め方が一通りに決まらない
+        fills.add(tuple(plain[slice(*m1.span(i))] for i in range(1, len(parts))))
+    if len({tuple(_fold(x) for x in f) for f in fills}) != 1:
+        return None
+    fill = sorted(fills)[0]
+    out = parts[0]
+    for i, p in enumerate(parts[1:]):
+        out += fill[i] + p
+    return out

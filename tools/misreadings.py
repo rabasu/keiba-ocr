@@ -22,6 +22,9 @@ misreadings.py
       旧字体fold）。[不明] を含むセルは長さがずれて自然に除外される（判読不能の
       箇所を誤読として数えない）。挿入・削除（長さ違い）は字形誤読ではないので
       採らない＝置換（同長1字差）だけを集める。
+    - エラッタで kind=推定（版面が潰れて判読不能・他資料から推定）のセルは除く。
+      正解データの値は推定で、版面の字を確かめた値ではないので、OCRとの差は
+      観測された誤読ではない（例: 濁点・半濁点が潰れたプ／ブ）。
 """
 
 import sys
@@ -48,6 +51,7 @@ def collect_observed(
     output_dir = output_dir or OUTPUT_DIR
     samples_dir = samples_dir or SAMPLES_DIR
     pairs: Counter = Counter()
+    suitei = {k for k, e in vcsv.load_errata().items() if e.get("kind") == "推定"}
     for manual_path in sorted(samples_dir.glob("page*_manual.csv")):
         page_id = manual_path.name.replace("_manual.csv", "")
         ocr_path = output_dir / f"{page_id}.csv"
@@ -61,6 +65,8 @@ def collect_observed(
                 continue
             for field, mval in mrow.items():
                 if field in ("column_index", "error"):
+                    continue
+                if (page_id, str(mrow.get("column_index", "")), field) in suitei:
                     continue
                 o = vcsv.normalize_for_match(orow.get(field, ""), rules)
                 m = vcsv.normalize_for_match(mval, rules)
