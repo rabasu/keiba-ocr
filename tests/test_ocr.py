@@ -202,3 +202,11 @@ def test_cell_system_prompt_stays_cacheable():
         f"（2,048トークン ≒ 2,448文字）に近づいています。"
         f"下限 {CELL_SYSTEM_MIN_CHARS} 文字を下回りました。"
     )
+
+
+def test_cell_system_prompt_keeps_old_kana():
+    """読み手Aは ヱ→エ・ヅ→ツ・ヂ→チ と現代の仮名遣いに直す癖がある（3巻実証で ヱ 0/22・
+    ヅ 8/30・ヂ 33/46。docs/pilot_3vol_design.md）。指示文から消えていないことを確認する。"""
+    p = build_cell_system_prompt()
+    for s in ("ヱ・ヰ・ヅ・ヂ", "スクヱーア", "イヅ", "点が見えれば付け"):
+        assert s in p
