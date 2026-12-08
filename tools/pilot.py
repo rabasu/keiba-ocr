@@ -9,6 +9,7 @@ pilot.py — 3巻実証（docs/pilot_3vol_design.md）の実行CLI。
   python -m tools.pilot read-a --vol s07s --page 122_right --force   # 1ページだけ読み直す
   python -m tools.pilot read-a --fields haha_no_fubo --tag fubo_up3 --upscale 3   # 欄を絞った条件実験
   python -m tools.pilot eval-a --tags fubo_up3       # 条件実験の出力を正解と比べる（基準 A_fubo_base）
+  python -m tools.pilot fubo-exp                     # 母ノ父母の条件実験の全条件を同時に投入→比較
   python -m tools.pilot run                   # 取り込み→対応付け→確定判定→評価・報告
   python -m tools.pilot report                # 報告だけ再表示
 
@@ -245,6 +246,48 @@ def cmd_read_a(args) -> None:
             encoding="utf-8")
 
 
+# 母ノ父母の条件実験（docs/pilot_3vol_design.md「段階2: 読み手Aの母ノ父母の条件実験」）
+FUBO_EXP = {
+    "fubo_base": [],
+    "fubo_base2": [],
+    "fubo_up3": ["--upscale", "3"],
+    "fubo_hi": ["--effort", "high"],
+    "fubo_fable": ["--model", "claude-fable-5-2"],
+}
+
+
+def cmd_fubo_exp(args) -> None:
+    """母ノ父母の条件実験の全条件を、別々のプロセスで同時に投入して待つ。
+
+    条件ごとに読み手Aの設定（モデル・拡大率）をモジュールの変数で差し替えるので、
+    1つのプロセスの中では並べられない。バッチの完了待ちが条件ごとに数分〜1時間かかるので、
+    同時に投入して待ち時間を重ねる。ログは output/pilot/logs/<条件>.log。"""
+    import subprocess
+    names = [x.strip() for x in args.only.split(",")] if args.only else list(FUBO_EXP)
+    logs = OUT / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    procs = {}
+    for name in names:
+        cmd = [sys.executable, "-m", "tools.pilot", "read-a", "--fields", "haha_no_fubo",
+               "--tag", name] + FUBO_EXP[name] + (["--force"] if args.force else [])
+        f = open(logs / f"{name}.log", "w", encoding="utf-8")
+        procs[name] = (subprocess.Popen(cmd, cwd=REPO, stdout=f, stderr=subprocess.STDOUT), f)
+        print(f"[fubo-exp] 投入: {name}（ログ {logs / (name + '.log')}）", flush=True)
+    failed = []
+    for name, (pr, f) in procs.items():
+        code = pr.wait()
+        f.close()
+        print(f"[fubo-exp] {'完了' if code == 0 else '失敗'}: {name}", flush=True)
+        if code:
+            failed.append(name)
+    if failed:
+        sys.exit(f"[fubo-exp] 失敗した条件: {', '.join(failed)}（ログを見てください）")
+    others = [n for n in names if n != "fubo_base"]
+    if "fubo_base" in names and others and (OUT / "A_fubo_base").exists():
+        args.tags, args.fields, args.base = ",".join(others), "haha_no_fubo", "A_fubo_base"
+        cmd_eval_a(args)
+
+
 def _merge_into_base(base_path: Path, new_rows: list[dict]) -> list[dict]:
     """本番の読み手Aの行に、読み直した欄だけを上書きする（列番号で突き合わせ）。"""
     with open(base_path, encoding="utf-8-sig") as f:
@@ -371,6 +414,9 @@ def main() -> None:
                             help="思考の深さ（既定 low＝本番と同じ）")
             sp.add_argument("--upscale", type=int,
                             help="セル画像の拡大率（既定は src/ocr.py の CELL_UPSCALE=2）")
+    fx = sub.add_parser("fubo-exp", help="母ノ父母の条件実験の全条件を同時に投入して待つ")
+    fx.add_argument("--only", help="一部の条件だけ（例: fubo_up3,fubo_hi）")
+    fx.add_argument("--force", action="store_true", help="既存の出力も読み直す")
     ep_ = sub.add_parser("eval-a")
     ep_.add_argument("--tags", required=True, help="比べる条件（例: fubo_base,fubo_up3）")
     ep_.add_argument("--fields", default="haha_no_fubo")
@@ -382,7 +428,7 @@ def main() -> None:
     sub.add_parser("report")
     args = p.parse_args()
     {"fetch": cmd_fetch, "layout": cmd_layout, "read-b": cmd_read_b, "read-a": cmd_read_a,
-     "eval-a": cmd_eval_a, "run": cmd_run, "report": cmd_report}[args.cmd](args)
+     "eval-a": cmd_eval_a, "fubo-exp": cmd_fubo_exp, "run": cmd_run, "report": cmd_report}[args.cmd](args)
 
 
 if __name__ == "__main__":
