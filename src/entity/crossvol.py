@@ -8,7 +8,14 @@
    誤りだった8件はすべてこの3種）。それ以外の差（別の字・注記の有無など）は、巻ごとに
    原本の印刷が違う場合がほとんどで、A=B の読みをそのまま採る。
 
-2. [不明] を他の巻で補完する（fill_unknown）
+2. 読み手の癖で読みを選ぶ（prefer_b_marks）
+   A・B の差が「A に印が無く B にだけ濁点がある」「A がエ・B がヱ」「A がイかキ・B がヰ」だけなら
+   B を採る（同じ画像の2つの読みのどちらかを選ぶだけ。CLAUDE.md §3.4）。実測（3巻の正解データ）:
+   A は濁点を落とし（ヅ→ツ 22・ヂ→チ 12 など）、ヱをすべてエにする（22/22。現代の仮名遣いへの
+   直しとみられる）。B は無い濁点・ヱ・ヰを付けたことが無い。この形の食い違いでは B が 57/57 正しかった。
+   逆向き（A にだけ濁点がある・半濁点と濁点の取り違え）はどちらとも言えないので選ばない。
+
+3. [不明] を他の巻で補完する（fill_unknown）
    採った値に「[不明]」があり、同じ馬の他の巻の値でその箇所だけが埋まるときに限り補う。
    条件（ユーザーと合意 2026-12-07）:
    - 補う元は、人が確かめた値（正解データ。エラッタの正しい値があればそれ）か、その巻の
@@ -59,6 +66,29 @@ def _loose(s: str) -> str:
 def flag_kind(a: str, b: str) -> bool:
     """比較用の値 a・b の差が、濁点・半濁点／長音（ー・一）／ヱ・ヰ の組み合わせだけなら True。"""
     return a != b and _loose(a) == _loose(b)
+
+
+_B_ONLY = {("エ", "ヱ"), ("イ", "ヰ"), ("キ", "ヰ")}
+
+
+def _mark(ch: str) -> tuple[str, str]:
+    d = unicodedata.normalize("NFD", ch)
+    base = unicodedata.normalize("NFC", d.replace("\u3099", "").replace("\u309a", ""))
+    return base, ("゛" if "\u3099" in d else "゜" if "\u309a" in d else "")
+
+
+def prefer_b_marks(a: str, b: str) -> bool:
+    """比較用の値 a（読み手A）・b（読み手B）の差が、B にだけ濁点・ヱ・ヰがある形だけなら True。"""
+    if a == b or len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if x == y:
+            continue
+        (xb, xm), (yb, ym) = _mark(x), _mark(y)
+        if (x, y) in _B_ONLY or (xb == yb and xm == "" and ym == "゛"):
+            continue
+        return False
+    return True
 
 
 def fill_unknown(target: str, sources: list[str]) -> str | None:

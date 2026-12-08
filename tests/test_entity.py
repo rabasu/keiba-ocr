@@ -399,7 +399,7 @@ def test_row_stages_cross_volume_and_age():
     from src.entity import evaluate as ev
     a = RowInfo("v1:1:right:0", "v1", 1931, 2)
     b = RowInfo("v2:1:right:0", "v2", 1932, 1)
-    a.reads = {"uma_mei": {"A": "イツ", "B": "イヅ"}, "nenrei": {"A": "三", "B": "三"}}
+    a.reads = {"uma_mei": {"A": "イブ", "B": "イヅ"}, "nenrei": {"A": "三", "B": "三"}}
     b.reads = {"uma_mei": {"A": "イヅ", "B": "イヅ"}, "nenrei": {"A": "四", "B": "四"}}
     cells = ev.row_stages([a, b], {a.row_id: "h", b.row_id: "h"}, ["uma_mei", "nenrei"])
     assert (cells[(a.row_id, "uma_mei")].stage, cells[(a.row_id, "uma_mei")].value) == ("裏付け", "イヅ")
@@ -507,3 +507,34 @@ def test_prepare_truth_uses_errata_and_drops_estimates():
     t = ev.prepare_truth(gt, gt_raw, {r1: "h", r2: "h"}, errata)
     assert t.score[(r1, "haha_uma")] == gt[(r1, "haha_uma")]       # 評価は原本どおりの値
     assert t.led_raw[(r1, "haha_uma")] == "濠洋、ブルダイン"        # 台帳は正しい値
+
+
+def test_prefer_b_marks():
+    from src.entity.crossvol import prefer_b_marks
+    assert prefer_b_marks("イツ", "イヅ")                         # A が濁点を落とした
+    assert prefer_b_marks("スクエーア", "スクヱーア")
+    assert prefer_b_marks("トリキ", "トリヰ")
+    assert prefer_b_marks("イチチク", "イチヂク")
+    assert not prefer_b_marks("イダテン", "イタテン")           # A にだけ濁点（どちらとも言えない）
+    assert not prefer_b_marks("パーナム", "バーナム")           # 半濁点と濁点の取り違え
+    assert not prefer_b_marks("イツ", "イヅミ")                 # 長さが違う
+    assert not prefer_b_marks("イツカ", "イヅキ")               # 1つでも他の差があれば選ばない
+    assert prefer_b_marks("イツカ", "イヅカ")
+
+
+def test_row_stages_reader_quirk_and_ledger_fragile_flag():
+    from src.entity import evaluate as ev
+    from src.entity.ledger import Ledger
+    a = RowInfo("v1:1:right:0", "v1", 1931, 2)
+    a.reads = {"uma_mei": {"A": "イツ", "B": "イヅ"}}
+    a.raws = {"uma_mei": {"A": "イツ", "B": "イヅ"}}
+    c = ev.row_stages([a], {a.row_id: "h"}, ["uma_mei"])[(a.row_id, "uma_mei")]
+    assert (c.stage, c.raw) == ("読み手の癖", "イヅ")
+    # A・B がそろって濁点を落としても、台帳の値と濁点だけ違えば要確認
+    b = RowInfo("v2:1:right:0", "v2", 1932, 1)
+    b.reads = {"uma_mei": {"A": "イマツ", "B": "イマツ"}}
+    led = Ledger()
+    led.add("uma_mei", "イマヅ")
+    assert ev.row_stages([b], {b.row_id: "h"}, ["uma_mei"], led)[(b.row_id, "uma_mei")].stage == "要確認"
+    led.add("uma_mei", "イマツ")      # 台帳にあれば印は付けない
+    assert ev.row_stages([b], {b.row_id: "h"}, ["uma_mei"], led)[(b.row_id, "uma_mei")].stage == "確定"

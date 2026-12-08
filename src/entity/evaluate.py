@@ -6,6 +6,10 @@
 - 確定   : この行の読み手A・Bが一致し、同じ馬の他の巻の一致した読みと矛盾しない。
            食い違っても、差が濁点・半濁点／長音／ヱ・ヰ 以外なら確定とする
            （巻ごとの印刷の違いがほとんど。crossvol.flag_kind）。
+           A・B が一致して他の巻とも矛盾しなくても、値が台帳に無く、台帳の値と濁点・半濁点／長音／
+           ヱ・ヰだけが違うなら要確認にする（Ledger.near_fragile。両読み手がそろって濁点を落とす）。
+- 読み手の癖: A・B の差が「B にだけ濁点・ヱ・ヰがある」形だけなら B を採る（crossvol.prefer_b_marks）。
+           人は見ない。
 - 他巻で補完: 採った値の [不明] を、同じ馬の他の巻の値で埋めた（crossvol.fill_unknown）。
            人は見ない。評価では推定と同じ扱い（正解の字と合っているかは数える）。
 - 台帳   : 確定でなく、この行の読みのうち人が確かめた値の台帳にあるものがちょうど1種類。
@@ -27,13 +31,13 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.entity.crossvol import UNKNOWN, fill_unknown, flag_kind
+from src.entity.crossvol import UNKNOWN, fill_unknown, flag_kind, prefer_b_marks
 from src.entity.ledger import Ledger, add_manual_pages, from_gt
 from src.entity.link import RowInfo
 from src.entity.textutil import kansuji_to_int, norm
 
-STAGES = ("確定", "他巻で補完", "台帳", "裏付け", "要確認")
-NO_LOOK = ("確定", "他巻で補完")     # 人が見ない段階
+STAGES = ("確定", "読み手の癖", "他巻で補完", "台帳", "裏付け", "要確認")
+NO_LOOK = ("確定", "読み手の癖", "他巻で補完")     # 人が見ない段階
 B_FIRST = {"chichi_uma", "haha_uma", "haha_no_fubo"}
 NO_CROSS = {"nenrei"}           # 季ごとに変わる（他巻と照らさない）
 REPORT_FIELDS = ("uma_mei", "sanchi", "chichi_uma", "haha_uma", "haha_no_fubo")
@@ -78,6 +82,8 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
                 stage, val = "確定", own
             elif picked is not None:
                 stage, (val, raw) = "台帳", picked
+            elif own is None and a and b and prefer_b_marks(a, b):
+                stage, val = "読み手の癖", b
             elif own is None and others and len(set(others)) == 1 and others[0] in reads.values():
                 stage, val = "裏付け", others[0]
             else:
@@ -86,6 +92,9 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
                 rd = ("B" if f in B_FIRST else "A") if a == b or val not in (a, b) else \
                     ("A" if val == a else "B")
                 raw = raws.get(rd, val)
+            if stage == "確定" and ledger is not None and f not in NO_CROSS and \
+                    ledger.near_fragile(f, val, raw):
+                stage = "要確認"
             if UNKNOWN in (raw or "") and f not in NO_CROSS:
                 filled = fill_unknown(raw, _fill_sources(r, f, members[horse_of[r.row_id]], ledger))
                 if filled is not None:

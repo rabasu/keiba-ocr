@@ -124,6 +124,39 @@ class Ledger:
         raw = "／".join(parts)
         return norm(raw, field), raw
 
+    def near_fragile(self, field: str, value_norm: str, raw: str = "") -> bool:
+        """値が台帳に無く、台帳の値（血統欄は名前ごと）と濁点・半濁点／長音／ヱ・ヰだけが違うなら True。
+        A・B がそろって濁点を落とすセルを拾う（設計書 §13 段階1の追補）。"""
+        from src.entity.crossvol import _loose
+        fam = FAMILY.get(field)
+        if not fam:
+            return False
+        idx = self._loose_index()
+        if value_norm and value_norm not in self.values[fam] and \
+                idx.get(("v", fam, _loose(value_norm)), set()) - {value_norm}:
+            return True
+        if field in BLOOD and raw:
+            for i, (_, name, _) in enumerate(entries(raw, field)):
+                nf = name_family(field, i)
+                if name and name not in self.names[nf] and \
+                        idx.get(("n", nf, _loose(name)), set()) - {name}:
+                    return True
+        return False
+
+    def _loose_index(self) -> dict:
+        from src.entity.crossvol import _loose
+        key = (sum(len(v) for v in self.values.values()), sum(len(v) for v in self.names.values()))
+        if getattr(self, "_idx_key", None) != key:
+            idx: dict = defaultdict(set)
+            for fam, vals in self.values.items():
+                for v in vals:
+                    idx[("v", fam, _loose(v))].add(v)
+            for fam, vals in self.names.items():
+                for v in vals:
+                    idx[("n", fam, _loose(v))].add(v)
+            self._idx, self._idx_key = idx, key
+        return self._idx
+
     def size(self) -> int:
         return sum(len(v) for v in self.values.values())
 
