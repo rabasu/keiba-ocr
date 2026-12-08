@@ -21,7 +21,8 @@ from contextlib import contextmanager
 import numpy as np
 
 from src import ocr, prompts, segment
-from src.volumes import Volume, cell_layout, expand_cells, segment_volume_page
+from src.volumes import (SPLITTERS, Volume, cell_layout, expand_cells,
+                         segment_volume_page)
 
 # 巻の欄構成にある新しい欄（fields.yaml に無いもの）のラベルと注記
 EXTRA_FIELD_DEFS = {
@@ -47,11 +48,15 @@ PRICES = {
     "claude-sonnet-5-5": (2.0, 10.0),
     "claude-haiku-5-5": (0.10, 0.50),
     "claude-opus-4-8": (5.0, 25.0),
+    "claude-fable-5-2": (8.0, 40.0),
 }
 
 
-def volume_field_schema(vol: Volume) -> list[dict]:
-    """巻の欄構成に合わせた、prompts.load_field_schema 互換の欄定義。"""
+def volume_field_schema(vol: Volume, only_fields: set[str] | None = None) -> list[dict]:
+    """巻の欄構成に合わせた、prompts.load_field_schema 互換の欄定義。
+
+    only_fields: 指定すると、それ以外の欄を exclude にする（送らない・読ませない）。
+    条件を変えた読み直しの実験で、1つの欄だけを読むときに使う。"""
     base = {f["key"]: f for f in _load_base()}
     out = []
     for cell in cell_layout(vol):
@@ -63,7 +68,7 @@ def volume_field_schema(vol: Volume) -> list[dict]:
         d.setdefault("label", key)
         d["max_lines"] = cell["max_lines"]
         d["whole_cell"] = cell["whole_cell"]
-        d["exclude"] = False
+        d["exclude"] = bool(only_fields) and key not in only_fields
         out.append(d)
     return out
 
@@ -75,26 +80,33 @@ def _load_base() -> list[dict]:
 
 
 @contextmanager
-def volume_schema(vol: Volume, model: str):
-    """実行中だけ欄定義とモデルを巻用に差し替える。"""
-    saved = (prompts.load_field_schema, ocr.MODEL, ocr._EXTRA_KW, ocr.MULTI_MAX_TOKENS)
-    schema = volume_field_schema(vol)
+def volume_schema(vol: Volume, model: str, only_fields: set[str] | None = None,
+                  effort: str = "low", upscale: int | None = None):
+    """実行中だけ欄定義・モデル・effort・拡大率を巻用（実験条件）に差し替える。"""
+    saved = (prompts.load_field_schema, ocr.MODEL, ocr._EXTRA_KW, ocr.MULTI_MAX_TOKENS,
+             ocr.CELL_UPSCALE)
+    schema = volume_field_schema(vol, only_fields)
     prompts.load_field_schema = lambda: schema
     ocr.MODEL = model
     # claude-opus-5-5 は thinking を無効にできない（{"type": "disabled"} は 400）。
     # 思考は省略（＝adaptive）し、effort を low にして思考を最小にする。思考トークンも
     # max_tokens に含まれるので、出力上限を広げる（応答本文はテキストブロックだけを読む）。
-    ocr._EXTRA_KW = {"output_config": {"effort": "low"}}
-    ocr.MULTI_MAX_TOKENS = 16000
+    # effort を上げると思考が長くなるので、さらに広げる。
+    ocr._EXTRA_KW = {"output_config": {"effort": effort}}
+    ocr.MULTI_MAX_TOKENS = 16000 if effort == "low" else 32000
+    if upscale:
+        ocr.CELL_UPSCALE = upscale
     try:
         yield
     finally:
         (prompts.load_field_schema, ocr.MODEL, ocr._EXTRA_KW,
-         ocr.MULTI_MAX_TOKENS) = saved
+         ocr.MULTI_MAX_TOKENS, ocr.CELL_UPSCALE) = saved
 
 
-def page_cell_lines(page_bgr: np.ndarray, vol: Volume) -> list[list[list[np.ndarray]]]:
-    """1ページを、読み手Bと同じ切り出しで「列→欄→行画像」に分ける。"""
+def page_cell_lines(page_bgr: np.ndarray, vol: Volume,
+                    only_fields: set[str] | None = None) -> list[list[list[np.ndarray]]]:
+    """1ページを、読み手Bと同じ切り出しで「列→欄→行画像」に分ける。
+    only_fields を指定すると、それ以外の欄は行画像を空にする（送らない）。"""
     layout = cell_layout(vol)
     n = len(layout)
     cols, grid = segment_volume_page(page_bgr, vol)
@@ -102,6 +114,9 @@ def page_cell_lines(page_bgr: np.ndarray, vol: Volume) -> list[list[list[np.ndar
     for ci, col in enumerate(cols):
         cell_lines = []
         for c, cell in zip(segment.crop_cells(col, grid[ci]), layout):
+            if only_fields and (cell["split"] or cell["keys"][0]) not in only_fields:
+                cell_lines.append([])
+                continue
             lines = segment.split_cell_lines(c, max_lines=cell["max_lines"])
             if cell["whole_cell"]:
                 cell_lines.append([c] if lines else [])
@@ -113,11 +128,14 @@ def page_cell_lines(page_bgr: np.ndarray, vol: Volume) -> list[list[list[np.ndar
 
 def read_pages_claude(
     pages: list[tuple[str, np.ndarray]], vol: Volume, model: str = "claude-opus-5-5",
-    log=print,
+    log=print, only_fields: set[str] | None = None, effort: str = "low",
+    upscale: int | None = None,
 ) -> tuple[dict[str, list[dict]], float]:
     """複数ページをまとめて1回のバッチで読む。
 
     pages: [(page_key, ページ画像)]。戻り値: ({page_key: 列ごとの行dict}, 推定費用USD)。
+    only_fields / effort / upscale は条件を変えた読み直しの実験用（既定は本番と同じ）。
+    only_fields を指定したときは、行dictにはその欄だけが入る。
     """
     import anthropic
 
@@ -127,11 +145,14 @@ def read_pages_claude(
     layout = cell_layout(vol)
     columns: list[tuple[str, list]] = []
     for key, img in pages:
-        for ci, cl in enumerate(page_cell_lines(img, vol)):
+        for ci, cl in enumerate(page_cell_lines(img, vol, only_fields)):
             columns.append((f"{key}#{ci}", cl))
     client = anthropic.Anthropic()
-    with volume_schema(vol, model):
-        res = ocr.transcribe_columns_batch(client, columns, log=log)
+    # 1欄だけ読むと1列=画像1〜数枚になり、本番の上限（90枚）では数十列が1リクエストに
+    # 詰まる。本番（約5列/リクエスト）から離れすぎないよう、列数で15に抑える。
+    kw = {"max_images_per_request": 15} if only_fields else {}
+    with volume_schema(vol, model, only_fields, effort, upscale):
+        res = ocr.transcribe_columns_batch(client, columns, log=log, **kw)
     p_in, p_out = PRICES.get(model, (5.0, 25.0))
     cost = 0.0
     out: dict[str, list[dict]] = {key: [] for key, _ in pages}
@@ -144,7 +165,15 @@ def read_pages_claude(
             k = cell["split"] or cell["keys"][0]
             values.append(r.data.get(k, "") if not r.error else "")
         row = {"column_index": int(ci)}
-        row.update(expand_cells(layout, values))
+        cells = expand_cells(layout, values)
+        if only_fields:
+            keep = set()
+            for cell in layout:
+                k = cell["split"] or cell["keys"][0]
+                if k in only_fields:
+                    keep |= set(SPLITTERS[k]("")) if cell["split"] else {k}
+            cells = {k: v for k, v in cells.items() if k in keep}
+        row.update(cells)
         row["error"] = r.error or ("; ".join(r.warnings) if r.warnings else "")
         out[key].append(row)
     return out, cost

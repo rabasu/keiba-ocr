@@ -7,6 +7,8 @@ pilot.py — 3巻実証（docs/pilot_3vol_design.md）の実行CLI。
   python -m tools.pilot read-b --repost       # 読み直さず後処理だけ掛け直す
   python -m tools.pilot read-a [--vol s07s]   # 読み手A（Claude）で読む → output/pilot/A/（要 APIキー）
   python -m tools.pilot read-a --vol s07s --page 122_right --force   # 1ページだけ読み直す
+  python -m tools.pilot read-a --fields haha_no_fubo --tag fubo_up3 --upscale 3   # 欄を絞った条件実験
+  python -m tools.pilot eval-a --tags fubo_up3       # 条件実験の出力を正解と比べる（基準 A_fubo_base）
   python -m tools.pilot run                   # 取り込み→対応付け→確定判定→評価・報告
   python -m tools.pilot report                # 報告だけ再表示
 
@@ -201,31 +203,136 @@ def _repost_b(args) -> None:
 
 
 def cmd_read_a(args) -> None:
-    """巻ごとに、未読のページをまとめて1回のバッチで読む（Batch API・半額）。"""
+    """巻ごとに、未読のページをまとめて1回のバッチで読む（Batch API・半額）。
+
+    --fields を付けると、その欄だけを読み直し、残りの欄は本番の読み手A（output/pilot/A）の
+    値をそのまま写して output/pilot/A_<tag>/ に書く（条件を変えた読み直しの実験用。
+    tools/pilot.py eval-a で比べ、run --a A_<tag> で段階表まで見られる）。"""
     from src.reader_claude import read_pages_claude
+    only = {x.strip() for x in (args.fields or "").split(",") if x.strip()} or None
+    if only and not args.tag:
+        sys.exit("--fields を使うときは --tag も付けてください（本番の A を上書きしないため）。")
+    reader = f"A_{args.tag}" if args.tag else "A"
     total = 0.0
     for vol in _select(args.vol):
-        only = {x.strip() for x in (args.page or "").split(",") if x.strip()}
+        pages_only = {x.strip() for x in (args.page or "").split(",") if x.strip()}
         todo = [(k, s) for k, s in vol.pages()
-                if (not only or f"{k}_{s}" in only)
-                and (args.force or not page_csv("A", vol, k, s).exists())]
+                if (not pages_only or f"{k}_{s}" in pages_only)
+                and (args.force or not page_csv(reader, vol, k, s).exists())]
+        if only:
+            todo = [(k, s) for k, s in todo if page_csv("A", vol, k, s).exists()]
         if not todo:
             continue
-        print(f"[A] {vol.vid}: {len(todo)}ページをバッチ投入（完了まで数分〜1時間）", flush=True)
+        print(f"[{reader}] {vol.vid}: {len(todo)}ページをバッチ投入（完了まで数分〜1時間）",
+              flush=True)
         pages = [(f"{k}_{s}", _load_page(vol, k, s)) for k, s in todo]
-        rows_by_key, cost = read_pages_claude(pages, vol, model=args.model)
+        rows_by_key, cost = read_pages_claude(
+            pages, vol, model=args.model, only_fields=only, effort=args.effort,
+            upscale=args.upscale)
         for (k, s) in todo:
-            write_rows(page_csv("A", vol, k, s), rows_by_key[f"{k}_{s}"])
+            rows = rows_by_key[f"{k}_{s}"]
+            if only:
+                rows = _merge_into_base(page_csv("A", vol, k, s), rows)
+            write_rows(page_csv(reader, vol, k, s), rows)
         total += cost
-        print(f"[A] {vol.vid}: 完了 推定 ${cost:.2f}", flush=True)
-    print(f"[A] 合計 推定 ${total:.2f}")
+        print(f"[{reader}] {vol.vid}: 完了 推定 ${cost:.2f}", flush=True)
+    print(f"[{reader}] 合計 推定 ${total:.2f}")
+    if args.tag:
+        (OUT / reader).mkdir(parents=True, exist_ok=True)
+        (OUT / reader / "_condition.txt").write_text(
+            f"model={args.model} effort={args.effort} upscale={args.upscale or 'default'} "
+            f"fields={','.join(sorted(only)) if only else 'all'} cost_usd={total:.4f}\n",
+            encoding="utf-8")
+
+
+def _merge_into_base(base_path: Path, new_rows: list[dict]) -> list[dict]:
+    """本番の読み手Aの行に、読み直した欄だけを上書きする（列番号で突き合わせ）。"""
+    with open(base_path, encoding="utf-8-sig") as f:
+        base = {int(r["column_index"]): r for r in csv.DictReader(f)}
+    out = []
+    for r in new_rows:
+        b = dict(base.get(int(r["column_index"]), {"column_index": r["column_index"]}))
+        b.update({k: v for k, v in r.items() if k != "error"})
+        if r.get("error"):
+            b["error"] = r["error"]
+        out.append(b)
+    return out
+
+
+def cmd_eval_a(args) -> None:
+    """読み手Aの条件違いの出力（A_<tag>）を、正解データに対する欄ごとの正解率で比べる。
+
+    比べ方は「同じセルで、基準が誤り・条件が正しい」件数と、その逆の件数（対にした比較）。
+    実行ごとのゆらぎ（CLAUDE.md §3.9）があるので、正解率の差だけでなく、この勝ち負けの
+    偏りを見る（符号検定の p 値を付ける）。"""
+    import math
+    import tempfile
+    from collections import Counter
+
+    from src.entity import db as dbm
+    from src.entity import pipeline as ep
+    from src.entity.link import link_rows
+    from src.entity.textutil import norm
+
+    vols = load_volumes()
+    fields = [x.strip() for x in args.fields.split(",")]
+    tags = [x.strip() for x in args.tags.split(",")]
+    dirs = [args.base] + [t if t.startswith("A") else f"A_{t}" for t in tags]
+    con = dbm.connect(Path(tempfile.mkdtemp()) / "eval.sqlite")
+    dbm.reset_derived(con)
+    rows = ep.ingest(con, OUT, vols, SAMPLES, {"A": args.base})
+    truth = ep._truth(con, link_rows(rows).horse_of, vols).score
+
+    def read(d):
+        vals = {}
+        for vol in vols.values():
+            for k, s in vol.pages():
+                p = page_csv(d, vol, k, s)
+                if not p.exists():
+                    continue
+                with open(p, encoding="utf-8-sig") as f:
+                    for r in csv.DictReader(f):
+                        rid = f"{vol.vid}:{k}:{s}:{int(r['column_index'])}"
+                        for fl in fields:
+                            vals[(rid, fl)] = r.get(fl, "") or ""
+        return vals
+
+    got = {d: read(d) for d in dirs}
+    keys = [k for k in truth if k[1] in fields
+            and all(k in got[d] for d in dirs)]
+    print(f"比べるセル: {len(keys)}（{', '.join(fields)}。全条件の出力と正解がそろうもの）")
+    ok = {d: {k: norm(got[d][k], k[1]) == truth[k] for k in keys} for d in dirs}
+    vids = sorted({k[0].split(":")[0] for k in keys})
+    head = "| 条件 | " + " | ".join(vids) + " | 計 | 基準より 勝ち/負け | p |"
+    print(head)
+    print("|" + "---|" * (len(vids) + 4))
+    for d in dirs:
+        cnt = Counter()
+        for k in keys:
+            v = k[0].split(":")[0]
+            cnt[v, "n"] += 1
+            cnt[v, "ok"] += ok[d][k]
+        cells = [f"{cnt[v, 'ok'] / cnt[v, 'n']:.1%}" for v in vids]
+        tot = sum(ok[d].values()) / len(keys)
+        win = sum(ok[d][k] and not ok[dirs[0]][k] for k in keys)
+        lose = sum(ok[dirs[0]][k] and not ok[d][k] for k in keys)
+        n = win + lose
+        pval = (min(1.0, 2 * sum(math.comb(n, i) for i in range(0, min(win, lose) + 1)) / 2 ** n)
+                if n else 1.0)
+        cond = OUT / d / "_condition.txt"
+        note = cond.read_text(encoding="utf-8").strip() if cond.exists() else ""
+        print(f"| {d} | " + " | ".join(cells) + f" | {tot:.1%} | "
+              + ("—" if d == dirs[0] else f"{win}/{lose}") + " | "
+              + ("—" if d == dirs[0] else f"{pval:.3f}") + " |"
+              + (f"  ({note})" if note else ""))
 
 
 def cmd_run(args) -> None:
     from src.entity import pipeline as ep
     db = OUT / "pilot.sqlite"
+    dirs = {k: v for k, v in (("A", args.a), ("B", args.b)) if v}
     report = ep.run_all(db, OUT, load_volumes(), REPO / "samples",
-                        reader_dirs={"B": args.b} if args.b else None)
+                        reader_dirs=dirs or None)
     (OUT / "report.md").write_text(report, encoding="utf-8")
     print(report)
 
@@ -257,12 +364,25 @@ def main() -> None:
         if name == "read-a":
             sp.add_argument("--model", default="claude-opus-5-5")
             sp.add_argument("--page", help="読むページを絞る（例: 122_right。カンマ区切り）")
+            sp.add_argument("--fields", help="この欄だけ読み直す（例: haha_no_fubo）。"
+                                             "残りは本番の A から写す。--tag と組で使う")
+            sp.add_argument("--tag", help="出力を A_<tag> に書く（条件違いの実験用）")
+            sp.add_argument("--effort", default="low", choices=["low", "medium", "high"],
+                            help="思考の深さ（既定 low＝本番と同じ）")
+            sp.add_argument("--upscale", type=int,
+                            help="セル画像の拡大率（既定は src/ocr.py の CELL_UPSCALE=2）")
+    ep_ = sub.add_parser("eval-a")
+    ep_.add_argument("--tags", required=True, help="比べる条件（例: fubo_base,fubo_up3）")
+    ep_.add_argument("--fields", default="haha_no_fubo")
+    ep_.add_argument("--base", default="A_fubo_base",
+                     help="勝ち負けの基準にする出力フォルダ（既定 A_fubo_base）")
     rp = sub.add_parser("run")
+    rp.add_argument("--a", help="読み手Aとして使う出力フォルダ（例: A_fubo_up3）。既定は A")
     rp.add_argument("--b", help="読み手Bとして使う出力フォルダ（例: B_ft）。既定は B")
     sub.add_parser("report")
     args = p.parse_args()
     {"fetch": cmd_fetch, "layout": cmd_layout, "read-b": cmd_read_b, "read-a": cmd_read_a,
-     "run": cmd_run, "report": cmd_report}[args.cmd](args)
+     "eval-a": cmd_eval_a, "run": cmd_run, "report": cmd_report}[args.cmd](args)
 
 
 if __name__ == "__main__":
