@@ -207,7 +207,7 @@ def _repost_b(args) -> None:
 
 # 本番の手順: 全欄を args.model（opus）で読み、母ノ父母だけを FUBO_MODEL で読み直して置き換える。
 # 母ノ父母はセル全体の2D画像から「折り返しか次の親か」「父と母の並べ方」を判断させる欄で、
-# モデルの地力の差が出る（3巻で +10pt。docs/pilot_3vol_design.md「段階2の結果」）。
+# モデルの地力の差が出る（3巻で +10pt。docs/pilot_3vol_design.md「段階4の結果」）。
 # 他の欄は1行ずつの字の判読なので opus のまま（費用を抑える）。
 FUBO_FIELD = "haha_no_fubo"
 FUBO_MODEL = "claude-fable-5-2"
@@ -299,7 +299,7 @@ def _replace_fubo(rows: list[dict], fubo_rows: list[dict], model: str) -> None:
         r["error"] = "; ".join(kept)
 
 
-# 母ノ父母の条件実験（docs/pilot_3vol_design.md「段階2: 読み手Aの母ノ父母の条件実験」）
+# 母ノ父母の条件実験（docs/pilot_3vol_design.md「段階4（母ノ父母）: 読み手Aの条件実験」）
 FUBO_EXP = {
     "fubo_base": [],
     "fubo_base2": [],
