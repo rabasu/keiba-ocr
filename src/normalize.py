@@ -19,6 +19,7 @@ OCR時に混入するのが明らかで、正解データに残すべきでな�
 tools → src）。config を読むのは build_cell_layout（fields.yaml）等の前例に従う。
 """
 
+import re
 from pathlib import Path
 
 import yaml
@@ -184,11 +185,40 @@ def snap_breed_prefix(value: str, field: str) -> str:
     return "／".join(out)
 
 
+# 固定的な誤読の名前単位の置換（config/validation.yaml の normalize.fixed_names）。
+FIXED_NAMES = (_CFG.get("normalize") or {}).get("fixed_names") or {}
+
+
+def _fixed_name_patterns() -> list[tuple[re.Pattern, str]]:
+    out = []
+    for src, dst in FIXED_NAMES.items():
+        if len(src) != len(dst):
+            raise ValueError(f"fixed_names は字数の同じ置換だけ: {src} → {dst}")
+        out.append((re.compile("／?".join(map(re.escape, src))), dst))
+    return out
+
+
+_FIXED_PATTERNS = _fixed_name_patterns()
+
+
+def fix_fixed_names(value: str) -> str:
+    """読み手が決まって読み違える名前を、統一を決めた表記へ直す（例 トリニチースクエーア →
+    トリニチースクヱーア）。名前の途中の折り返し「／」は位置を保つ。"""
+    s = value or ""
+    for pat, dst in _FIXED_PATTERNS:
+        def repl(m, dst=dst):
+            chars = iter(dst)
+            return "".join(c if c == "／" else next(chars) for c in m.group(0))
+        s = pat.sub(repl, s)
+    return s
+
+
 def normalize_cell(value: str, field: str) -> str:
     """(1) データ更新正規化をまとめて適用する。
 
     - 小書きカナ→大書き（`fold_kogaki`。全欄・原本に無い字種で100%誤り）
+    - 固定的な誤読の名前単位の置換（`fix_fixed_names`。ユーザーが統一を決めた名前だけ）
     - 種類トークンの閉語彙スナップ（`snap_breed_prefix`。血統3欄のみ）
     パイプライン出力・NDL照合・遡及（normalize_data）で共通に使う唯一の入口。
     """
-    return snap_breed_prefix(fold_kogaki(value), field)
+    return snap_breed_prefix(fix_fixed_names(fold_kogaki(value)), field)

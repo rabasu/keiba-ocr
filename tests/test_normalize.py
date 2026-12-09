@@ -134,3 +134,14 @@ def test_kogaki_fold_covers_kogaki_kana_pattern():
         assert ch in normalize.KOGAKI_FOLD, f"{ch} が kogaki_fold に無い"
         # 変換後の大書きは pattern に掛からない（＝フラグが消える）
         assert not re.match(pat, normalize.fold_kogaki(ch))
+
+
+def test_fix_fixed_names_keeps_line_breaks():
+    from src.normalize import fix_fixed_names, normalize_cell
+    assert fix_fixed_names("サラ、トリニチー／スクエーア") == "サラ、トリニチー／スクヱーア"
+    assert (fix_fixed_names("サラ、トリニチース／クエーア／内洋、藤花")
+            == "サラ、トリニチース／クヱーア／内洋、藤花")
+    assert fix_fixed_names("サラ、トリニチースクヱーア") == "サラ、トリニチースクヱーア"
+    # 字の欠けた読み（別の誤り）には当てない
+    assert fix_fixed_names("サラ、トリニチスク／エーア") == "サラ、トリニチスク／エーア"
+    assert normalize_cell("サラ、トリニチー／スクエーア", "chichi_uma") == "サラ、トリニチー／スクヱーア"

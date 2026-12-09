@@ -36,6 +36,7 @@ from tools import make_review_html as mrh  # noqa: E402
 from tools import name_dict as nd  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
 from tools.eval_csv import normalize as eval_normalize  # noqa: E402
+from src.normalize import fix_fixed_names  # noqa: E402
 
 PID_RE = re.compile(r"^(s\d{2}[sa])_(\d{4})_(right|left)$")
 GT_DIR_REL = Path("samples") / "pilot"
@@ -111,6 +112,9 @@ def build_html(root: Path, pid: str) -> str:
     gt = gt_csv(root, pid)
     a_path = root / A_DIR_REL / f"{pid}.csv"
     rows = _read(gt if gt.exists() else a_path)
+    if not gt.exists():     # 下書き（読み手A）には固定的な誤読の置換を当てる（src/normalize.fix_fixed_names）
+        rows = [{k: (fix_fixed_names(v) if isinstance(v, str) else v) for k, v in r.items()}
+                for r in rows]
     b_path = root / "output" / "pilot" / B_DIR_BY_VOL.get(vid, B_DIR) / f"{pid}.csv"
     b_rows = {str(r["column_index"]): r for r in _read(b_path)} if b_path.exists() else None
 
