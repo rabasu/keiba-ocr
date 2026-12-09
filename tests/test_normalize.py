@@ -145,3 +145,19 @@ def test_fix_fixed_names_keeps_line_breaks():
     # 字の欠けた読み（別の誤り）には当てない
     assert fix_fixed_names("サラ、トリニチスク／エーア") == "サラ、トリニチスク／エーア"
     assert normalize_cell("サラ、トリニチー／スクエーア", "chichi_uma") == "サラ、トリニチー／スクヱーア"
+
+
+def test_drop_name_middots():
+    from src.normalize import drop_name_middots as d
+    assert d("サラ、ゼ、ヴアイ／キング", "chichi_uma") == "サラ、ゼヴアイ／キング"
+    assert d("ピーター／ゼ、ハーミツト", "chichi_uma") == "ピーター／ゼハーミツト"          # 種類の省かれた名前
+    assert d("サラ、ダイヤモン／ド、ウエツ／デイング", "chichi_uma") == "サラ、ダイヤモン／ドウエツ／デイング"
+    assert d("サラ、ビリー、ゼ、／ヴエルガー", "chichi_uma") == "サラ、ビリーゼ／ヴエルガー"
+    assert (d("サラ、セオ、ボール／ド／サラ、リンダ", "haha_no_fubo")
+            == "サラ、セオボール／ド／サラ、リンダ")
+    # 種類の区切りは残す（品種の一覧外の「ノニ」・読み違えた種類「ナラ」・漢字の種類「濃洋」）
+    assert d("ノニ、ノーニウス／三八ノ四", "chichi_uma") == "ノニ、ノーニウス／三八ノ四"
+    assert d("ナラ、ガロン／内サラ、第六ウエツ／トセール", "haha_no_fubo") == "ナラ、ガロン／内サラ、第六ウエツ／トセール"
+    assert d("サラ、トリニチー／スクヱーア／濃洋、ベツセ", "haha_no_fubo") == "サラ、トリニチー／スクヱーア／濃洋、ベツセ"
+    # 馬名は対象外
+    assert d("イ、ワイキキー", "uma_mei") == "イ、ワイキキー"

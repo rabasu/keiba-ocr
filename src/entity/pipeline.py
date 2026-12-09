@@ -18,7 +18,7 @@ from src.entity import evaluate
 from src.entity.link import RowInfo, link_rows
 from src.entity.resolve import BIRTH, HORSE_FIELDS, PER_SEASON, Decision, resolve_all
 from src.entity.textutil import int_to_kansuji, kansuji_to_int
-from src.normalize import fix_fixed_names
+from src.normalize import unify_names
 from src.entity.textutil import norm
 from src.volumes import ALL_FIELDS, Volume
 
@@ -99,9 +99,9 @@ def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path,
                             continue
                         if reader == "GT" and not vol.ground_truth and f not in PILOT_GT_FIELDS:
                             continue
-                        raw = rec.get(f) or ""
-                        if reader != "GT":      # 固定的な誤読は読みの表記ごと直す（正解データは原本どおり）
-                            raw = fix_fixed_names(raw)
+                        # 名前の表記の統一（固定的な誤読の置換・血統名の読点の除去）は、読みにも
+                        # 正解データにも当てる（成果物は正しい文字での馬のデータ。CLAUDE.md §1）
+                        raw = unify_names(rec.get(f) or "", f)
                         nv = norm(raw, f)
                         conf = rec.get(f"conf_{f}") or None
                         con.execute(

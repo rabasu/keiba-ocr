@@ -213,12 +213,74 @@ def fix_fixed_names(value: str) -> str:
     return s
 
 
+# ---------------------------------------------------------------------------
+# 血統名の中の読点を消す（(1) データ更新正規化。ユーザー決定 2026-07-26・2026-12-09 に規則化）
+# ---------------------------------------------------------------------------
+# 当時の読点は今の「・」も兼ねる（「サラ、ゼ、ヴアイキング」＝種類サラ＋名前ゼ・ヴアイキング）。
+# 版や箇所で点の有無が揺れて人が覚えきれないので、**血統名（父馬・母馬・母ノ父母の名前）の
+# 読点は消して統一する**（ゼヴアイキング・ビリーゼヴエルガー・ダイヤモンドウエツデイング）。
+# 種類の区切りの読点（「サラ、」）は残す。**馬名（uma_mei）は対象外**（競走名としての表記に
+# 保存の価値がある、とのユーザー判断）。
+_KATAKANA_ONLY = re.compile(r"^[ァ-ヿ]+$")
+
+
+def _within_one_edit(a: str, b: str) -> bool:
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) <= 1
+    if len(a) > len(b):
+        a, b = b, a
+    return any(a == b[:i] + b[i + 1:] for i in range(len(b)))
+
+
+def _is_breed_prefix(prefix: str) -> bool:
+    """読点の前が種類トークンらしいか。語彙内・漢字を含む（誤読された種類 漢洋 等）・語彙と
+    1字違いの2字以上のカタカナ（読み違えた種類 ナラ／ギアア 等）なら種類とみなす。名前の中黒読点の
+    前は外国名のカタカナ（ゼ・ビリー・セオ・イゼ など）で、語彙とは2字以上違う。"""
+    pre = prefix.translate(_FOLD_TABLE)
+    if pre in _BREED_VOCAB or not _KATAKANA_ONLY.match(pre):
+        return True
+    # 1字だけのカナ（「ド、ウエツ」の折り返し・「ゼ、」）は種類とみなさない
+    return len(pre) >= 2 and any(_within_one_edit(pre, v) for v in _BREED_VOCAB
+                                 if _KATAKANA_ONLY.match(v))
+
+
+def drop_name_middots(value: str, field: str) -> str:
+    """血統3欄で、名前の中の読点（今の「・」に当たるもの）を消す。種類の区切りの読点は残す。
+
+    物理行（「／」区切り）ごとに見る。1行目の最初の読点と、2行目以降で「種類らしいもの、」で
+    始まる行（次の記載の始まり）の最初の読点だけを残し、ほかの読点はすべて名前の中の読点と
+    みなして消す（折り返し行「ド、ウエツ」・種類の省かれた名前「ピーター／ゼ、ハーミツト」）。
+    """
+    if field not in _BREED_FIELDS or "、" not in (value or ""):
+        return value or ""
+    out = []
+    for i, seg in enumerate(value.split("／")):
+        if "、" in seg:
+            pre, rest = seg.split("、", 1)
+            if pre != "" and (i == 0 or _is_breed_prefix(pre)):
+                seg = pre + "、" + rest.replace("、", "")
+            else:
+                seg = seg.replace("、", "")
+        out.append(seg)
+    return "／".join(out)
+
+
+def unify_names(value: str, field: str) -> str:
+    """名前の表記の統一（固定的な誤読の置換＋血統名の読点の除去）。読み手の読みと正解データの
+    両方に当てる（成果物は正しい文字での馬のデータ。CLAUDE.md §1）。"""
+    return drop_name_middots(fix_fixed_names(value), field)
+
+
 def normalize_cell(value: str, field: str) -> str:
     """(1) データ更新正規化をまとめて適用する。
 
     - 小書きカナ→大書き（`fold_kogaki`。全欄・原本に無い字種で100%誤り）
     - 固定的な誤読の名前単位の置換（`fix_fixed_names`。ユーザーが統一を決めた名前だけ）
     - 種類トークンの閉語彙スナップ（`snap_breed_prefix`。血統3欄のみ）
+    - 血統名の中の読点の除去（`drop_name_middots`。血統3欄のみ。スナップの後）
     パイプライン出力・NDL照合・遡及（normalize_data）で共通に使う唯一の入口。
     """
-    return snap_breed_prefix(fix_fixed_names(fold_kogaki(value)), field)
+    v = snap_breed_prefix(fix_fixed_names(fold_kogaki(value)), field)
+    return drop_name_middots(v, field)
