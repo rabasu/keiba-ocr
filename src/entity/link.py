@@ -4,6 +4,8 @@
 各行は読み手ごとの読み（A・B）を持つ。手がかりは「どれかの読みが一致すれば一致」と
 みなす（読み違いに強くするため）。名前だけでは決めない（同名異馬がいる。CLAUDE.md
 §3.12）: 名前の近さに加えて、生年・性・毛色・母・父・産地のうち複数の裏付けを要求する。
+馬名は括弧書きの注記（舊名・改名・アラブ血量）を外して比べる。アラブ血量は両方にあれば裏付けにする
+（一致で加点、食い違いで減点。馬ごとに変わらない値）。
 
 割り当ては得点の高い組から貪欲に行い、1頭（馬ID）に同じ巻の行が2つ入らないようにする。
 """
@@ -13,7 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from itertools import combinations
 
-from src.entity.textutil import kansuji_to_int, levenshtein, similarity
+from src.entity.textutil import (kansuji_to_int, ketsuryou, levenshtein, similarity,
+                                 split_name_note)
 
 
 @dataclass
@@ -29,6 +32,15 @@ class RowInfo:
 
     def values(self, f: str) -> set[str]:
         return {v for v in self.reads.get(f, {}).values() if v}
+
+    def names(self) -> set[str]:
+        """照合用の馬名（括弧書きの注記を外したもの）。"""
+        return {n for n in (split_name_note(v)[0] for v in self.values("uma_mei")) if n}
+
+    def ketsuryou(self) -> set[str]:
+        """馬名の注記に書かれたアラブ血量（巻をまたいで変わらない）。"""
+        return {k for k in (ketsuryou(split_name_note(v)[1]) for v in self.values("uma_mei"))
+                if k}
 
     def birth_years(self) -> set[int]:
         out = set()
@@ -52,7 +64,7 @@ def _best_sim(a: set[str], b: set[str]) -> float | None:
 
 def score_pair(r1: RowInfo, r2: RowInfo) -> tuple[float, float, int, dict] | None:
     """(得点, 名前以外の裏付け, 名前の距離, 内訳)。名前が遠ければ None。"""
-    n1, n2 = r1.values("uma_mei"), r2.values("uma_mei")
+    n1, n2 = r1.names(), r2.names()
     if not n1 or not n2:
         return None
     d = min(levenshtein(a, b) for a in n1 for b in n2)
@@ -70,6 +82,10 @@ def score_pair(r1: RowInfo, r2: RowInfo) -> tuple[float, float, int, dict] | Non
             detail["birth"] = 0.5
         else:
             detail["birth"] = -2.0
+
+    k1, k2 = r1.ketsuryou(), r2.ketsuryou()
+    if k1 and k2:
+        detail["ketsuryou"] = 1.0 if k1 & k2 else -2.0
 
     for f, plus, minus in (("sei", 1.0, -1.5), ("keiro", 0.5, -0.5)):
         a, b = r1.values(f), r2.values(f)

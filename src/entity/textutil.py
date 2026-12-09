@@ -24,6 +24,29 @@ def norm(value: str | None, field: str) -> str:
     return _eval_normalize(v, fold_variants=True).translate(_DROP)
 
 
+# 馬名の欄の括弧書きの注記（舊名・改名・アラブ血量など）。閉じ括弧の欠けた読みも末尾まで外す。
+_NAME_NOTE = re.compile(r"[（(][^）)]*(?:[）)]|$)")
+# アラブ血量（昭和12春などで馬名の下に「（三九・一）」）。漢数字・漢数字。
+_KETSURYOU = re.compile(r"^[〇一二三四五六七八九十]+・[〇一二三四五六七八九]+$")
+
+
+def split_name_note(value: str) -> tuple[str, list[str]]:
+    """比較用の馬名（norm 後）を、括弧書きの注記を外した馬名と注記のリストに分ける。
+    翻刻（正解データ）は原本どおり注記を含めて書く。照合（同じ馬か）は注記を外した馬名で比べる
+    （同じ馬でも注記は巻ごとに付いたり付かなかったりする）。"""
+    notes = [m.strip("（()）") for m in _NAME_NOTE.findall(value or "")]
+    return _NAME_NOTE.sub("", value or ""), notes
+
+
+def ketsuryou(notes: list[str]) -> str | None:
+    """注記のうちアラブ血量（例「三九・一」）。無ければ None。"""
+    for n in notes:
+        n = n.replace(" ", "").replace("　", "").replace("．", "・").replace(".", "・")
+        if _KETSURYOU.match(n):
+            return n
+    return None
+
+
 def levenshtein(a: str, b: str) -> int:
     if a == b:
         return 0

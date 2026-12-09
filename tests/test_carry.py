@@ -110,3 +110,17 @@ def test_carry_skips_name_with_note():
     out = carry.carry_stages([r1, r2], {"v1:1": "h", "v2:1": "h"}, ["uma_mei"], base,
                              ["v1", "v2"], NO_LOOK, {})
     assert out[("v2:1", "uma_mei")].stage == "要確認"
+
+
+def test_name_note_is_ignored_for_linking_and_ketsuryou_is_evidence():
+    from src.entity.textutil import ketsuryou, split_name_note
+    assert split_name_note("イチフク（三九・一）") == ("イチフク", ["三九・一"])
+    assert split_name_note("イチサカエ（二五・〇")[0] == "イチサカエ"       # 閉じ括弧の欠け
+    assert ketsuryou(split_name_note("イチフジ（舊名マイアミー）")[1]) is None
+    e = _row("v1:1", "v1", 6, 1, **dict(BASE, uma_mei="イワイ"))
+    assert carry.strict_link(e, _later(uma_mei="イワイ（三九・一）"))[0]
+    e2 = _row("v1:2", "v1", 6, 1, **dict(BASE, uma_mei="イワイ（二五・〇）"))
+    assert carry.strict_link(e2, _later(uma_mei="イワイ（三九・一）")) == (False, "血量")
+    from src.entity.link import score_pair
+    s = score_pair(e2, _later(uma_mei="イワイ（二五・〇）"))
+    assert s is not None and s[3]["ketsuryou"] == 1.0 and s[3]["name"] == 3.0

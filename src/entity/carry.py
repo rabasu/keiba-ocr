@@ -5,7 +5,9 @@
 
 1. 流用に使う紐付け（strict_link）: 今の対応付け（link.py、ゆるい）でまとめられた馬のうち、
    次をすべて満たす先の巻の行があるときだけ「既知の馬」とする。満たさなければ初見の馬。
-   - 馬名が一致する。1字違いは、濁点・半濁点／長音／ヱ・ヰの差（読み手の癖）だけ許す。
+   - 馬名が一致する（括弧書きの注記は外して比べる）。1字違いは、濁点・半濁点／長音／ヱ・ヰの差
+     （読み手の癖）だけ許す。
+   - アラブ血量が両方にあれば一致する。
    - 生年が一致する（±1 は許さない。全兄弟は生年と性でしか分けられない）。
    - 性が一致する（先が牡・後が騸だけ変化を許す）。
    - 母馬が一致する（類似度 0.75 以上）。
@@ -63,12 +65,15 @@ def _best(a: set[str], b: set[str]) -> float | None:
 def strict_link(earlier: RowInfo, later: RowInfo) -> tuple[bool, str]:
     """(流用に使えるか, 使えないときの理由)。earlier は先に処理した巻の行（時間的に後の季でもよい。
     性の 牡→騸 の向きは季の順で判定する）。"""
-    n1, n2 = earlier.values("uma_mei"), later.values("uma_mei")
+    n1, n2 = earlier.names(), later.names()
     if not n1 or not n2:
         return False, "馬名なし"
     if not n1 & n2 and not any(levenshtein(x, y) == 1 and flag_kind(x, y)
                                for x in n1 for y in n2):
         return False, "馬名"
+    k1, k2 = earlier.ketsuryou(), later.ketsuryou()
+    if k1 and k2 and not k1 & k2:
+        return False, "血量"
     by1, by2 = earlier.birth_years(), later.birth_years()
     if not by1 or not by2 or not by1 & by2:
         return False, "生年"

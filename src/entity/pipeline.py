@@ -313,8 +313,11 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
         w(f"| {LABELS[f]} | {_pct(c['confirmed'], n)} | {_pct(c['single'], n)} "
           f"| {_pct(c['unresolved'], n)} |")
     for f in PER_SEASON:
-        c = Counter(res.row[(r.row_id, f)].status for r in rows)
-        n = len(rows)
+        have = [(r.row_id, f) for r in rows if (r.row_id, f) in res.row]   # 欄の無い巻の行は数えない
+        if not have:
+            continue
+        c = Counter(res.row[k].status for k in have)
+        n = len(have)
         w(f"| {LABELS[f]}（行ごと） | - | {_pct(c['single'], n)} | {_pct(c['unresolved'], n)} |")
     unres_h = sum(1 for d in res.horse.values() if d.status == "unresolved")
     unres_r = sum(1 for (rid, f), d in res.row.items()

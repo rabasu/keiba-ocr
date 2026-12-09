@@ -172,5 +172,7 @@ def resolve_all(rows: list[RowInfo], horse_of: dict[str, str],
                     row_dec[(r.row_id, f)] = _row_decision(r, f, d, readers)
         for r in rs:
             for f in PER_SEASON:
+                if f not in r.reads:        # その巻に無い欄（例: 本賞額は昭和8秋から）
+                    continue
                 row_dec[(r.row_id, f)] = decide(_votes([r], f, readers), f)
     return Resolution(horse=horse_dec, row=row_dec)
