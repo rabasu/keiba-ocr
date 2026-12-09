@@ -31,6 +31,12 @@ def test_strict_link_accepts_same_horse():
     # 牡 → 騸 は許す
     e2 = _row("v1:2", "v1", 6, 1, **dict(BASE, sei="牡"))
     assert carry.strict_link(e2, _later(sei="騸"))[0]
+    # 時間を遡る巻を後から処理しても、牡→騸 の向きは季の順で決める
+    old = _row("v0:1", "v0", 5, 0, **dict(BASE, nenrei="三", sei="騸"))
+    assert not carry.strict_link(e2, old)[0]
+    young = _row("v0:2", "v0", 5, 0, **dict(BASE, nenrei="三", sei="牡"))
+    e3 = _row("v1:3", "v1", 6, 1, **dict(BASE, sei="騸"))
+    assert carry.strict_link(e3, young)[0]
 
 
 def test_strict_link_rejects_full_sibling():

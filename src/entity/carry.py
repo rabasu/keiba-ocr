@@ -61,7 +61,8 @@ def _best(a: set[str], b: set[str]) -> float | None:
 
 
 def strict_link(earlier: RowInfo, later: RowInfo) -> tuple[bool, str]:
-    """(流用に使えるか, 使えないときの理由)。earlier は先の巻の行。"""
+    """(流用に使えるか, 使えないときの理由)。earlier は先に処理した巻の行（時間的に後の季でもよい。
+    性の 牡→騸 の向きは季の順で判定する）。"""
     n1, n2 = earlier.values("uma_mei"), later.values("uma_mei")
     if not n1 or not n2:
         return False, "馬名なし"
@@ -72,6 +73,8 @@ def strict_link(earlier: RowInfo, later: RowInfo) -> tuple[bool, str]:
     if not by1 or not by2 or not by1 & by2:
         return False, "生年"
     s1, s2 = earlier.values("sei"), later.values("sei")
+    if earlier.season_order > later.season_order:     # 処理の順でなく季の順で向きを決める
+        s1, s2 = s2, s1
     if not s1 or not s2 or not (s1 & s2 or ("牡" in s1 and "騸" in s2)):
         return False, "性"
     m = _best(earlier.values("haha_uma"), later.values("haha_uma"))
