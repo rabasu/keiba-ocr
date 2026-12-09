@@ -144,3 +144,18 @@ def test_value_with_note_is_not_carried():
                                  base, ["v1", "v2"], NO_LOOK, {})
         c = out[("v2:1", "haha_uma")]
         assert c.reg == "" and c.value == v2
+
+
+def test_local_racing_mark_is_ignored_for_linking():
+    """昭和12春の「△」（地方競馬に出馬登録した古馬の印）は照合では外し、流用もしない。"""
+    from src.entity.textutil import split_name_note
+    assert split_name_note("△イワヲ") == ("イワヲ", ["△"])
+    assert split_name_note("△イチフク（三九・一）") == ("イチフク", ["△", "三九・一"])
+    e = _row("v1:1", "v1", 6, 1, **BASE)
+    assert carry.strict_link(e, _later(uma_mei="△イワイ"))[0]
+    r2 = _later(uma_mei="△イワイ")
+    base = _cells([e, r2], ["uma_mei"], {("v1:1", "uma_mei"): ("イワイ", "イワイ"),
+                                         ("v2:1", "uma_mei"): ("△イワイ", "△イワイ")})
+    out = carry.carry_stages([e, r2], {"v1:1": "h", "v2:1": "h"}, ["uma_mei"], base,
+                             ["v1", "v2"], NO_LOOK, {})
+    assert out[("v2:1", "uma_mei")].reg == ""

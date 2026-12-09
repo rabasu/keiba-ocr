@@ -30,12 +30,21 @@ _NAME_NOTE = re.compile(r"[（(][^）)]*(?:[）)]|$)")
 _KETSURYOU = re.compile(r"^[〇一二三四五六七八九十]+・[〇一二三四五六七八九]+$")
 
 
+# 馬名に付く印（昭和12春の「△」＝昭和10年1月1日〜12年7月31日に地方競馬に出馬登録したと判明した古馬。
+# ユーザーが凡例で確認）。翻刻では印字どおり馬名の先頭に書き、照合では外す（巻ごとに付いたり付かなかったり）。
+NAME_MARKS = "△"
+_DROP_MARKS = str.maketrans("", "", NAME_MARKS)
+
+
 def split_name_note(value: str) -> tuple[str, list[str]]:
     """比較用の馬名（norm 後）を、括弧書きの注記を外した馬名と注記のリストに分ける。
     翻刻（正解データ）は原本どおり注記を含めて書く。照合（同じ馬か）は注記を外した馬名で比べる
     （同じ馬でも注記は巻ごとに付いたり付かなかったりする）。"""
-    notes = [m.strip("（()）") for m in _NAME_NOTE.findall(value or "")]
-    return _NAME_NOTE.sub("", value or ""), notes
+    v = value or ""
+    marks = [c for c in v if c in NAME_MARKS]
+    v = v.translate(_DROP_MARKS)
+    notes = marks + [m.strip("（()）") for m in _NAME_NOTE.findall(v)]
+    return _NAME_NOTE.sub("", v), notes
 
 
 def ketsuryou(notes: list[str]) -> str | None:

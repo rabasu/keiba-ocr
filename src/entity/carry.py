@@ -33,7 +33,7 @@ from dataclasses import dataclass
 
 from src.entity.crossvol import flag_kind
 from src.entity.link import RowInfo
-from src.entity.textutil import levenshtein, similarity
+from src.entity.textutil import NAME_MARKS, levenshtein, similarity
 
 NO_CARRY = {"nenrei", "sei"}          # 季ごとに変わる／正当に変わりうる
 _MARKS = set("ヱヰー一") | {"\u3099", "\u309a"}
@@ -51,7 +51,8 @@ def reader_quirk(own: str, reg: str) -> bool:
 
 
 def _has_name_note(reads: dict[str, str]) -> bool:
-    return any(("（" in x or "(" in x) for x in reads.values() if x)
+    return any(("（" in x or "(" in x or any(m in x for m in NAME_MARKS))
+               for x in reads.values() if x)
 STRICT = {"haha_no_fubo"}             # 一致しなければ人が見る項目
 GROUP = {"haha_no_fubo": "母ノ父母"}  # 報告の分け方（それ以外は「その他」）
 
