@@ -205,18 +205,21 @@ def render_index(root: Path, token: str) -> str:
     import html as _h
     items = pages(root)
     n_done = sum(p["done"] for p in items)
-    lis = []
-    for p in items:
+    def li(p):
         badge = ('<span class="badge done">済</span>' if p["done"]
                  else '<span class="badge pending">待ち</span>')
         side = "右" if p["side"] == "right" else "左"
-        lis.append(f'<li><a href="/t/{token}/pgt/review/{_h.escape(p["pid"])}">'
-                   f'<span>{_h.escape(p["title"])} コマ{p["koma"]} {side}</span>'
-                   f'<span class="meta">{badge}</span></a></li>')
+        return (f'<li><a href="/t/{token}/pgt/review/{_h.escape(p["pid"])}">'
+                f'<span>{_h.escape(p["title"])} コマ{p["koma"]} {side}</span>'
+                f'<span class="meta">{badge}</span></a></li>')
+    # 未作成のページを上に、作成済みは下にまとめる（作成済みの巻が先頭に並ぶと紛らわしい）。
+    todo = "".join(li(p) for p in items if not p["done"])
+    done = "".join(li(p) for p in items if p["done"])
     body = (f"<h2>3巻実証の正解データ作り（{n_done}/{len(items)} ページ作成済み）</h2>"
             "<p class='empty'>下書きは読み手A。読み手Bと違う欄は紫「B不一致」。"
             "原本どおりに直して「サーバに保存」（samples/pilot/ に保存されます）。</p>"
-            f"<ul>{''.join(lis)}</ul>")
+            + (f"<h2>未作成</h2><ul>{todo}</ul>" if todo else "")
+            + (f"<h2>作成済み</h2><ul>{done}</ul>" if done else ""))
     from tools.review_server import _INDEX_TEMPLATE
     return (_INDEX_TEMPLATE.replace("__BODY__", body)
             .replace("OCRレビュー一覧", "3巻実証の正解データ作り"))
