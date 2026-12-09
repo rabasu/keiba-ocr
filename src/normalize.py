@@ -189,27 +189,62 @@ def snap_breed_prefix(value: str, field: str) -> str:
 FIXED_NAMES = (_CFG.get("normalize") or {}).get("fixed_names") or {}
 
 
-def _fixed_name_patterns() -> list[tuple[re.Pattern, str]]:
+# 名前の頭: セルの先頭・読点の直後・物理行の頭のあとに、序数「第◯」が付いてもよい。
+# 名前の途中には当てない（「アアストチ／エリー」の中の「チエリー」を「チヱリー」にしない）。
+# 後ろにカナが直接続くもの（より長い別の名前）にも当てない（_fixed_name_patterns）。
+_NAME_HEAD = r"(^|[、／])((?:第[〇一二三四五六七八九十百]+)?)"
+
+
+def _fixed_name_patterns() -> list[tuple[re.Pattern, str, str]]:
     out = []
     for src, dst in FIXED_NAMES.items():
-        if len(src) != len(dst):
-            raise ValueError(f"fixed_names は字数の同じ置換だけ: {src} → {dst}")
-        out.append((re.compile("／?".join(map(re.escape, src))), dst))
+        body = "／?".join(map(re.escape, src))
+        # 名前の後ろにカナが続くもの（別の長い名前）には当てない。「第一」「ノ三」などの漢字の続きは可
+        out.append((re.compile(_NAME_HEAD + "(" + body + ")(?![ァ-ヿ])"), src, dst))
     return out
 
 
 _FIXED_PATTERNS = _fixed_name_patterns()
 
 
+def _map_breaks(matched: str, src: str, dst: str) -> str:
+    """matched（src に折り返し「／」が挟まったもの）を dst に置き換え、「／」を対応する位置に置く。
+    字数が変わる置換（スプネ／ー → スプーネ／ー）は difflib の対応で位置を決める。"""
+    breaks, k = [], 0
+    for c in matched:
+        if c == "／":
+            breaks.append(k)          # src の k 文字目の前に改行
+        else:
+            k += 1
+    if not breaks:
+        return dst
+    import difflib
+    ops = difflib.SequenceMatcher(None, src, dst, autojunk=False).get_opcodes()
+
+    def dst_pos(k: int) -> int:       # src の先頭 k 文字に対応する dst の字数
+        for tag, i1, i2, j1, j2 in ops:
+            if i1 < k <= i2:
+                if tag == "equal" or (i2 - i1) == (j2 - j1):
+                    return j1 + (k - i1)
+                return j2
+        return len(dst)
+    out, prev = [], 0
+    for k in breaks:
+        p = min(max(dst_pos(k), prev), len(dst))
+        out.append(dst[prev:p])
+        prev = p
+    out.append(dst[prev:])
+    return "／".join(out)
+
+
 def fix_fixed_names(value: str) -> str:
-    """読み手が決まって読み違える名前を、統一を決めた表記へ直す（例 トリニチースクエーア →
-    トリニチースクヱーア）。名前の途中の折り返し「／」は位置を保つ。"""
+    """読み手が決まって読み違える名前・統一を決めた名前を、決めた表記へ直す（例 トリニチースクエーア
+    → トリニチースクヱーア、スプネー → スプーネー）。名前の頭から一致したときだけ当て、名前の途中の
+    折り返し「／」は対応する位置に保つ。"""
     s = value or ""
-    for pat, dst in _FIXED_PATTERNS:
-        def repl(m, dst=dst):
-            chars = iter(dst)
-            return "".join(c if c == "／" else next(chars) for c in m.group(0))
-        s = pat.sub(repl, s)
+    for pat, src, dst in _FIXED_PATTERNS:
+        s = pat.sub(lambda m, src=src, dst=dst: m.group(1) + m.group(2)
+                    + _map_breaks(m.group(3), src, dst), s)
     return s
 
 
