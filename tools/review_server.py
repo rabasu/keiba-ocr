@@ -377,7 +377,7 @@ def render_index(entries: list[dict], token: str) -> str:
                  '<span class="meta">似た血統名の入力ミスを採用/却下</span>'
                  "</a></li>"
                  f'<li><a href="/t/{token}/pgt">'
-                 "<span>3巻実証の正解データ作り（7春・7秋）</span>"
+                 "<span>3巻実証の正解データ作り（7春・7秋・8秋・12春）</span>"
                  '<span class="meta">全項目・ページ単位</span>'
                  "</a></li></ul>")
     body = "\n".join(parts)
