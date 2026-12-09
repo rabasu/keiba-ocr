@@ -334,6 +334,7 @@ def report_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
             w(f"| {vols[test].title} | {'・'.join(vols[t].title for t in train) or 'なし'} "
               f"| {size} | {unres} | {err}（{_p(err / n)}） |")
     w("")
+    w(carry_section(rows, horse_of, truth, r["ledger"], vids, vols))
     n, bad, miss = link_check(rows, horse_of, truth.led, {v: vols[v].season_year for v in vols})
     w(f"対応付け（H1）を正解データで確かめた結果: 同じ馬にまとめた行の組 {n}、"
       f"矛盾（生年が違う、または馬名も母も違う） {len(bad)}、見落とし {len(miss)}。")
@@ -356,6 +357,34 @@ def report_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
         w(f"- 補完: {rid} {LABEL.get(f, f)}「{before}」→「{after}」")
     if truth.filled:
         w("")
+    return "\n".join(out)
+
+
+def carry_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth, base: dict,
+                  vids: list[str], vols: dict) -> str:
+    """既知の馬の流用（実験。src/entity/carry.py）の効果。巻を季の順に処理する。"""
+    from src.entity import carry
+    order = sorted(vids, key=lambda v: vols[v].season_order)
+    fields = sorted({k[1] for k in base})
+    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, truth.score)
+    t = carry.carry_table(cells, base, truth.score, NO_LOOK, horse_of)
+    out = ["既知の馬の流用（実験。設計書「全巻のテキスト化に向けた案」）。巻を "
+           + " → ".join(vols[v].title for v in order) + " の順に処理し、先の巻で登録した同じ馬の"
+           "値を使う。母ノ父母は登録値と一致しなければ人が見る、その他は登録値を流用する。"
+           "「印字の揺れ」は流用した値が同じ馬の他の巻の正解データと同じもの（この巻の印字と違う"
+           "だけ）、「誤り」はそれ以外。注記は A=B で登録値と違う値が読めたもの（正＝この巻の"
+           "正解データと一致）。\n",
+           "| 巻 | 既知の馬 | 群 | セル | 人が見る 今→流用 | 見ない誤り 今→流用"
+           "（印字の揺れ／誤り） | 注記（正） |",
+           "|---|---|---|---|---|---|---|"]
+    for v in order:
+        rw = t[v]["_rows"]
+        for g in ("母ノ父母", "その他"):
+            K = t[v][g]
+            out.append(f"| {vols[v].title} | {rw['known']}/{rw['all']} | {g} | {K['n']} "
+                       f"| {K['base_look']}→{K['look']} | {K['base_err']}→{K['err']}"
+                       f"（{K['err_variant']}／{K['err_wrong']}） | {K['note']}（{K['note_ok']}） |")
+    out.append("")
     return "\n".join(out)
 
 

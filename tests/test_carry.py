@@ -1,0 +1,106 @@
+"""既知の馬は登録済みの値を流用する（src/entity/carry.py）。"""
+
+from src.entity import carry
+from src.entity.evaluate import Cell, NO_LOOK
+from src.entity.link import RowInfo
+
+
+def _row(rid, vid, year, order, **vals):
+    r = RowInfo(rid, vid, year, order)
+    for f, v in vals.items():
+        a, b = (v, v) if isinstance(v, str) else v
+        r.reads[f] = {"A": a, "B": b}
+        r.raws[f] = {"A": a, "B": b}
+    return r
+
+
+BASE = dict(uma_mei="イワイ", nenrei="四", sei="牝", haha_uma="雑、春風", chichi_uma="サラ、ガロン")
+
+
+def _later(**kw):
+    d = dict(BASE, nenrei="五")
+    d.update(kw)
+    return _row("v2:1", "v2", 7, 2, **d)
+
+
+def test_strict_link_accepts_same_horse():
+    e = _row("v1:1", "v1", 6, 1, **BASE)
+    assert carry.strict_link(e, _later()) == (True, "")
+    # 読み手の癖（濁点）だけの1字違いは許す
+    assert carry.strict_link(e, _later(uma_mei="イワイ"))[0]
+    # 牡 → 騸 は許す
+    e2 = _row("v1:2", "v1", 6, 1, **dict(BASE, sei="牡"))
+    assert carry.strict_link(e2, _later(sei="騸"))[0]
+
+
+def test_strict_link_rejects_full_sibling():
+    """全兄弟（母・父が同じ）は生年と性でしか分けられない（実例 イワイ／イセイ）。"""
+    e = _row("v1:1", "v1", 6, 1, **BASE)
+    assert carry.strict_link(e, _later(uma_mei="イセイ", nenrei="四", sei="牡")) == (False, "馬名")
+    assert carry.strict_link(e, _later(nenrei="四")) == (False, "生年")     # ±1 も許さない
+    assert carry.strict_link(e, _later(sei="牡")) == (False, "性")
+    assert carry.strict_link(e, _later(haha_uma="雑、秋菊")) == (False, "母馬")
+
+
+def test_strict_link_name_needs_quirk_explanation():
+    e = _row("v1:1", "v1", 6, 1, **dict(BASE, uma_mei="イヅ"))
+    assert carry.strict_link(e, _later(uma_mei="イツ"))[0]          # 濁点だけの違い
+    assert not carry.strict_link(e, _later(uma_mei="イセ"))[0]      # 別の字
+
+
+def test_reader_quirk_is_directional():
+    assert carry.reader_quirk("イツ", "イヅ")                       # 濁点を落とした
+    assert carry.reader_quirk("キリーグレ", "キリーグレー")          # 長音を落とした
+    assert not carry.reader_quirk("スクヱーア", "スクエーア")       # 印が多い＝印字の違い
+    assert not carry.reader_quirk("館", "舘")
+
+
+def _cells(rows, fields, values, stage="確定"):
+    out = {}
+    for r in rows:
+        for f in fields:
+            a, b = values[(r.row_id, f)]
+            out[(r.row_id, f)] = Cell(r.vid, r.row_id, f, stage if a == b else "要確認",
+                                      a if a == b else b, a, b)
+    return out
+
+
+def test_carry_stages_rules_and_human_override():
+    r1 = _row("v1:1", "v1", 6, 1, **BASE)
+    r2 = _later()
+    r3 = _row("v3:1", "v3", 7, 3, **dict(BASE, nenrei="五"))
+    horse = {"v1:1": "h", "v2:1": "h", "v3:1": "h"}
+    fields = ["sanchi", "haha_no_fubo", "chichi_uma"]
+    vals = {
+        ("v1:1", "sanchi"): ("日高", "日高"),
+        ("v1:1", "haha_no_fubo"): ("黒雲", "黒雲"),          # 両方が同じ誤読（人は見ない）
+        ("v1:1", "chichi_uma"): ("ガロン", "ガロン"),
+        ("v2:1", "sanchi"): ("北海道", "北海道"),            # A=B で登録と違う → 流用＋注記
+        ("v2:1", "haha_no_fubo"): ("黒鷹", "黒雪"),          # 母ノ父母は一致しなければ人
+        ("v2:1", "chichi_uma"): ("ガロソ", "ガロン"),        # 片方が登録と一致 → 流用
+        ("v3:1", "sanchi"): ("日高", "日高"),
+        ("v3:1", "haha_no_fubo"): ("黒鷹", "黒雲"),          # v2 で人が見た値で上書き済み
+        ("v3:1", "chichi_uma"): ("ガロン", "ガロン"),
+    }
+    base = _cells([r1, r2, r3], fields, vals)
+    human = {("v2:1", "haha_no_fubo"): "黒鷹"}
+    out = carry.carry_stages([r1, r2, r3], horse, fields, base, ["v1", "v2", "v3"], NO_LOOK, human)
+    assert not out[("v1:1", "sanchi")].known
+    c = out[("v2:1", "sanchi")]
+    assert (c.stage, c.value, c.looked, c.note) == ("流用", "日高", False, "北海道")
+    c = out[("v2:1", "haha_no_fubo")]
+    assert (c.stage, c.looked) == ("登録と違う", True)
+    assert out[("v2:1", "chichi_uma")].stage == "流用"
+    c = out[("v3:1", "haha_no_fubo")]
+    assert (c.stage, c.value, c.looked, c.reg, c.reg_human) == ("流用", "黒鷹", False, "黒鷹", True)
+
+
+def test_carry_skips_name_with_note():
+    r1 = _row("v1:1", "v1", 6, 1, **BASE)
+    r2 = _later(uma_mei=("イワイ", "イワイ（舊名ハル）"))
+    vals = {("v1:1", "uma_mei"): ("イワイ", "イワイ"),
+            ("v2:1", "uma_mei"): ("イワイ", "イワイ（舊名ハル）")}
+    base = _cells([r1, r2], ["uma_mei"], vals)
+    out = carry.carry_stages([r1, r2], {"v1:1": "h", "v2:1": "h"}, ["uma_mei"], base,
+                             ["v1", "v2"], NO_LOOK, {})
+    assert out[("v2:1", "uma_mei")].stage == "要確認"

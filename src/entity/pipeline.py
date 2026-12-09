@@ -211,10 +211,25 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
     report += "\n" + evaluate.report_section(rows, lk.horse_of, truth, PILOT_GT_FIELDS,
                                              vols, samples)
     export_links_sample(con, rows, lk, out_dir / "links_sample.csv", seed)
+    export_link_disagreements(rows, lk, vols, out_dir / "links_strict_diff.csv")
     export_horses(con, rows, lk, res, out_dir / "horses.csv")
     evaluate.export_translation(rows, lk.horse_of, truth, PILOT_GT_FIELDS,
                                 vols, samples, out_dir / "translation.csv")
     return report
+
+
+def export_link_disagreements(rows, lk, vols, path: Path) -> None:
+    """ゆるい対応付けと流用の紐付け（src/entity/carry.strict_link）で判定が分かれた組。"""
+    from src.entity import carry
+    import csv
+    out = carry.link_disagreements(rows, lk.pairs, {v: vols[v].season_order for v in vols})
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        cols = ["先の行", "後の行", "ゆるい", "厳しい", "得点", "馬名", "生年", "性", "母馬", "父馬",
+                "裁定（同じ／別）"]
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for d in out:
+            w.writerow(d)
 
 
 def export_links_sample(con, rows, lk, path: Path, seed: int, n: int = 50) -> None:
