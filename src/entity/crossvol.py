@@ -91,6 +91,16 @@ def prefer_b_marks(a: str, b: str) -> bool:
     return True
 
 
+def prefer_a_name_mark(a: str, b: str) -> bool:
+    """馬名の印「△」（昭和12春。地方競馬に出馬登録した古馬）を A だけが読んだ形なら True。
+    B（NDLOCR-Lite）は印を落とすか別の1字（ム・ア）に読む。A は印をよく拾う（12春の実測で
+    A 23頭・B 4頭、画像で確かめた10頭は A がすべて正しい）。印より後ろが完全に一致するときだけ。"""
+    if not a.startswith("△") or a == b:
+        return False
+    rest = a[1:]
+    return b == rest or (len(b) == len(a) and b[1:] == rest)
+
+
 def fill_unknown(target: str, sources: list[str]) -> str | None:
     """target の [不明] を sources で補った値。条件を満たさなければ None。"""
     if not target or UNKNOWN not in target or not sources:

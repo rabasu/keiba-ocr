@@ -159,3 +159,12 @@ def test_local_racing_mark_is_ignored_for_linking():
     out = carry.carry_stages([e, r2], {"v1:1": "h", "v2:1": "h"}, ["uma_mei"], base,
                              ["v1", "v2"], NO_LOOK, {})
     assert out[("v2:1", "uma_mei")].reg == ""
+
+
+def test_prefer_a_name_mark():
+    from src.entity.crossvol import prefer_a_name_mark
+    assert prefer_a_name_mark("△イクラ", "イクラ")          # B が印を落とす
+    assert prefer_a_name_mark("△イクラ", "ムイクラ")        # B が印を別の1字に読む
+    assert not prefer_a_name_mark("△イクラ", "イクヲ")      # 印より後ろが違う
+    assert not prefer_a_name_mark("イクラ", "ムイクラ")      # A に印が無い
+    assert not prefer_a_name_mark("△イクラ", "△イクラ")

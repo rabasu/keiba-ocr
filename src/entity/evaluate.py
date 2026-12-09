@@ -10,6 +10,7 @@
            ヱ・ヰだけが違うなら要確認にする（Ledger.near_fragile。両読み手がそろって濁点を落とす）。
 - 読み手の癖: A・B の差が「B にだけ濁点・ヱ・ヰがある」形だけなら B を採る（crossvol.prefer_b_marks）。
            人は見ない。
+- 読み手の癖: 馬名の「△」を A だけが読んだ形（B は落とすか先頭1字違い）なら A を採る（crossvol.prefer_a_name_mark）。
 - 他巻で補完: 採った値の [不明] を、同じ馬の他の巻の値で埋めた（crossvol.fill_unknown）。
            人は見ない。評価では推定と同じ扱い（正解の字と合っているかは数える）。
 - 台帳   : 確定でなく、この行の読みのうち人が確かめた値の台帳にあるものがちょうど1種類。
@@ -31,7 +32,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.entity.crossvol import UNKNOWN, fill_unknown, flag_kind, prefer_b_marks
+from src.entity.crossvol import UNKNOWN, fill_unknown, flag_kind, prefer_a_name_mark, prefer_b_marks
 from src.entity.ledger import Ledger, add_manual_pages, from_gt
 from src.entity.link import RowInfo
 from src.entity.textutil import kansuji_to_int, norm
@@ -84,6 +85,8 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
                 stage, (val, raw) = "台帳", picked
             elif own is None and a and b and prefer_b_marks(a, b):
                 stage, val = "読み手の癖", b
+            elif own is None and f == "uma_mei" and a and b and prefer_a_name_mark(a, b):
+                stage, val = "読み手の癖", a
             elif own is None and others and len(set(others)) == 1 and others[0] in reads.values():
                 stage, val = "裏付け", others[0]
             else:
