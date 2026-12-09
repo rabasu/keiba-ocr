@@ -63,13 +63,19 @@ def _read_csv(path: Path) -> list[dict]:
 def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path,
            reader_dirs: dict[str, str] | None = None) -> list[RowInfo]:
     """reader_dirs: 読み手 → 出力フォルダ名（既定は読み手名と同じ。追加学習した読み手Bの
-    出力 B_ft を「B」として比べるときなどに使う）。"""
+    出力 B_ft を「B」として比べるときなどに使う）。巻ごとに変えるときは
+    「B_ft8u,s08a=B_ft9,s12s=B_ft9」（既定のフォルダ、続けて 巻=フォルダ）。"""
     dirs = {r: r for r in READERS}
     dirs.update(reader_dirs or {})
+
+    def folder(reader: str, vid: str) -> str:
+        default, *pairs = dirs[reader].split(",")
+        return dict(p.split("=", 1) for p in pairs).get(vid, default)
+
     rows: dict[str, RowInfo] = {}
     for vol in vols.values():
         for koma, side in vol.pages():
-            sources = {r: out_dir / dirs[r] / f"{vol.vid}_{koma:04d}_{side}.csv"
+            sources = {r: out_dir / folder(r, vol.vid) / f"{vol.vid}_{koma:04d}_{side}.csv"
                        for r in READERS}
             gt = gt_path(samples, vol, koma, side)
             if gt:

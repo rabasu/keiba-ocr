@@ -26,6 +26,12 @@ from src.volumes import (SPLITTERS, Volume, cell_layout, expand_cells,
 
 # 巻の欄構成にある新しい欄（fields.yaml に無いもの）のラベルと注記
 EXTRA_FIELD_DEFS = {
+    "uma_mei": {
+        "label": "馬名",
+        "notes": "見出し行に相当。カナが1文字ずつ縦に積まれている場合がある。馬名の下や脇に"
+                 "括弧書きの小字（舊名・改名の注記、アラブ血量。例:（舊名マイアミー）（三九・一））が"
+                 "あれば、括弧ごと印字どおり馬名の後に続けて書く（落とさない）。",
+    },
     "shori_izen": {
         "label": "勝利度数（上の小欄・前季まで）",
         "notes": "勝利度数欄の上の小欄。前季までの勝利度数（漢数字。「障」が付くことが"

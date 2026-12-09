@@ -33,6 +33,10 @@ class RowInfo:
     def values(self, f: str) -> set[str]:
         return {v for v in self.reads.get(f, {}).values() if v}
 
+    def blood(self, f: str) -> set[str]:
+        """照合用の血統の値（母馬の「（舊名フリーン）」など括弧書きの注記を外したもの。昭和8秋以降）。"""
+        return {n for n in (split_name_note(v)[0] for v in self.values(f)) if n}
+
     def names(self) -> set[str]:
         """照合用の馬名（括弧書きの注記を外したもの）。"""
         return {n for n in (split_name_note(v)[0] for v in self.values("uma_mei")) if n}
@@ -93,7 +97,7 @@ def score_pair(r1: RowInfo, r2: RowInfo) -> tuple[float, float, int, dict] | Non
             detail[f] = plus if a & b else minus
 
     for f, w in (("haha_uma", 2.0), ("chichi_uma", 1.5), ("sanchi", 0.5)):
-        s = _best_sim(r1.values(f), r2.values(f))
+        s = _best_sim(r1.blood(f), r2.blood(f))
         if s is None:
             continue
         if s >= 0.75:

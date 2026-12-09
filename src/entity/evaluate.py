@@ -221,7 +221,8 @@ def link_check(rows: list[RowInfo], horse_of: dict[str, str], gt: dict,
 
     members: dict[str, list[str]] = defaultdict(list)
     for r in rows:
-        members[horse_of[r.row_id]].append(r.row_id)
+        if (r.row_id, "uma_mei") in gt:     # 正解データのある行だけ（新しい巻はまだ無い）
+            members[horse_of[r.row_id]].append(r.row_id)
     pairs = [(a, b) for ms in members.values() for i, a in enumerate(ms) for b in ms[i + 1:]]
     bad = [(a, b) for a, b in pairs
            if not (birth(a) == birth(b) and (gt.get((a, "haha_uma")) == gt.get((b, "haha_uma"))

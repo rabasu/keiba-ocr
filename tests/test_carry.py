@@ -124,3 +124,23 @@ def test_name_note_is_ignored_for_linking_and_ketsuryou_is_evidence():
     from src.entity.link import score_pair
     s = score_pair(e2, _later(uma_mei="イワイ（二五・〇）"))
     assert s is not None and s[3]["ketsuryou"] == 1.0 and s[3]["name"] == 3.0
+
+
+def test_dam_note_is_ignored_for_linking():
+    """昭和8秋以降は母馬にも「（舊名フリーン）」のような注記が付く（実例 イワウメ）。"""
+    e = _row("v1:1", "v1", 6, 1, **BASE)
+    assert carry.strict_link(e, _later(haha_uma="雑、春風（舊名フリーン）"))[0]
+
+
+def test_value_with_note_is_not_carried():
+    """この行か登録値のどちらかに括弧書きがある欄は流用しない（印字から離れるため）。"""
+    for v1, v2 in (("雑、春風", "雑、春風（舊名フリーン）"),      # この行に注記
+                   ("雑、春風（舊名フリーン）", "雑、春雨")):       # 登録値に注記
+        r1 = _row("v1:1", "v1", 6, 1, **dict(BASE, haha_uma=v1))
+        r2 = _later(haha_uma=v2)
+        base = _cells([r1, r2], ["haha_uma"], {("v1:1", "haha_uma"): (v1, v1),
+                                               ("v2:1", "haha_uma"): (v2, v2)})
+        out = carry.carry_stages([r1, r2], {"v1:1": "h", "v2:1": "h"}, ["haha_uma"],
+                                 base, ["v1", "v2"], NO_LOOK, {})
+        c = out[("v2:1", "haha_uma")]
+        assert c.reg == "" and c.value == v2

@@ -82,10 +82,10 @@ def strict_link(earlier: RowInfo, later: RowInfo) -> tuple[bool, str]:
         s1, s2 = s2, s1
     if not s1 or not s2 or not (s1 & s2 or ("牡" in s1 and "騸" in s2)):
         return False, "性"
-    m = _best(earlier.values("haha_uma"), later.values("haha_uma"))
+    m = _best(earlier.blood("haha_uma"), later.blood("haha_uma"))
     if m is None or m < 0.75:
         return False, "母馬"
-    f = _best(earlier.values("chichi_uma"), later.values("chichi_uma"))
+    f = _best(earlier.blood("chichi_uma"), later.blood("chichi_uma"))
     if f is not None and f < 0.3:
         return False, "父馬"
     return True, ""
@@ -129,8 +129,10 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
                 looked = c.stage not in no_look
                 cc = CarryCell(v, r.row_id, f, c.stage, c.value, looked, known)
                 R = reg[h].get(f) if known and f not in NO_CARRY else None
-                if f == "uma_mei" and _has_name_note(r.reads.get(f, {})):
-                    R = None        # 改名・舊名の注記は巻ごとに変わる（版面から読む）
+                if R is not None and (_has_name_note(r.reads.get(f, {}))
+                                      or _has_name_note({"": R[0]})):
+                    R = None        # 改名・舊名・血量の注記は巻ごとに付いたり付かなかったりする
+                                    # （馬名にも母馬にも付く。版面から読む）
                 if R is not None:
                     rv, rh = R
                     cc.reg, cc.reg_human = rv, rh
