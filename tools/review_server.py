@@ -705,6 +705,45 @@ def lan_ip() -> str | None:
         return None
 
 
+def tailscale_ip() -> str | None:
+    """Tailscale の IPv4（tailscale コマンドが無い・未接続なら None）。外出先からの接続用。"""
+    try:
+        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True,
+                             timeout=3).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out[0] if out else None
+
+
+def show_qr(url: str, open_browser: bool = False) -> None:
+    """スマホで読み取るための QR コードを出す（トークン入りの URL を打たずに済む）。
+    端末に表示し、output/review_qr.svg にも保存する（--qr でブラウザに開く）。
+    qrcode が無ければ入れ方だけ表示する（pip install qrcode）。"""
+    try:
+        import qrcode
+        import qrcode.image.svg
+    except ImportError:
+        print("[server] QRコードを出すには: pip install qrcode", flush=True)
+        return
+    qr = qrcode.QRCode(border=2)
+    qr.add_data(url)
+    qr.make(fit=True)
+    svg = Path(__file__).resolve().parents[1] / "output" / "review_qr.svg"
+    svg.parent.mkdir(parents=True, exist_ok=True)
+    qr.make_image(image_factory=qrcode.image.svg.SvgPathImage).save(str(svg))
+    # 端末の背景は暗い前提: 暗いモジュール＝空白、明るいモジュール＝塗り（2文字で正方形）
+    rows = ["".join("  " if m else "██" for m in row) for row in qr.get_matrix()]
+    print(f"[server] スマホのカメラで読み取り（{url}）:")
+    try:
+        print("\n".join(rows), flush=True)
+    except UnicodeEncodeError:      # cp932 などで塗りの字が出せない端末
+        print(f"[server] この端末では表示できないので画像を開いてください: {svg}", flush=True)
+        open_browser = True
+    if open_browser:
+        import webbrowser
+        webbrowser.open(svg.as_uri())
+
+
 TOKEN_FILE = ".review_token"
 
 
@@ -771,6 +810,10 @@ def main():
     parser.add_argument("--token", default=None,
                         help="URLパスに埋めるトークン"
                              "（省略時は .review_token を再利用/生成）")
+    parser.add_argument("--qr", action="store_true",
+                        help="スマホ用URLのQRコードを画像（output/review_qr.svg）でブラウザに開く")
+    parser.add_argument("--qr-host", default=None,
+                        help="QRコードに入れるホスト（既定: Tailscale のIP、無ければLANのIP）")
     args = parser.parse_args()
 
     token = args.token or persistent_token()
@@ -781,10 +824,15 @@ def main():
     print("[server] レビューサーバを起動しました（Ctrl+C で停止）")
     print("[server] 接続URL:")
     print(f"  http://localhost:{port}/t/{token}/")
-    ip = lan_ip()
+    ip, ts = lan_ip(), tailscale_ip()
     if ip:
-        print(f"  http://{ip}:{port}/t/{token}/  （LAN / Tailscale から）")
+        print(f"  http://{ip}:{port}/t/{token}/  （LAN から）")
+    if ts and ts != ip:
+        print(f"  http://{ts}:{port}/t/{token}/  （Tailscale から。外出先でも使える）")
     sys.stdout.flush()  # バックグラウンド起動でも URL を即表示する
+    host = args.qr_host or ts or ip
+    if host:
+        show_qr(f"http://{host}:{port}/t/{token}/", open_browser=args.qr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
