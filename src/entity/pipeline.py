@@ -24,7 +24,7 @@ from src.volumes import ALL_FIELDS, Volume
 READERS = ("A", "B")
 
 LABELS = {
-    "uma_mei": "馬名", "shori_izen": "勝利度数(前季まで)", "shori_dosuu": "勝利度数",
+    "uma_mei": "馬名", "shori_izen": "勝利度数(前季まで)", "shori_dosuu": "勝利度数", "honshougaku": "本賞額",
     "shurui": "種類", "keiro": "毛色", "sei": "性", "nenrei": "年齢", "taikou": "体高",
     "sanchi": "産地", "tokuchou": "特徴", "kubun_touroku": "登録区分",
     "chichi_uma": "父馬", "haha_uma": "母馬", "haha_no_fubo": "母ノ父母",
@@ -33,7 +33,7 @@ LABELS = {
 # 優先度（人の確認の順）: 1=馬名・血統 2=産地・出走情報 3=体高・特徴
 TIER = {"uma_mei": 1, "chichi_uma": 1, "haha_uma": 1, "haha_no_fubo": 1, "shurui": 1,
         "keiro": 1, "sei": 1, "nenrei": 1,
-        "sanchi": 2, "kubun_touroku": 2, "shori_izen": 2, "shori_dosuu": 2,
+        "sanchi": 2, "kubun_touroku": 2, "shori_izen": 2, "shori_dosuu": 2, "honshougaku": 3,
         "shutsuba_club_mei": 2, "taikou": 3, "tokuchou": 3}
 
 

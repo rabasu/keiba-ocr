@@ -7,7 +7,7 @@ pilot_gt.py
 （config/volumes.yaml の layout・row_heights）で切り出したセルで出す:
 - 下書きは読み手A（Claude、output/pilot/A/）の読み。保存済みの正解データがあれば
   それを下書きにする（続きから作業できる）。
-- 読み手B（output/pilot/<B_DIR>/）の読みを第二の読みとして表示する（Aと違うセルは
+- 読み手B（output/pilot/<B_DIR または B_DIR_BY_VOL>/）の読みを第二の読みとして表示する（Aと違うセルは
   紫「B不一致」＋「B: …」の差し替えボタン、同じセルは緑「B一致」）。
 - 対象は3巻実証で評価する10項目（EVAL_FIELDS）。毛色・性・年齢は1つの欄なので、
   同じセル画像を3項目に並べて出す。
@@ -40,7 +40,10 @@ from tools.eval_csv import normalize as eval_normalize  # noqa: E402
 PID_RE = re.compile(r"^(s\d{2}[sa])_(\d{4})_(right|left)$")
 GT_DIR_REL = Path("samples") / "pilot"
 A_DIR_REL = Path("output") / "pilot" / "A"
-B_DIR = "B_ft6s"            # 第二の読みに使う読み手Bの出力（本番用モデル）
+# 第二の読みに使う読み手Bの出力。本番用モデル v9（B_ft9）は3巻の正解データで学習したので、
+# その3巻では従来どおり B_ft6s を出し、段階5以降の新しい巻（8秋・12春…）では B_ft9 を出す。
+B_DIR = "B_ft9"
+B_DIR_BY_VOL = {"s06a": "B_ft6s", "s07s": "B_ft6s", "s07a": "B_ft6s"}
 from src.entity.pipeline import PILOT_GT_FIELDS as EVAL_FIELDS  # noqa: E402
 
 
@@ -108,7 +111,7 @@ def build_html(root: Path, pid: str) -> str:
     gt = gt_csv(root, pid)
     a_path = root / A_DIR_REL / f"{pid}.csv"
     rows = _read(gt if gt.exists() else a_path)
-    b_path = root / "output" / "pilot" / B_DIR / f"{pid}.csv"
+    b_path = root / "output" / "pilot" / B_DIR_BY_VOL.get(vid, B_DIR) / f"{pid}.csv"
     b_rows = {str(r["column_index"]): r for r in _read(b_path)} if b_path.exists() else None
 
     rules = vcsv.load_rules()

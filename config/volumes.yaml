@@ -9,6 +9,10 @@
 #     （7春 koma121右・7秋 koma120右で確認。11列＝馬11頭）。
 #   - 毛色・性・年齢が1つの欄（縦1行に「栗牝七」のように続けて組まれる）。
 #     読み取り後に split: keiro_sei_nenrei で3項目に分ける。
+# - 昭和8秋・12春（layout L8、2026-12-09 凡例で確認）: 14欄。L7 の勝利度数の次に
+#   「七春以後 本賞額」の欄（漢数字の額。例「一、二〇〇」）が入る。12春は登録区分の欄の見出しが
+#   「種別」だが、中身は「十二春／日抽」で登録区分と同じ形なので kubun_touroku に入れる。
+#   12春は馬名の下に「（三六・〇）」のような括弧書きの注記が付く馬がある（意味は未確認）。
 # - 左ページの余白に節見出し（「イ 駈歩、障碍」）が縦書きで入る巻があり、列として
 #   誤検出される → segment.select_table_columns で落とす。
 #
@@ -49,6 +53,31 @@ volumes:
     header_band: [0.14, 0.22]
     layout: L7
     row_heights: [488, 65, 65, 66, 126, 65, 126, 265, 66, 246, 247, 204, 380]
+  s08a:
+    title: 競馬成績書 昭和8年秋季
+    pid: "1036445"
+    season_year: 8
+    season: 秋
+    season_order: 17
+    koma: [130, 135]
+    header_band: [0.10, 0.19]
+    layout: L8
+    # 表に下枠の線が無い（出馬登録倶楽部名の欄が下に開いている）ので pilot layout では
+    # 測れない。上の13欄は全12ページの罫線の中央値（ページ間の差は数px）、最後の欄は
+    # 文字の下端とページ下の余白から決めた（2026-12-09）。
+    row_heights: [418, 60, 61, 88, 60, 116, 60, 117, 245, 61, 229, 230, 189, 280]
+  s12s:
+    title: 競馬成績書 昭和12年春季
+    pid: "1027227"
+    season_year: 12
+    season: 春
+    season_order: 24
+    koma: [151, 155]
+    # 馬名の下半分に「（三六・〇）」の注記が添えられ、見出し帯に入ると隣の列と紛れて列を
+    # 数え違える（152右・155左で13列）。帯を馬名の上半分に絞る（2026-12-09）。
+    header_band: [0.145, 0.18]
+    layout: L8
+    row_heights: [500, 61, 63, 91, 63, 119, 62, 120, 281, 63, 234, 234, 197, 286]
 
 # 欄（物理セル）の並び。keys はそのセルから出る項目。split があるセルは
 # 読み取った文字列を src/volumes.py の分割関数で複数項目に分ける。
@@ -72,6 +101,21 @@ layouts:
     - {keys: [uma_mei], max_lines: 1}
     - {keys: [shori_izen]}
     - {keys: [shori_dosuu]}
+    - {keys: [shurui]}
+    - {keys: [keiro, sei, nenrei], split: keiro_sei_nenrei, max_lines: 1}
+    - {keys: [taikou], max_lines: 1}
+    - {keys: [sanchi]}
+    - {keys: [tokuchou]}
+    - {keys: [kubun_touroku]}
+    - {keys: [chichi_uma]}
+    - {keys: [haha_uma]}
+    - {keys: [haha_no_fubo], whole_cell: true}
+    - {keys: [shutsuba_club_mei]}
+  L8:
+    - {keys: [uma_mei], max_lines: 1}
+    - {keys: [shori_izen]}
+    - {keys: [shori_dosuu]}
+    - {keys: [honshougaku]}
     - {keys: [shurui]}
     - {keys: [keiro, sei, nenrei], split: keiro_sei_nenrei, max_lines: 1}
     - {keys: [taikou], max_lines: 1}

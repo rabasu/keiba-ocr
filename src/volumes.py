@@ -17,9 +17,10 @@ import yaml
 
 VOLUMES_YAML = Path(__file__).parent.parent / "config" / "volumes.yaml"
 
-# 全巻共通の出力項目（巻にない項目は空）。shori_izen は L7 の「前季まで」小欄。
+# 全巻共通の出力項目（巻にない項目は空）。shori_izen は L7 の「前季まで」小欄、
+# honshougaku は L8 の「七春以後 本賞額」欄。
 ALL_FIELDS = [
-    "uma_mei", "shori_izen", "shori_dosuu", "shurui", "keiro", "sei", "nenrei",
+    "uma_mei", "shori_izen", "shori_dosuu", "honshougaku", "shurui", "keiro", "sei", "nenrei",
     "taikou", "sanchi", "tokuchou", "kubun_touroku", "chichi_uma", "haha_uma",
     "haha_no_fubo", "shutsuba_club_mei",
 ]

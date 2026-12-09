@@ -29,7 +29,7 @@ BIRTH = ["nenrei"]             # 生年に換算して比べる
 # 季ごとに変わる項目は行（その巻のそのセル）ごとに決める。体高も馬の成長で変わる
 # （実測: 昭和6秋「一、五六」→ 7春・7秋「一、五八」。6秋で空欄の馬に7年の値が入る
 # 誤りも出た）ので、巻をまたいで多数決しない。
-PER_SEASON = ["shori_izen", "shori_dosuu", "taikou", "shutsuba_club_mei"]
+PER_SEASON = ["shori_izen", "shori_dosuu", "honshougaku", "taikou", "shutsuba_club_mei"]
 HORSE_FIELDS = INVARIANT + NONEMPTY + TOKENSET + BIRTH
 
 READER_PREF = {"A": 0, "B": 1}
