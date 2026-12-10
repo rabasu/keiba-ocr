@@ -239,3 +239,15 @@ def test_breed_token_fix_yields_to_other_volumes():
     cells = row_stages([old, new], {"s07a:1": "h", "s12s:1": "h"}, [f])
     assert cells[("s12s:1", f)].stage == "要確認"
     assert cells[("s07a:1", f)].stage == "確定"      # 直しで決めた値は他の巻の裏付けに使わない
+
+
+def test_kubun_year_after_volume_goes_to_human():
+    from src.entity.evaluate import kubun_after_volume, row_stages
+    assert kubun_after_volume("十三秋／札抽", 12) and not kubun_after_volume("十二秋／札抽", 12)
+    assert not kubun_after_volume("呼", 12)
+    f = "kubun_touroku"
+    r = _row("s12s:1", "s12s", 12, 1, kubun_touroku="十三秋／札抽")
+    ok = _row("s12s:2", "s12s", 12, 1, kubun_touroku="十二春／日抽")
+    cells = row_stages([r, ok], {"s12s:1": "h1", "s12s:2": "h2"}, [f])
+    assert cells[("s12s:1", f)].stage == "要確認"
+    assert cells[("s12s:2", f)].stage == "確定"

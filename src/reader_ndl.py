@@ -172,17 +172,13 @@ DASH_NAME_FIELDS = {"uma_mei", "chichi_uma", "haha_uma", "haha_no_fubo", "sanchi
                     "shutsuba_club_mei"}
 
 
-# 数字だけの名前（番号名。「トロ雑、一三八一」）は4字までで、末尾の「一」も本物
-_NUMBER_NAME = re.compile(r"(?:^|、)[一二三四五六七八九〇]{1,3}一$")
-
 
 def _strip_line_dashes(s: str, keep_trailing_after: str = _NUM_FOR_TRAIL,
-                       number_names: bool = False):
+                       trailing: bool = True):
     lead = trail = False
     while s.startswith("一") and len(s) > 1 and s[1] not in "十〇":
         s, lead = s[1:], True
-    while (s.endswith("一") and len(s) > 1 and s[-2] not in keep_trailing_after
-           and not (number_names and _NUMBER_NAME.search(s))):
+    while (trailing and s.endswith("一") and len(s) > 1 and s[-2] not in keep_trailing_after):
         s, trail = s[:-1], True
     return s, lead, trail
 
@@ -190,8 +186,10 @@ def _strip_line_dashes(s: str, keep_trailing_after: str = _NUM_FOR_TRAIL,
 def clean_dashes(value: str, field: str) -> str:
     """罫線由来の「一」を落とす（冪等）。
 
-    - 名前・産地・倶楽部: 各物理行の頭と末尾の「一」（行末の「十一」「第一」は残す）。
-      既知の取りこぼし: 名前が本当に「一」で終わる場合（第四フエドラビーノ一）。
+    - 名前・産地・倶楽部: 各物理行の頭の「一」だけ。末尾の「一」は落とさない（2026-12-10。
+      追加学習したモデルは罫線を「一」と読まなくなり、末尾を落とす規則は本物の「一」
+      （ギドラン四一・第二世ピルートノ一・鵯一）を消すだけになっていた。5巻の後処理前の読みで
+      正解データと比べ、落として正しくなるセル 0、誤りになるセル 14）。
     - 年齢: 頭と末尾（「一〇」「十一」は残す）。
     - 特徴: 行の頭・末尾、項目の頭、「前後左右・数」の前の「一」。脚の白「一白」は
       行の境目で割れていても1つだけ残す。
@@ -201,7 +199,7 @@ def clean_dashes(value: str, field: str) -> str:
         return value
     lines = value.split("／")
     if field in DASH_NAME_FIELDS:
-        out = [_strip_line_dashes(ln, number_names=True)[0] for ln in lines]
+        out = [_strip_line_dashes(ln, trailing=False)[0] for ln in lines]
         return "／".join(x for x in out if x)
     if field == "nenrei":
         return _strip_line_dashes(value.replace("／", ""), keep_trailing_after="十")[0]

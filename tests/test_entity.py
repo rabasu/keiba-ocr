@@ -193,14 +193,15 @@ def test_lattice_extends_to_wrapped_edge_column():
 
 def test_reader_b_dash_cleanup():
     from src.reader_ndl import clean_dashes as c
-    # 名前: 行頭・行末の罫線「一」を落とす。数の「第二十一」「第八一」は残す
+    # 名前: 行頭の罫線「一」を落とす。末尾の「一」は本物として残す（追加学習したモデルは
+    # 末尾に罫線の「一」を読まない。ギドラン四一・第二世ピルートノ一・鵯一）
     assert c("サラ、フリーボー／一ン", "chichi_uma") == "サラ、フリーボー／ン"
-    assert c("サラ、パーナムビ／一ユコー一", "chichi_uma") == "サラ、パーナムビ／ユコー"
+    assert c("サラ、パーナムビ／一ユコー一", "chichi_uma") == "サラ、パーナムビ／ユコー一"
+    assert c("ギド、ギドラン四一／ノ三", "haha_no_fubo") == "ギド、ギドラン四一／ノ三"
+    assert c("内サラ、第二世ピ／ルートノ一", "haha_uma") == "内サラ、第二世ピ／ルートノ一"
     assert c("内サラ、第二十一／インタグリオー", "chichi_uma") == "内サラ、第二十一／インタグリオー"
     assert c("内アア、第八一ブ／ラマンテー", "chichi_uma") == "内アア、第八一ブ／ラマンテー"
-    # 番号名（4字まで）の末尾の「一」は本物。5字になる「一」は罫線
     assert c("サラ、ダルゲチー／トロ雑、一三八一", "haha_no_fubo") == "サラ、ダルゲチー／トロ雑、一三八一"
-    assert c("サラ雑、二四二八一", "haha_no_fubo") == "サラ雑、二四二八"
     # 年齢: 位取りの「一〇」は残す
     assert c("八一", "nenrei") == "八" and c("一五一", "nenrei") == "五"
     assert c("一〇", "nenrei") == "一〇"

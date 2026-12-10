@@ -8,6 +8,7 @@
            （巻ごとの印刷の違いがほとんど。crossvol.flag_kind）。
            A・B が一致して他の巻とも矛盾しなくても、値が台帳に無く、台帳の値と濁点・半濁点／長音／
            ヱ・ヰだけが違うなら要確認にする（Ledger.near_fragile。両読み手がそろって濁点を落とす）。
+           登録区分の年が巻の年より後（12春の巻に「十三秋」）なら、一致していても要確認。
 - 読み手の癖: A・B の差が「B にだけ濁点・ヱ・ヰがある」形だけなら B を採る（crossvol.prefer_b_marks）。
            人は見ない。
 - 読み手の癖: 馬名の「△」を A だけが読んだ形（B は落とすか先頭1字違い）なら A を採る（crossvol.prefer_a_name_mark）。
@@ -28,6 +29,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +65,16 @@ def _mkey(f: str, v: str) -> str:
     return drop_name_marks(v) if f == "uma_mei" else v
 
 
+_KUBUN_YEAR = re.compile(r"^[一二三四五六七八九十]+")
+
+
+def kubun_after_volume(v: str, season_year: int) -> bool:
+    """登録区分の年（「十三秋／札抽」の十三）が巻の年より後＝ありえない（両読み手がそろって誤読）。"""
+    m = _KUBUN_YEAR.match(v or "")
+    n = kansuji_to_int(m.group()) if m else None
+    return n is not None and n > season_year
+
+
 def _agreed(r: RowInfo, f: str, breed_fix: bool = True) -> str | None:
     v = r.reads.get(f, {})
     a, b = v.get("A"), v.get("B")
@@ -96,6 +108,10 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
             if own is not None and a != b and f in B_FIRST and any(x != own for x in others):
                 # 種類トークンの直しで決めた値が他の巻の一致した値と食い違う＝両方の読みが誤りうる
                 # （12春 コマ152 左 列4: A「内洋」B「※洋」、他の4巻は「濠洋」）。人に回す
+                own = None
+            if own is not None and f == "kubun_touroku" and kubun_after_volume(own, r.season_year):
+                # 登録区分は巻をまたいで変わりうる（再登録。複数巻の馬185頭中18頭）ので他巻には寄せない。
+                # 巻の年より後の年はありえないので人に回す（12春 コマ154 右 列2: A・B とも「十三秋」）
                 own = None
             raws = r.raws.get(f, {})
             picked = ledger.pick_raw(f, reads, raws) if ledger is not None else None
