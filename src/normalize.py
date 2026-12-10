@@ -27,9 +27,32 @@ import yaml
 _VALIDATION_YAML = Path(__file__).resolve().parent.parent / "config" / "validation.yaml"
 
 
+def breed_grammar_tokens(grammar: dict) -> set[str]:
+    """品種名の合成規則（validation.yaml の shurui.breed_grammar）から作れる種類トークンの全部。
+    文法 `雑` | `[国名]?[品種名][雑]?`（tools/validate_csv._matches_breed_grammar と同じ）。"""
+    origins = [""] + list(grammar.get("origins") or [])
+    bases = list(grammar.get("bases") or [])
+    return {"雑"} | {o + b + s for o in origins for b in bases for s in ("", "雑")}
+
+
+def expand_breed_vocab(cfg: dict) -> dict:
+    """血統欄の種類トークンの語彙（breed_prefix_vocab）を、品種名の合成規則で作れるトークン全部に
+    広げる（スロット型の管理。ユーザー方針 2026-12-10）。breed_prefix_vocab に書くのは規則に
+    当てはまらない例外（「濠」単独など）だけでよい。cfg をその場で書き換えて返す。"""
+    fields = cfg.get("fields") or {}
+    grammar = (fields.get("shurui") or {}).get("breed_grammar")
+    if not grammar:
+        return cfg
+    gen = breed_grammar_tokens(grammar)
+    for frule in fields.values():
+        if isinstance(frule, dict) and "breed_prefix_vocab" in frule:
+            frule["breed_prefix_vocab"] = sorted(set(frule["breed_prefix_vocab"] or []) | gen)
+    return cfg
+
+
 def _load_config() -> dict:
     with open(_VALIDATION_YAML, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        return expand_breed_vocab(yaml.safe_load(f))
 
 
 _CFG = _load_config()

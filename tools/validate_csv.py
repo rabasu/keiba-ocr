@@ -55,8 +55,11 @@ EMPTY_REASON = "必須項目が空欄（または規約トークンのみ）"
 
 
 def load_rules(path: Path | None = None) -> dict:
+    """validation.yaml を読む。血統欄の種類トークンの語彙は品種名の合成規則で広げる
+    （src/normalize.expand_breed_vocab）。"""
+    from src.normalize import expand_breed_vocab
     with open(path or VALIDATION_YAML, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        return expand_breed_vocab(yaml.safe_load(f))
 
 
 # ---------------------------------------------------------------------------

@@ -173,3 +173,15 @@ def test_fixed_names_only_at_name_head():
     # 字数が変わる置換でも折り返しの位置を保つ
     assert f("内サラ、第二スプネ／ー／内洋、パンシー") == "内サラ、第二スプーネ／ー／内洋、パンシー"
     assert f("サラ、セントフオス／チノ／濠洋、富士川") == "サラ、セントフヲス／チノ／濠洋、富士川"
+
+
+def test_breed_vocab_is_generated_from_grammar():
+    from src.normalize import _BREED_VOCAB, snap_breed_prefix
+    from src.entity.crossvol import breed_token_fix
+    for t in ("濠アラ", "佛サラ", "内ノニ", "サラ雑", "雑", "濠"):
+        assert t in _BREED_VOCAB
+    for t in ("ナラ", "※洋", "豫洋", "サラ系", "内ア"):
+        assert t not in _BREED_VOCAB
+    # 品種としてあり得るトークンは直さない
+    assert snap_breed_prefix("濠アラ、オーバーヤ", "haha_no_fubo") == "濠アラ、オーバーヤ"
+    assert breed_token_fix("濠アラ、オーバーヤ", "洪アラ、オーバーヤ", "haha_no_fubo") is None
