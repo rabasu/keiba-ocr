@@ -168,3 +168,23 @@ def test_prefer_a_name_mark():
     assert not prefer_a_name_mark("△イクラ", "イクヲ")      # 印より後ろが違う
     assert not prefer_a_name_mark("イクラ", "ムイクラ")      # A に印が無い
     assert not prefer_a_name_mark("△イクラ", "△イクラ")
+
+
+def test_name_mark_only_counts_as_agreement():
+    from src.entity.crossvol import name_mark_only
+    from src.entity.evaluate import row_stages
+    from src.entity.ledger import Ledger
+    assert name_mark_only("△イワテフジ", "イワテフジ") == "△イワテフジ"   # B が△を落とす
+    assert name_mark_only("イワテフジ", "△イワテフジ") == "△イワテフジ"   # A が△を落とす
+    assert name_mark_only("△イワテフジ", "ムイワテフジ") is None          # 誤読は従来の「読み手の癖」
+    assert name_mark_only("△イワテフジ", "イワテフヂ") is None
+    # 台帳に△なしの値があっても、△の付いた方で確定する（12春 コマ152 左 イワテフジ）
+    r = _row("s12s:1", "s12s", 12, 1, uma_mei=("△イワテフジ", "イワテフジ"))
+    led = Ledger()
+    led.add("uma_mei", "イワテフジ")
+    for ledger in (None, led):
+        c = row_stages([r], {"s12s:1": "h1"}, ["uma_mei"], ledger)[("s12s:1", "uma_mei")]
+        assert (c.stage, c.value, c.raw) == ("確定", "△イワテフジ", "△イワテフジ")
+    r = _row("s12s:2", "s12s", 12, 1, uma_mei=("イワテフジ", "△イワテフジ"))
+    c = row_stages([r], {"s12s:2": "h2"}, ["uma_mei"], led)[("s12s:2", "uma_mei")]
+    assert (c.stage, c.value, c.raw) == ("確定", "△イワテフジ", "△イワテフジ")

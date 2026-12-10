@@ -32,7 +32,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.entity.crossvol import UNKNOWN, fill_unknown, flag_kind, prefer_a_name_mark, prefer_b_marks
+from src.entity.crossvol import (UNKNOWN, fill_unknown, flag_kind, name_mark_only, prefer_a_name_mark,
+                                 prefer_b_marks)
 from src.entity.ledger import Ledger, add_manual_pages, from_gt
 from src.entity.link import RowInfo
 from src.entity.textutil import kansuji_to_int, norm
@@ -59,7 +60,11 @@ class Cell:
 def _agreed(r: RowInfo, f: str) -> str | None:
     v = r.reads.get(f, {})
     a, b = v.get("A"), v.get("B")
-    return a if a is not None and a == b else None
+    if a is not None and a == b:
+        return a
+    if f == "uma_mei" and a and b:
+        return name_mark_only(a, b)     # △の有無だけの差は一致とみなし、△の付いた方
+    return None
 
 
 def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
@@ -113,8 +118,10 @@ def _fill_sources(r: RowInfo, f: str, members: list[RowInfo], ledger: Ledger | N
         if o.row_id == r.row_id:
             continue
         v = ledger.cells.get((o.row_id, f)) if ledger is not None else None
-        if v is None and _agreed(o, f) is not None:
-            v = o.raws.get(f, {}).get("A")
+        agreed = _agreed(o, f) if v is None else None
+        if agreed is not None:
+            rd = "B" if o.reads.get(f, {}).get("A") != agreed else "A"
+            v = o.raws.get(f, {}).get(rd)
         if v:
             out.append(v)
     return out

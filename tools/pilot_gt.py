@@ -36,6 +36,7 @@ from tools import make_review_html as mrh  # noqa: E402
 from tools import name_dict as nd  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
 from tools.eval_csv import normalize as eval_normalize  # noqa: E402
+from src.entity.crossvol import name_mark_only  # noqa: E402
 from src.normalize import unify_names  # noqa: E402
 
 PID_RE = re.compile(r"^(s\d{2}[sa])_(\d{4})_(right|left)$")
@@ -117,6 +118,11 @@ def build_html(root: Path, pid: str) -> str:
                 for r in rows]
     b_path = root / "output" / "pilot" / B_DIR_BY_VOL.get(vid, B_DIR) / f"{pid}.csv"
     b_rows = {str(r["column_index"]): r for r in _read(b_path)} if b_path.exists() else None
+    if not gt.exists() and b_rows:      # 馬名の△を B だけが読んだときは下書きも△付きに（name_mark_only）
+        for r in rows:
+            br = b_rows.get(str(r.get("column_index", "")))
+            if br and name_mark_only(r.get("uma_mei") or "", br.get("uma_mei") or "") == br.get("uma_mei"):
+                r["uma_mei"] = br["uma_mei"]
 
     rules = vcsv.load_rules()
     errata = vcsv.load_errata()
@@ -142,11 +148,11 @@ def build_html(root: Path, pid: str) -> str:
                 continue
             for f in EVAL_FIELDS:
                 bv = br.get(f, "") or ""
-                ndl_index[(idx, f)] = {
-                    "text": bv,
-                    "agree": (eval_normalize(bv, fold_variants=True)
-                              == eval_normalize(r.get(f, "") or "", fold_variants=True)),
-                }
+                av = r.get(f, "") or ""
+                agree = eval_normalize(bv, fold_variants=True) == eval_normalize(av, fold_variants=True)
+                if not agree and f == "uma_mei":   # △の有無だけの差は一致とみなす（2026-12-10 ユーザー判断）
+                    agree = name_mark_only(av.strip(), bv.strip()) is not None
+                ndl_index[(idx, f)] = {"text": bv, "agree": agree}
 
     lay, phys = _layout(vol)
     data = mrh.build_review_data(rows, lay, flag_index, flagged_only=False,

@@ -91,6 +91,19 @@ def prefer_b_marks(a: str, b: str) -> bool:
     return True
 
 
+def name_mark_only(a: str, b: str) -> str | None:
+    """2つの馬名の読みの差が、先頭の印「△」の有無だけなら △ の付いた方を返す（どちらの読み手でも）。
+    B は△を読み落とすことが一定数ある（ムなどの誤読もなく、△だけが無い）。ユーザー判断で、△の
+    有無だけの差は A・B 一致とみなし、△の付いた方に倒す（2026-12-10）。"""
+    if not a or not b or a == b:
+        return None
+    if a.startswith("△") and a[1:] == b:
+        return a
+    if b.startswith("△") and b[1:] == a:
+        return b
+    return None
+
+
 def prefer_a_name_mark(a: str, b: str) -> bool:
     """馬名の印「△」（昭和12春。地方競馬に出馬登録した古馬）を A だけが読んだ形なら True。
     B（NDLOCR-Lite）は印を落とすか別の1字（ム・ア）に読む。A は印をよく拾う（12春の実測で
