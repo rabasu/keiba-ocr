@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.prompts import load_field_schema  # noqa: E402
 from src.normalize import KOGAKI_FOLD as _KOGAKI_FOLD  # noqa: E402
+from src.normalize import unify_names  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
 
 # 優先度の低い項目（参考値として別掲する）
@@ -163,8 +164,10 @@ def main():
             if (str(idx), key) in suitei:
                 n_suitei += 1
                 continue
-            raw_expected = manual.get(key, "")
-            raw_actual = ocr.get(key, "") or ""
+            # 名前の表記の統一（血統名の読点・固定的な誤読）は正解データにも読みにも当てて比べる
+            # （正解データは統一表記で書く。統一前に出した読みもそろえる）
+            raw_expected = unify_names(manual.get(key, ""), key)
+            raw_actual = unify_names(ocr.get(key, "") or "", key)
             per_field[key]["total"] += 1
             if normalize(raw_expected) == normalize(raw_actual):
                 per_field[key]["strict"] += 1

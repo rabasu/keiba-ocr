@@ -1504,9 +1504,12 @@ def build_html(
                 for j, field in field_of.items():
                     # NDL固有の明白な誤読を比較前に機械変換（小書き→大書き・縦棒/
                     # 横棒/ホモグリフのフィールド依存変換・種類トークン閉語彙スナップ）
-                    ndl_cell_text[(idx, field)] = src_normalize.snap_breed_prefix(
-                        src_normalize.normalize_ndl(
-                            src_normalize.fold_kogaki(ndl_cells.get((idx, j), "")),
+                    # 名前の表記の統一（血統名の読点・固定的な誤読）も Claude 側と同じく当てる
+                    ndl_cell_text[(idx, field)] = src_normalize.unify_names(
+                        src_normalize.snap_breed_prefix(
+                            src_normalize.normalize_ndl(
+                                src_normalize.fold_kogaki(ndl_cells.get((idx, j), "")),
+                                field),
                             field),
                         field)
 
@@ -1574,7 +1577,7 @@ def build_html(
             idx = str(row.get("column_index", ""))
             for _j, field in field_of.items():
                 ntext = ndl_cell_text.get((idx, field), "")
-                ov = row.get(field, "") or ""
+                ov = src_normalize.unify_names(row.get(field, "") or "", field)
                 agree = (eval_normalize(ntext, fold_variants=True)
                          == eval_normalize(ov, fold_variants=True))
                 # 牛耕式スクランブル（NDLが2列の改行を失い字を並べ替えただけ）は
