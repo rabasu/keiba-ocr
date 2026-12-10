@@ -191,51 +191,6 @@ def test_lattice_extends_to_wrapped_edge_column():
     assert len(out2) == 12
 
 
-def test_reviews_override_resolution(tmp_path):
-    from src.entity import db as dbm
-    from src.entity.pipeline import apply_reviews
-    common = dict(uma_mei="イワイ", haha_uma="内洋、初音", chichi_uma="サラ、イボア",
-                  sei="牡", keiro="鹿")
-    a = _row("v6:1", "v6", 6, 13, nenrei="五", **common)
-    b = _row("v7:1", "v7", 7, 14, nenrei="七", **common)   # 年齢が食い違う → 未確定
-    rows = [a, b]
-    lk = link_rows(rows)
-    res = resolve_all(rows, lk.horse_of, {"B"})
-    assert res.row[("v7:1", "nenrei")].status == "unresolved"
-    con = dbm.connect(tmp_path / "t.sqlite")
-    # 人が昭和7の行で「六」と判断 → 生年に直して両方の行の年齢を引き直す
-    con.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?)",
-                ("v7:1", "nenrei", "六", "2026-12-05T00:00:00", 3.0, ""))
-    assert apply_reviews(con, rows, lk.horse_of, res) == 1
-    assert res.row[("v7:1", "nenrei")].value == "六"
-    assert res.row[("v6:1", "nenrei")].value == "五"
-    assert res.row[("v6:1", "nenrei")].status == "reviewed"
-
-
-def test_row_scope_review_applies_to_that_row_only(tmp_path):
-    from src.entity import db as dbm
-    from src.entity.pipeline import apply_reviews
-    common = dict(uma_mei="イワヲ", haha_uma="内洋、初音", chichi_uma="サラ、イボア",
-                  sei="牡", keiro="鹿")
-    rows = [_row("v6:1", "v6", 6, 13, nenrei="二", kubun_touroku="六秋札呼", **common),
-            _row("v7:1", "v7", 7, 14, nenrei="三", kubun_touroku="七秋札抽", **common),
-            _row("v8:1", "v8", 7, 15, nenrei="三", kubun_touroku="七秋札抽", **common)]
-    lk = link_rows(rows)
-    res = resolve_all(rows, lk.horse_of, {"B"})
-    con = dbm.connect(tmp_path / "t.sqlite")
-    # 6秋の行は原本どおり「六秋札呼」（誤植でも翻刻はそのまま）。馬全体の判断より後に当てる
-    con.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?)",
-                ("v6:1", "kubun_touroku", "六秋札呼", "2026-12-05T00:00:00", 2.0, "row"))
-    con.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?)",
-                ("v7:1", "kubun_touroku", "七秋札抽", "2026-12-05T00:00:01", 2.0, ""))
-    assert apply_reviews(con, rows, lk.horse_of, res) == 2
-    hid = lk.horse_of["v6:1"]
-    assert res.horse[(hid, "kubun_touroku")].value == "七秋札抽"
-    assert res.row[("v6:1", "kubun_touroku")].value == "六秋札呼"
-    assert res.row[("v6:1", "kubun_touroku")].status == "reviewed"
-    assert res.row[("v8:1", "kubun_touroku")].value == "七秋札抽"
-
-
 def test_reader_b_dash_cleanup():
     from src.reader_ndl import clean_dashes as c
     # 名前: 行頭・行末の罫線「一」を落とす。数の「第二十一」「第八一」は残す

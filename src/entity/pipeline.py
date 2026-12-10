@@ -16,8 +16,7 @@ from pathlib import Path
 from src.entity import db as dbm
 from src.entity import evaluate
 from src.entity.link import RowInfo, link_rows
-from src.entity.resolve import BIRTH, HORSE_FIELDS, PER_SEASON, Decision, resolve_all
-from src.entity.textutil import int_to_kansuji, kansuji_to_int
+from src.entity.resolve import HORSE_FIELDS, PER_SEASON, resolve_all
 from src.normalize import unify_names
 from src.entity.textutil import norm
 from src.volumes import ALL_FIELDS, Volume
@@ -31,11 +30,6 @@ LABELS = {
     "chichi_uma": "父馬", "haha_uma": "母馬", "haha_no_fubo": "母ノ父母",
     "shutsuba_club_mei": "出馬倶楽部",
 }
-# 優先度（人の確認の順）: 1=馬名・血統 2=産地・出走情報 3=体高・特徴
-TIER = {"uma_mei": 1, "chichi_uma": 1, "haha_uma": 1, "haha_no_fubo": 1, "shurui": 1,
-        "keiro": 1, "sei": 1, "nenrei": 1,
-        "sanchi": 2, "kubun_touroku": 2, "shori_izen": 2, "shori_dosuu": 2, "honshougaku": 3,
-        "shutsuba_club_mei": 2, "taikou": 3, "tokuchou": 3}
 
 
 # 昭和6秋以外の巻の正解データ（tools/pilot_gt.py）で人が確かめた項目。CSV には他の欄も
@@ -114,44 +108,6 @@ def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path,
     return list(rows.values())
 
 
-def apply_reviews(con, rows: list[RowInfo], horse_of: dict[str, str], res) -> int:
-    """人の判断（reviews。tools/pilot_review.py）を確定値として上書きする（状態 reviewed）。
-
-    同じ対象への判断が複数あれば新しいものを採る。note='row' の判断（巻の間で
-    食い違った行）はその行の翻刻だけに効く。年齢は「その行の年齢」として
-    記録されるので、生年に直して同じ馬の各行の年齢を引き直す。
-    """
-    by_id = {r.row_id: r for r in rows}
-    members = defaultdict(list)
-    for r in rows:
-        members[horse_of[r.row_id]].append(r)
-    n = 0
-    # 馬全体の判断を先に、行だけの判断を後に当てる（行の判断が馬の判断で消えないように）
-    for rv in con.execute("SELECT * FROM reviews ORDER BY note = 'row', decided_at"):
-        anchor, f, value = rv["anchor_row"], rv["field"], rv["value"]
-        if anchor not in by_id:
-            continue
-        d = Decision(None, value, norm(value, f), "reviewed", 0, 0, "人の判断")
-        n += 1
-        if f in PER_SEASON or rv["note"] == "row":
-            # 季ごとの項目と、巻の間で食い違った行の判断は、その行だけに効く
-            res.row[(anchor, f)] = d
-            continue
-        hid = horse_of[anchor]
-        res.horse[(hid, f)] = d
-        if f in BIRTH:
-            age = kansuji_to_int(d.norm)
-            by = by_id[anchor].season_year - age if age else None
-            for r in members[hid]:
-                v = int_to_kansuji(r.season_year - by) if by is not None and \
-                    1 <= r.season_year - by <= 40 else value
-                res.row[(r.row_id, f)] = Decision(by, v, v, "reviewed", 0, 0, "人の判断")
-        else:
-            for r in members[hid]:
-                res.row[(r.row_id, f)] = d
-    return n
-
-
 def _gt(con, raw: bool = False) -> dict[tuple[str, str], str]:
     return {(r["row_id"], r["field"]): r["raw" if raw else "norm"]
             for r in con.execute("SELECT * FROM observations WHERE reader='GT'")}
@@ -206,7 +162,6 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
                     (a, b, s, d, int(ok), repr(det)))
 
     res = resolve_all(rows, lk.horse_of, readers)
-    n_reviews = apply_reviews(con, rows, lk.horse_of, res)
     for (hid, f), d in res.horse.items():
         con.execute("INSERT INTO resolved VALUES (?,?,?,?,?,?,?,?)",
                     (hid, f, d.value, d.norm, d.status, d.n_support, d.n_rival, d.detail))
@@ -215,7 +170,7 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
                     (rid, f, d.value, d.norm, d.status, d.detail))
     con.commit()
 
-    report = build_report(con, rows, lk, res, readers, vols, seed, n_reviews)
+    report = build_report(con, rows, lk, res, readers, vols, seed)
     truth = _truth(con, lk.horse_of, vols)
     report += "\n" + evaluate.report_section(rows, lk.horse_of, truth, PILOT_GT_FIELDS,
                                              vols, samples)
@@ -286,7 +241,7 @@ def _pct(a: int, n: int) -> str:
     return f"{a / n * 100:.1f}%" if n else "-"
 
 
-def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
+def build_report(con, rows, lk, res, readers, vols, seed) -> str:
     out: list[str] = []
     w = out.append
     w("# 3巻実証 報告（自動生成）\n")
@@ -328,28 +283,16 @@ def build_report(con, rows, lk, res, readers, vols, seed, n_reviews=0) -> str:
         c = Counter(res.row[k].status for k in have)
         n = len(have)
         w(f"| {LABELS[f]}（行ごと） | - | {_pct(c['single'], n)} | {_pct(c['unresolved'], n)} |")
-    unres_h = sum(1 for d in res.horse.values() if d.status == "unresolved")
-    unres_r = sum(1 for (rid, f), d in res.row.items()
-                  if f in PER_SEASON and d.status == "unresolved")
     conflict = [(rid, f, d) for (rid, f), d in res.row.items()
                 if f not in PER_SEASON and d.status == "unresolved"
                 and res.horse[(lk.horse_of[rid], f)].status != "unresolved"]
     w("")
-    w(f"- 人が見る件数: 馬×項目 {unres_h} 件 ＋ 行×季ごとの項目 {unres_r} 件 "
-      f"＋ 巻の間で食い違った行 {len(conflict)} 件 "
-      f"＝ 1頭あたり {(unres_h + unres_r + len(conflict)) / len(members):.2f} 件"
-      f"（全体 {st['confirmed'] + st['single'] + st['unresolved']} 件中）")
-    if n_reviews:
-        secs = [r[0] for r in con.execute("SELECT seconds FROM reviews") if r[0] is not None]
-        w(f"- 人の判断を反映済み: {n_reviews} 件"
-          + (f"（1件あたり中央値 {sorted(secs)[len(secs) // 2]:.0f} 秒）" if secs else ""))
     if conflict:
         cf = Counter(f for _, f, _ in conflict)
         w("- 巻の間で食い違った行（馬の値は多数決で決まったが、その行の読みが一致しない。"
           "誤読か原本の誤植で、行の値は上書きせずその行の読みのまま）: "
           + "、".join(f"{LABELS[f]} {n}" for f, n in cf.most_common()))
-    tier = Counter(TIER[f] for (h, f), d in res.horse.items() if d.status == "unresolved")
-    w(f"- 優先度別（馬×項目）: 馬名・血統 {tier[1]} / 産地・出走 {tier[2]} / 体高・特徴 {tier[3]}\n")
+    w("")
 
     # --- 正確さ（H3・H5）。推定のセル（エラッタ kind=推定・[不明] の補完）は除く
     gt = _truth(con, lk.horse_of, vols).score
