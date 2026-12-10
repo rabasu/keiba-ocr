@@ -18,7 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from src.entity.link import RowInfo
-from src.entity.textutil import int_to_kansuji, kansuji_to_int, tokens
+from src.entity.textutil import drop_name_marks, int_to_kansuji, kansuji_to_int, tokens
 from src.volumes import KEIRO_VOCAB, SEI_VOCAB
 
 INVARIANT = ["uma_mei", "shurui", "keiro", "sei", "sanchi", "chichi_uma", "haha_uma",
@@ -101,7 +101,10 @@ def decide(votes: list[Vote], field: str) -> Decision:
         status, why = "unresolved", "支持1つ"
     if status != "unresolved" and not _valid(field, rep.norm):
         status, why = "unresolved", "検証ルール違反"
-    return Decision(top_key, rep.raw, rep.norm, status, len(top), rival,
+    value, vnorm = rep.raw, rep.norm
+    if field == "uma_mei":      # 馬の値（名寄せ・台帳の単位）は印（△）なし
+        value, vnorm = drop_name_marks(value), drop_name_marks(vnorm)
+    return Decision(top_key, value, vnorm, status, len(top), rival,
                     (why + "｜" if why else "") + summary)
 
 
@@ -120,6 +123,8 @@ def _votes(rows: list[RowInfo], field: str, readers: set[str]) -> list[Vote]:
                     key = ("?", norm)
                 else:
                     key = r.season_year - n
+            elif field == "uma_mei":
+                key = drop_name_marks(norm)     # 印（△）は巻ごとに付いたり付かなかったりする
             else:
                 key = norm
             out.append(Vote(key, r.row_id, reader, raw, norm))
@@ -136,7 +141,13 @@ def _row_decision(r: RowInfo, f: str, d: Decision, readers: set[str]) -> Decisio
     人の確認に回す。馬の値は多数決のまま。
     """
     own = _votes([r], f, readers)
-    if d.status == "unresolved" or not own or any(v.key == d.key for v in own):
+    if d.status == "unresolved" or not own:
+        return d
+    same = [v for v in own if v.key == d.key]
+    if same:
+        if f == "uma_mei":      # 馬の値は印なし。この行には印字どおり、印の付いた読みがあればそれを
+            v = max(same, key=lambda x: (x.norm != x.key, -_pref(x.reader, f)))
+            return Decision(d.key, v.raw, v.norm, d.status, d.n_support, d.n_rival, d.detail)
         return d
     od = decide(own, f)
     return Decision(od.key, od.value, od.norm, "unresolved", od.n_support, 0,

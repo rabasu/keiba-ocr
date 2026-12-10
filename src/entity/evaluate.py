@@ -36,7 +36,7 @@ from src.entity.crossvol import (UNKNOWN, fill_unknown, flag_kind, name_mark_onl
                                  prefer_b_marks)
 from src.entity.ledger import Ledger, add_manual_pages, from_gt
 from src.entity.link import RowInfo
-from src.entity.textutil import kansuji_to_int, norm
+from src.entity.textutil import drop_name_marks, kansuji_to_int, norm
 
 STAGES = ("確定", "読み手の癖", "他巻で補完", "台帳", "裏付け", "要確認")
 NO_LOOK = ("確定", "読み手の癖", "他巻で補完")     # 人が見ない段階
@@ -55,6 +55,11 @@ class Cell:
     a: str
     b: str
     raw: str = ""       # 採った読みの元の表記（「／」・旧字体を保つ）
+
+
+def _mkey(f: str, v: str) -> str:
+    """巻をまたいで比べる鍵。馬名は印（△）を外す。"""
+    return drop_name_marks(v) if f == "uma_mei" else v
 
 
 def _agreed(r: RowInfo, f: str) -> str | None:
@@ -92,8 +97,12 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
                 stage, val = "読み手の癖", b
             elif own is None and f == "uma_mei" and a and b and prefer_a_name_mark(a, b):
                 stage, val = "読み手の癖", a
-            elif own is None and others and len(set(others)) == 1 and others[0] in reads.values():
-                stage, val = "裏付け", others[0]
+            elif own is None and others and len({_mkey(f, x) for x in others}) == 1 and \
+                    any(_mkey(f, x) == _mkey(f, others[0]) for x in reads.values() if x):
+                # 他の巻の一致した値が、この行のどちらかの読みと同じ（馬名は印△を外して比べ、
+                # この行の読みを採る＝印は印字どおり）
+                stage = "裏付け"
+                val = next(x for x in (a, b) if x and _mkey(f, x) == _mkey(f, others[0]))
             else:
                 stage, val = "要確認", (b if f in B_FIRST else a)
             if raw is None:

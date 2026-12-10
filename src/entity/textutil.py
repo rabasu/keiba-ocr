@@ -36,6 +36,12 @@ NAME_MARKS = "△"
 _DROP_MARKS = str.maketrans("", "", NAME_MARKS)
 
 
+def drop_name_marks(value: str) -> str:
+    """馬名の印（△）を外す。書き起こしでは印字どおり残すが、台帳・名寄せ・巻をまたいだ多数決では
+    印なしで数える（巻ごとに付いたり付かなかったりする。ユーザー判断 2026-12-10）。"""
+    return (value or "").translate(_DROP_MARKS)
+
+
 def split_name_note(value: str) -> tuple[str, list[str]]:
     """比較用の馬名（norm 後）を、括弧書きの注記を外した馬名と注記のリストに分ける。
     翻刻（正解データ）は原本どおり注記を含めて書く。照合（同じ馬か）は注記を外した馬名で比べる

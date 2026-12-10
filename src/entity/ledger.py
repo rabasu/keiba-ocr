@@ -18,7 +18,7 @@ import csv
 from collections import defaultdict
 from pathlib import Path
 
-from src.entity.textutil import norm
+from src.entity.textutil import drop_name_marks, norm
 
 BLOOD = ("chichi_uma", "haha_uma", "haha_no_fubo")
 
@@ -53,6 +53,11 @@ def entries(raw: str, field: str) -> list[tuple[str, str, str]]:
     return [(t or "", norm(n, "uma_mei"), "／".join(g)) for (t, n), g in zip(ents, groups)]
 
 
+def _key(field: str, value_norm: str) -> str:
+    """台帳で比べる鍵。馬名は印（△）を外す（textutil.drop_name_marks）。"""
+    return drop_name_marks(value_norm) if field == "uma_mei" else value_norm
+
+
 def name_family(field: str, i: int) -> str:
     return "sire" if field == "chichi_uma" or (field == "haha_no_fubo" and i == 0) else "mare"
 
@@ -68,7 +73,7 @@ class Ledger:
     def add(self, field: str, value_norm: str, raw: str | None = None) -> None:
         fam = FAMILY.get(field)
         if fam and value_norm:
-            self.values[fam].add(value_norm)
+            self.values[fam].add(_key(field, value_norm))
         if field in BLOOD and raw:
             for i, (_, name, _) in enumerate(entries(raw, field)):
                 if name:
@@ -77,7 +82,7 @@ class Ledger:
     def __contains__(self, item: tuple[str, str]) -> bool:
         field, value_norm = item
         fam = FAMILY.get(field)
-        return bool(fam and value_norm and value_norm in self.values[fam])
+        return bool(fam and value_norm and _key(field, value_norm) in self.values[fam])
 
     def pick(self, field: str, reads: dict[str, str],
              raws: dict[str, str] | None = None) -> str | None:
@@ -91,8 +96,9 @@ class Ledger:
         """pick と同じ判定で (正規化値, 元の表記) を返す。"""
         raws = raws or {}
         hits = {v for v in reads.values() if v and (field, v) in self}
-        if len(hits) == 1:
-            v = next(iter(hits))
+        if len({_key(field, v) for v in hits}) == 1:
+            # 印（△）の有無だけが違う読みが両方当たったら、印の付いた方（書き起こしは印字どおり）
+            v = max(sorted(hits), key=lambda x: len(x) - len(_key(field, x)))
             rd = next(r for r, x in reads.items() if x == v)
             return v, raws.get(rd, v)
         if not hits and field in BLOOD and raws.get("A") and raws.get("B"):
@@ -132,8 +138,9 @@ class Ledger:
         if not fam:
             return False
         idx = self._loose_index()
-        if value_norm and value_norm not in self.values[fam] and \
-                idx.get(("v", fam, _loose(value_norm)), set()) - {value_norm}:
+        key = _key(field, value_norm)
+        if key and key not in self.values[fam] and \
+                idx.get(("v", fam, _loose(key)), set()) - {key}:
             return True
         if field in BLOOD and raw:
             for i, (_, name, _) in enumerate(entries(raw, field)):

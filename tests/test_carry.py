@@ -188,3 +188,29 @@ def test_name_mark_only_counts_as_agreement():
     r = _row("s12s:2", "s12s", 12, 1, uma_mei=("イワテフジ", "△イワテフジ"))
     c = row_stages([r], {"s12s:2": "h2"}, ["uma_mei"], led)[("s12s:2", "uma_mei")]
     assert (c.stage, c.value, c.raw) == ("確定", "△イワテフジ", "△イワテフジ")
+
+
+def test_name_mark_is_ignored_in_ledger_and_votes():
+    from src.entity.evaluate import row_stages
+    from src.entity.ledger import Ledger
+    from src.entity.resolve import resolve_all
+    led = Ledger()
+    led.add("uma_mei", "△イワテフジ")                   # 台帳は印なしで持つ
+    assert ("uma_mei", "イワテフジ") in led and ("uma_mei", "△イワテフジ") in led
+    # 台帳で決まるときも、この行の印（△）は残す
+    assert led.pick_raw("uma_mei", {"A": "△イワテフジ", "B": "ムイワテフジ"}) == ("△イワテフジ", "△イワテフジ")
+    assert led.pick_raw("uma_mei", {"A": "イワテフジ", "B": "イワテフヂ"}) == ("イワテフジ", "イワテフジ")
+    assert not led.near_fragile("uma_mei", "△イワテフジ")
+    # 巻をまたいだ多数決: 馬の値は印なし、行の値は印字どおり
+    r1 = _row("s08a:1", "s08a", 8, 2, uma_mei="イワテフジ")
+    r2 = _row("s12s:1", "s12s", 12, 1, uma_mei="△イワテフジ")
+    horse_of = {"s08a:1": "h", "s12s:1": "h"}
+    res = resolve_all([r1, r2], horse_of, {"A", "B"})
+    d = res.horse[("h", "uma_mei")]
+    assert (d.value, d.status) == ("イワテフジ", "confirmed") and "対立" not in d.detail
+    assert res.row[("s12s:1", "uma_mei")].value == "△イワテフジ"
+    assert res.row[("s08a:1", "uma_mei")].value == "イワテフジ"
+    # 裏付け: 他の巻の一致値と印を外して同じ読みを、この行の表記のまま採る
+    r3 = _row("s12s:2", "s12s", 12, 1, uma_mei=("△イワテフジ", "△イワテフヂ"))
+    c = row_stages([r1, r3], {"s08a:1": "h", "s12s:2": "h"}, ["uma_mei"])[("s12s:2", "uma_mei")]
+    assert (c.stage, c.value) == ("裏付け", "△イワテフジ")
