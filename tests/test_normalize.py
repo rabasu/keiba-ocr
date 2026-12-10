@@ -178,9 +178,9 @@ def test_fixed_names_only_at_name_head():
 def test_breed_vocab_is_generated_from_grammar():
     from src.normalize import _BREED_VOCAB, snap_breed_prefix
     from src.entity.crossvol import breed_token_fix
-    for t in ("濠アラ", "佛サラ", "内ノニ", "サラ雑", "雑", "濠"):
+    for t in ("濠アラ", "佛サラ", "内ノニ", "サラ雑", "雑", "濠", "サラ系", "アラ系"):
         assert t in _BREED_VOCAB
-    for t in ("ナラ", "※洋", "豫洋", "サラ系", "内ア"):
+    for t in ("ナラ", "※洋", "豫洋", "内ア", "系", "臺サラ"):
         assert t not in _BREED_VOCAB
     # 品種としてあり得るトークンは直さない
     assert snap_breed_prefix("濠アラ、オーバーヤ", "haha_no_fubo") == "濠アラ、オーバーヤ"

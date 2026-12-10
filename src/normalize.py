@@ -29,10 +29,12 @@ _VALIDATION_YAML = Path(__file__).resolve().parent.parent / "config" / "validati
 
 def breed_grammar_tokens(grammar: dict) -> set[str]:
     """品種名の合成規則（validation.yaml の shurui.breed_grammar）から作れる種類トークンの全部。
-    文法 `雑` | `[国名]?[品種名][雑]?`（tools/validate_csv._matches_breed_grammar と同じ）。"""
+    文法 `雑` | `[国名]?[品種名][接尾]?`（接尾は suffixes。雑・系。tools/validate_csv._matches_breed_grammar
+    と同じ）。"""
     origins = [""] + list(grammar.get("origins") or [])
     bases = list(grammar.get("bases") or [])
-    return {"雑"} | {o + b + s for o in origins for b in bases for s in ("", "雑")}
+    suffixes = [""] + list(grammar.get("suffixes") or ["雑"])
+    return {"雑"} | {o + b + s for o in origins for b in bases for s in suffixes}
 
 
 def expand_breed_vocab(cfg: dict) -> dict:

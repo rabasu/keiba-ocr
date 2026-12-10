@@ -206,7 +206,7 @@ def _check_breed_prefixes(value: str, frule: dict, rules: dict) -> list[str]:
 
 
 def _matches_breed_grammar(value: str, cfg: dict) -> bool:
-    """種類名の合成規則に適合するか。文法 `雑` | `[国名]?[品種名][雑]?`。
+    """種類名の合成規則に適合するか。文法 `雑` | `[国名]?[品種名][接尾]?`（接尾は cfg["suffixes"]、既定は雑）。
 
     value は正規化済み（旧字体 雜→雑・fold・「／」除去済み）を想定。
     国名は cfg["origins"]（実績のある1字の国名/内国産のみ）、品種名は cfg["bases"]。
@@ -219,8 +219,9 @@ def _matches_breed_grammar(value: str, cfg: dict) -> bool:
         return True
     origins = set(cfg.get("origins") or [])
     bases = set(cfg.get("bases") or [])
-    # 末尾の「雑」を任意で剥がす（品種名+雑）
-    core = value[:-1] if (value.endswith("雑") and len(value) > 1) else value
+    suffixes = set(cfg.get("suffixes") or ["雑"])
+    # 末尾の接尾（雑・系）を任意で剥がす（品種名+雑・品種名+系）
+    core = value[:-1] if (value[-1] in suffixes and len(value) > 1) else value
     # 先頭の国名（1字）を任意で剥がす（国名+品種名）
     if core and core[0] in origins:
         core = core[1:]
