@@ -69,7 +69,10 @@ _KUBUN_YEAR = re.compile(r"^[一二三四五六七八九十]+")
 
 
 def kubun_after_volume(v: str, season_year: int) -> bool:
-    """登録区分の年（「十三秋／札抽」の十三）が巻の年より後＝ありえない（両読み手がそろって誤読）。"""
+    """登録区分の年（「十三秋／札抽」の十三）が巻の年より後＝ありえない（両読み手がそろって誤読）。
+
+    季は比べない: 春の巻に同じ年の秋の登録が載る（秋の抽籤馬として先に登録だけされた未出走馬。
+    12春 コマ154 イマイギオン・イサム「十二秋／札抽」、ユーザー確認）。"""
     m = _KUBUN_YEAR.match(v or "")
     n = kansuji_to_int(m.group()) if m else None
     return n is not None and n > season_year
