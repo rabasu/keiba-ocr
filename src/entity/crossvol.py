@@ -91,6 +91,45 @@ def prefer_b_marks(a: str, b: str) -> bool:
     return True
 
 
+def _breed_token(tok: str, raw: str) -> str:
+    """名前の種類トークン（旧字体は新字体に畳む）。語彙に無いトークンは split_pedigree が空にするので、
+    元の文字列の最初の読点より前を採る。"""
+    from src.normalize import _FOLD_TABLE
+    t = tok or (raw.split("、", 1)[0] if "、" in raw else "")
+    return t.translate(_FOLD_TABLE)
+
+
+def breed_token_fix(raw_a: str, raw_b: str, field: str) -> str | None:
+    """血統欄の2つの読みの差が、種類トークンの誤読だけなら、正しい方の読み手（"A"/"B"）を返す。
+
+    条件（ユーザー提案 2026-12-10）: 名前の数と名前がすべて同じで、違う種類トークンはどれも
+    「片方は語彙（breed_prefix_vocab、閉集合）にあり、もう片方は語彙に無く、字数が同じで1字違い」。
+    直す側が1つに決まるときだけ（A と B が別々の名前で誤っているものは決めない）。
+    例: 12春 コマ154 右 列4 母ノ父母 A「サラ、ガロン」B「ナラ、ガロン」→ A。"""
+    from src.entity.ledger import entries
+    from src.normalize import _BREED_VOCAB
+    vocab = set(_BREED_VOCAB)
+    ea, eb = entries(raw_a, field), entries(raw_b, field)
+    if not ea or len(ea) != len(eb):
+        return None
+    sides = set()
+    for (ta, na, xa), (tb, nb, xb) in zip(ea, eb):
+        if na != nb:
+            return None
+        ta, tb = _breed_token(ta, xa), _breed_token(tb, xb)
+        if ta == tb:
+            continue
+        if len(ta) != len(tb) or sum(x != y for x, y in zip(ta, tb)) != 1:
+            return None
+        if ta in vocab and tb not in vocab:
+            sides.add("A")
+        elif tb in vocab and ta not in vocab:
+            sides.add("B")
+        else:
+            return None
+    return sides.pop() if len(sides) == 1 else None
+
+
 def name_mark_only(a: str, b: str) -> str | None:
     """2つの馬名の読みの差が、先頭の印「△」の有無だけなら △ の付いた方を返す（どちらの読み手でも）。
     B は△を読み落とすことが一定数ある（ムなどの誤読もなく、△だけが無い）。ユーザー判断で、△の

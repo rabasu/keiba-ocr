@@ -32,7 +32,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.entity.crossvol import (UNKNOWN, fill_unknown, flag_kind, name_mark_only, prefer_a_name_mark,
+from src.entity.crossvol import (UNKNOWN, breed_token_fix, fill_unknown, flag_kind, name_mark_only,
+                                 prefer_a_name_mark,
                                  prefer_b_marks)
 from src.entity.ledger import Ledger, add_manual_pages, from_gt
 from src.entity.link import RowInfo
@@ -62,13 +63,18 @@ def _mkey(f: str, v: str) -> str:
     return drop_name_marks(v) if f == "uma_mei" else v
 
 
-def _agreed(r: RowInfo, f: str) -> str | None:
+def _agreed(r: RowInfo, f: str, breed_fix: bool = True) -> str | None:
     v = r.reads.get(f, {})
     a, b = v.get("A"), v.get("B")
     if a is not None and a == b:
         return a
     if f == "uma_mei" and a and b:
         return name_mark_only(a, b)     # △の有無だけの差は一致とみなし、△の付いた方
+    if breed_fix and f in B_FIRST and a and b:   # 種類トークンの語彙外1字違いだけの差は、語彙にある方
+        raws = r.raws.get(f, {})
+        side = breed_token_fix(raws.get("A") or a, raws.get("B") or b, f)
+        if side:
+            return v[side]
     return None
 
 
@@ -83,9 +89,14 @@ def row_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
             reads = r.reads.get(f, {})
             a, b = reads.get("A") or "", reads.get("B") or ""
             own = _agreed(r, f)
+            # 他の巻の裏付けには、種類トークンの直し（breed_token_fix）で決めた値は使わない
             others = [] if f in NO_CROSS else [
-                x for x in (_agreed(o, f) for o in members[horse_of[r.row_id]]
+                x for x in (_agreed(o, f, breed_fix=False) for o in members[horse_of[r.row_id]]
                             if o.row_id != r.row_id) if x is not None]
+            if own is not None and a != b and f in B_FIRST and any(x != own for x in others):
+                # 種類トークンの直しで決めた値が他の巻の一致した値と食い違う＝両方の読みが誤りうる
+                # （12春 コマ152 左 列4: A「内洋」B「※洋」、他の4巻は「濠洋」）。人に回す
+                own = None
             raws = r.raws.get(f, {})
             picked = ledger.pick_raw(f, reads, raws) if ledger is not None else None
             raw = None

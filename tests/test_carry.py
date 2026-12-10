@@ -214,3 +214,28 @@ def test_name_mark_is_ignored_in_ledger_and_votes():
     r3 = _row("s12s:2", "s12s", 12, 1, uma_mei=("△イワテフジ", "△イワテフヂ"))
     c = row_stages([r1, r3], {"s08a:1": "h", "s12s:2": "h"}, ["uma_mei"])[("s12s:2", "uma_mei")]
     assert (c.stage, c.value) == ("裏付け", "△イワテフジ")
+
+
+def test_breed_token_fix():
+    from src.entity.crossvol import breed_token_fix as fix
+    from src.entity.evaluate import row_stages
+    f = "haha_no_fubo"
+    assert fix("サラ、ガロン／内サラ、第六ウエツ／トセール", "ナラ、ガロン／内サラ、第六ウエツ／トセール", f) == "A"
+    assert fix("豫洋、ブルダイン", "濠洋、ブルダイン", "haha_uma") == "B"
+    assert fix("サラ、ガロン", "ナラ、ガロソ", f) is None          # 名前も違う
+    assert fix("サラ、ガロン", "内アラ、ガロン", f) is None        # 字数が違う
+    assert fix("サラ、ガロン", "アラ、ガロン", f) is None          # どちらも語彙にある
+    assert fix("ナラ、ガロン／内洋、春", "サラ、ガロン／林洋、春", f) is None   # 直す側が割れる
+    r = _row("s12s:1", "s12s", 12, 1, haha_no_fubo=("サラ、ガロン／内洋、春", "ナラ、ガロン／内洋、春"))
+    c = row_stages([r], {"s12s:1": "h"}, [f])[("s12s:1", f)]
+    assert c.stage == "確定" and c.raw == "サラ、ガロン／内洋、春"
+
+
+def test_breed_token_fix_yields_to_other_volumes():
+    from src.entity.evaluate import row_stages
+    f = "haha_no_fubo"
+    old = _row("s07a:1", "s07a", 7, 2, haha_no_fubo="サラ、イボア／濠洋、水穂")
+    new = _row("s12s:1", "s12s", 12, 1, haha_no_fubo=("サラ、イボア／内洋、水穂", "サラ、イボア／※洋、水穂"))
+    cells = row_stages([old, new], {"s07a:1": "h", "s12s:1": "h"}, [f])
+    assert cells[("s12s:1", f)].stage == "要確認"
+    assert cells[("s07a:1", f)].stage == "確定"      # 直しで決めた値は他の巻の裏付けに使わない

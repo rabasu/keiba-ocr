@@ -36,7 +36,7 @@ from tools import make_review_html as mrh  # noqa: E402
 from tools import name_dict as nd  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
 from tools.eval_csv import normalize as eval_normalize  # noqa: E402
-from src.entity.crossvol import name_mark_only  # noqa: E402
+from src.entity.crossvol import breed_token_fix, name_mark_only  # noqa: E402
 from src.normalize import unify_names  # noqa: E402
 
 PID_RE = re.compile(r"^(s\d{2}[sa])_(\d{4})_(right|left)$")
@@ -46,6 +46,7 @@ A_DIR_REL = Path("output") / "pilot" / "A"
 # その3巻では従来どおり B_ft6s を出し、段階5以降の新しい巻（8秋・12春…）では B_ft9 を出す。
 B_DIR = "B_ft9"
 B_DIR_BY_VOL = {"s06a": "B_ft6s", "s07s": "B_ft6s", "s07a": "B_ft6s"}
+BLOOD_FIELDS = ("chichi_uma", "haha_uma", "haha_no_fubo")
 from src.entity.pipeline import PILOT_GT_FIELDS as EVAL_FIELDS  # noqa: E402
 
 
@@ -126,6 +127,9 @@ def build_html(root: Path, pid: str) -> str:
             br = b_rows.get(str(r.get("column_index", "")))
             if br and name_mark_only(r.get("uma_mei") or "", br.get("uma_mei") or "") == br.get("uma_mei"):
                 r["uma_mei"] = br["uma_mei"]
+            for f in BLOOD_FIELDS:      # 種類トークンを A だけが語彙外に誤読したら下書きは B（breed_token_fix）
+                if br and breed_token_fix(r.get(f) or "", br.get(f) or "", f) == "B":
+                    r[f] = br[f]
 
     rules = vcsv.load_rules()
     errata = vcsv.load_errata()
@@ -155,6 +159,8 @@ def build_html(root: Path, pid: str) -> str:
                 agree = eval_normalize(bv, fold_variants=True) == eval_normalize(av, fold_variants=True)
                 if not agree and f == "uma_mei":   # △の有無だけの差は一致とみなす（2026-12-10 ユーザー判断）
                     agree = name_mark_only(av.strip(), bv.strip()) is not None
+                if not agree and f in BLOOD_FIELDS:  # 種類トークンの語彙外1字違いだけの差（breed_token_fix）
+                    agree = breed_token_fix(av, bv, f) is not None
                 ndl_index[(idx, f)] = {"text": bv, "agree": agree}
 
     lay, phys = _layout(vol)
