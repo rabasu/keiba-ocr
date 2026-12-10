@@ -118,6 +118,9 @@ def build_html(root: Path, pid: str) -> str:
                 for r in rows]
     b_path = root / "output" / "pilot" / B_DIR_BY_VOL.get(vid, B_DIR) / f"{pid}.csv"
     b_rows = {str(r["column_index"]): r for r in _read(b_path)} if b_path.exists() else None
+    if b_rows:      # B の読みにも名前の表記の統一（血統名の読点・固定的な誤読）を当ててから比べ・出す
+        b_rows = {i: {k: (unify_names(v, k) if isinstance(v, str) else v) for k, v in r.items()}
+                  for i, r in b_rows.items()}
     if not gt.exists() and b_rows:      # 馬名の△を B だけが読んだときは下書きも△付きに（name_mark_only）
         for r in rows:
             br = b_rows.get(str(r.get("column_index", "")))
@@ -148,7 +151,7 @@ def build_html(root: Path, pid: str) -> str:
                 continue
             for f in EVAL_FIELDS:
                 bv = br.get(f, "") or ""
-                av = r.get(f, "") or ""
+                av = unify_names(r.get(f, "") or "", f)
                 agree = eval_normalize(bv, fold_variants=True) == eval_normalize(av, fold_variants=True)
                 if not agree and f == "uma_mei":   # △の有無だけの差は一致とみなす（2026-12-10 ユーザー判断）
                     agree = name_mark_only(av.strip(), bv.strip()) is not None
