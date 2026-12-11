@@ -301,8 +301,10 @@ class LineDetector:
             k = int(((x0 + x1) / 2) // w)
             cx = (x0 + x1) / 2 - k * w
             # 中心がセルの端に寄った箱は隣の列のはみ出し（3巻の全ページで端から8px未満の
-            # 箱6本はすべてそれ。本物の行は12px以上内側）
-            if 0 <= k < n and EDGE_PX <= cx <= w - EDGE_PX:
+            # 箱6本はすべてそれ。本物の行は12px以上内側）。セルの幅はそろっていない
+            # （左へのはみ出しを広げたセルがある）ので、右端はそのセル自身の幅で見る
+            cw = cells[n - 1 - k].shape[1] if 0 <= k < n else w
+            if 0 <= k < n and EDGE_PX <= cx <= cw - EDGE_PX:
                 per[n - 1 - k].append((x0 - k * w, y0, x1 - k * w, y1, float(d["confidence"])))
         out = []
         for boxes in per:

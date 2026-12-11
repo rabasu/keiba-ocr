@@ -1075,7 +1075,7 @@ def cells_with_left_overflow(page_bgr: np.ndarray, bounds: "ColumnBounds", rules
     """crop_cells と同じセルを返す。ただし extend が真のセルで、字が窓の左端を越えていれば
     左へ広げる（そのセルだけ幅が広くなる）。"""
     import dataclasses
-    pitch = bounds.half_width * 2
+    pitch = bounds.half_width * 2 - 12    # 窓の幅は列の間隔＋両側の余白 6px（build_column_bounds）
     ext = int(np.ceil(OVERFLOW_MAX_FRAC * pitch)) + 4
     base = crop_column_dewarped(page_bgr, bounds)
     wide = crop_column_dewarped(page_bgr, dataclasses.replace(
