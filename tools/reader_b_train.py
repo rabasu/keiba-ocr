@@ -202,7 +202,7 @@ def cmd_make_data(args) -> None:
                 parts = value.split("／")
                 stats["cells"] += 1
                 boxes = det_boxes[j][ci] if j in det_boxes else []
-                union = union_lines(cell_img, boxes) if boxes else []
+                union = union_lines(cell_img, boxes, min_ink=cell["residual_min_ink"]) if boxes else []
                 if len(lines) != len(parts) and len(union) == len(parts):
                     # 行分割では行数が合わず、行検出の箱（＋箱の外に残った「ー」など）なら合うセル
                     # （行どうしが接して組まれた母ノ父母など）。読み取り（read_page）と同じ切り方

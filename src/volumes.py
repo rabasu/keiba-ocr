@@ -59,6 +59,9 @@ class Volume:
     crop: tuple[int, int, int, int] | None = None
     split: str = "center"
     personal: bool = False      # 個人送信資料（IIIF で取れない。画像は git に入れない）
+    # 字の大きさ（元の巻＝1）。画素の面積で決めた閾値（1字だけの「ー」の行を拾うインク量）を
+    # glyph_scale² 倍する。別の所蔵で字が小さい画像用（12春の個人送信版は 0.857）
+    glyph_scale: float = 1.0
 
     def orig_koma(self, koma: int) -> int:
         """この所蔵のコマ → 元の巻のコマ（copy_of が無ければそのまま）。"""
@@ -102,19 +105,33 @@ def load_volumes(include_copies: bool = False) -> dict[str, Volume]:
             crop=tuple(v["crop"]) if v.get("crop") else None,
             split=v.get("split", "center"),
             personal=bool(v.get("personal")),
+            glyph_scale=float(v.get("glyph_scale", 1.0)),
         )
     return out
 
 
+NARROW_LINE_MIN_INK = 60.0   # segment.detect_cell_line_bands の min_narrow_ink の既定と同じ
+GLYPH_SCALED_SPLIT_KEYS = {"uma_mei", "chichi_uma", "haha_uma"}
+
+
 def cell_layout(vol: Volume) -> list[dict]:
-    """欄の並び。各要素は {keys, max_lines, whole_cell, split}。"""
+    """欄の並び。各要素は {keys, max_lines, whole_cell, split, min_ink, residual_min_ink}。
+
+    min_ink は行分割で細い帯（1字だけの「ー」の行）を拾うインク量の下限、residual_min_ink は
+    行検出の箱の外に残ったインクを行にする下限。字の大きさ（glyph_scale）に合わせて下げるのは
+    「ー」の折り返しがある名前の欄だけ: 他の欄では漢字の画の切れ端（種類「内」の左の縦画、
+    インク量は「ー」と同じ）を行にしてしまう。母ノ父母は箱の外の残りだけ下げる（行分割の帯が
+    増えると、箱で切るか行分割で切るかの比べ方が変わって別のセルが崩れた。12春の個人送信版で実測）。"""
     cells = _load()["layouts"][vol.layout_name]
+    scaled = NARROW_LINE_MIN_INK * vol.glyph_scale ** 2
     return [
         {
             "keys": list(c["keys"]),
             "max_lines": c.get("max_lines"),
             "whole_cell": bool(c.get("whole_cell", False)),
             "split": c.get("split"),
+            "min_ink": scaled if set(c["keys"]) <= GLYPH_SCALED_SPLIT_KEYS else NARROW_LINE_MIN_INK,
+            "residual_min_ink": scaled,
         }
         for c in cells
     ]

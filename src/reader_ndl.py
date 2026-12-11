@@ -242,7 +242,8 @@ SIDE_SPLIT_KEYS = {"haha_no_fubo", "uma_mei"}
 
 def cell_lines(cell_img: np.ndarray, cell: dict) -> list[np.ndarray]:
     """セル画像を右→左の行画像に分ける（読み取りと教材づくりで共通）。"""
-    lines = segment.split_cell_lines(cell_img, max_lines=cell["max_lines"])
+    lines = segment.split_cell_lines(cell_img, max_lines=cell["max_lines"],
+                                     min_narrow_ink=cell.get("min_ink", RESIDUAL_MIN_INK))
     env = os.environ.get("NDLOCR_SIDE_SPLIT")
     keys = set(filter(None, env.split(","))) if env is not None else SIDE_SPLIT_KEYS
     if set(cell["keys"]) & keys:
@@ -324,7 +325,8 @@ RESIDUAL_BOX_MARGIN = 2      # 箱の左右をこれだけ広げてから外を�
 
 
 def residual_spans(cell_img: np.ndarray, boxes: list[tuple], rule_margin: int = 8,
-                   rule_run_px: int = 60, edge_clip_width: int = 20) -> list[tuple[int, int]]:
+                   rule_run_px: int = 60, edge_clip_width: int = 20,
+                   min_ink: float = RESIDUAL_MIN_INK) -> list[tuple[int, int]]:
     """行検出の箱が覆っていない x 範囲に残ったインクの帯（行検出が拾わない1字だけの「ー」、
     箱の漏れた行）。罫線・セル端のはみ込み・シミは segment.detect_cell_line_bands と同じ基準で捨てる。"""
     gray = cv2.cvtColor(cell_img, cv2.COLOR_BGR2GRAY)
@@ -357,9 +359,9 @@ def residual_spans(cell_img: np.ndarray, boxes: list[tuple], rule_margin: int = 
     for x0, x1 in runs:
         lab = labels[:, x0:x1]
         sizes = np.bincount(lab[lab > 0], minlength=n_lab)   # 帯の中にある各塊の画素数
-        if sizes.max(initial=0) < RESIDUAL_MIN_INK:
+        if sizes.max(initial=0) < min_ink:
             continue
-        if x1 - x0 < 3 or dens[x0:x1].sum() < RESIDUAL_MIN_INK:
+        if x1 - x0 < 3 or dens[x0:x1].sum() < min_ink:
             continue                                   # シミ・画の欠片
         if (x0 <= 1 or x1 >= w - 1) and x1 - x0 < edge_clip_width:
             continue                                   # セル端で切られた隣の列のはみ込み
@@ -369,13 +371,14 @@ def residual_spans(cell_img: np.ndarray, boxes: list[tuple], rule_margin: int = 
     return out
 
 
-def union_lines(cell_img: np.ndarray, boxes: list[tuple], pad: int = 3) -> list[np.ndarray]:
+def union_lines(cell_img: np.ndarray, boxes: list[tuple], pad: int = 3,
+                min_ink: float = RESIDUAL_MIN_INK) -> list[np.ndarray]:
     """行検出の箱で切った行に、箱の外に残った帯（全高で切る）を足し、右→左に並べる。"""
     h, w = cell_img.shape[:2]
     items = [((x0 + x1) / 2, cell_img[max(0, y0 - 2):y1 + 2, max(0, x0 - 1):min(w, x1 + 1)])
              for x0, y0, x1, y1 in boxes]
     items += [((x0 + x1) / 2, cell_img[:, max(0, x0 - pad):min(w, x1 + pad)])
-              for x0, x1 in residual_spans(cell_img, boxes)]
+              for x0, x1 in residual_spans(cell_img, boxes, min_ink=min_ink)]
     return [im for _, im in sorted(items, key=lambda t: -t[0])]
 
 
@@ -429,7 +432,8 @@ def read_page(
             px = 0 if set(cell["keys"]) & NO_TRIM_KEYS else TRIM_PX
             texts, cs = _read_lines(reader, cell_lines(cell_img, cell), cell["keys"], px)
             boxes = det_boxes[j][ci] if j in det_boxes else []
-            union = union_lines(cell_img, boxes) if boxes and UNION_CUT else []
+            union = (union_lines(cell_img, boxes, min_ink=cell["residual_min_ink"])
+                     if boxes and UNION_CUT else [])
             if len(union) > len(texts):
                 # 箱と、箱の外に残ったインク（行検出が拾わない1字だけの「ー」など）で数えた行が、
                 # 行分割より多い（行どうしが接している・「ー」が隣の行と2px以内で接している）

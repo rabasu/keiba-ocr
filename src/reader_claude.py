@@ -130,7 +130,8 @@ def page_cell_lines(page_bgr: np.ndarray, vol: Volume,
             if only_fields and (cell["split"] or cell["keys"][0]) not in only_fields:
                 cell_lines.append([])
                 continue
-            lines = segment.split_cell_lines(c, max_lines=cell["max_lines"])
+            lines = segment.split_cell_lines(c, max_lines=cell["max_lines"],
+                                             min_narrow_ink=cell["min_ink"])
             if cell["whole_cell"]:
                 cell_lines.append([c] if lines else [])
             else:

@@ -1151,6 +1151,7 @@ def split_cell_lines(
     max_line_width: int = 40,
     group_gap: int = 15,
     max_lines: int | None = None,
+    min_narrow_ink: float = 60.0,
 ) -> list[np.ndarray]:
     """
     セル画像内の縦書きの「行」（縦のテキストライン）を検出し、
@@ -1171,7 +1172,7 @@ def split_cell_lines(
     spans = split_cell_line_spans(
         cell_bgr, min_ink=min_ink, min_width=min_width, merge_gap=merge_gap,
         rule_margin=rule_margin, max_line_width=max_line_width,
-        group_gap=group_gap, max_lines=max_lines,
+        group_gap=group_gap, max_lines=max_lines, min_narrow_ink=min_narrow_ink,
     )
     w = cell_bgr.shape[1]
     return [
@@ -1188,6 +1189,7 @@ def split_cell_line_spans(
     max_line_width: int = 40,
     group_gap: int = 15,
     max_lines: int | None = None,
+    min_narrow_ink: float = 60.0,
 ) -> list[tuple[int, int]]:
     """
     split_cell_lines が切り出す行の x 範囲 (x0, x1) を読み順（右→左）で返す。
@@ -1197,6 +1199,7 @@ def split_cell_line_spans(
     bands, col_density = detect_cell_line_bands(
         cell_bgr, min_ink=min_ink, min_width=min_width,
         merge_gap=merge_gap, rule_margin=rule_margin, group_gap=group_gap,
+        min_narrow_ink=min_narrow_ink,
     )
     if not bands:
         return []
