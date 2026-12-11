@@ -313,3 +313,46 @@ def test_kubun_year_after_volume_goes_to_human():
     cells = row_stages([r, ok], {"s12s:1": "h1", "s12s:2": "h2"}, [f])
     assert cells[("s12s:1", f)].stage == "要確認"
     assert cells[("s12s:2", f)].stage == "確定"
+
+
+def test_dam_sire_recheck_when_registered_value_unconfirmed():
+    """父馬・母馬: 登録値を人が確かめておらず、A=B で違う値が読めたら見直し候補（7春 イナズマ 大瀧→大龍）。
+    人が確かめた登録値なら注記のまま。"""
+    r1 = _row("v1:1", "v1", 6, 1, **dict(BASE, haha_uma="内アア、大瀧"))
+    r2 = _later(haha_uma="内アア、大龍")
+    vals = {("v1:1", "haha_uma"): ("内アア、大瀧", "内アア、大瀧"),
+            ("v2:1", "haha_uma"): ("内アア、大龍", "内アア、大龍")}
+    c = _run([r1, r2], ["haha_uma"], vals)[("v2:1", "haha_uma")]
+    assert (c.stage, c.looked, c.read) == ("見直し候補", True, "内アア、大龍")
+    base = _cells([r1, r2], ["haha_uma"], vals)
+    base[("v1:1", "haha_uma")].stage = "要確認"          # 初回に人が見た
+    out = carry.carry_stages([r1, r2], {"v1:1": "h", "v2:1": "h"}, ["haha_uma"], base,
+                             ["v1", "v2"], NO_LOOK, {("v1:1", "haha_uma"): "内アア、大瀧"})
+    c = out[("v2:1", "haha_uma")]
+    assert (c.stage, c.looked, c.note) == ("登録値", False, "内アア、大龍")
+
+
+def test_variant_pairs_are_name_level():
+    r1 = _row("v1:1", "v1", 6, 1, **dict(BASE, chichi_uma="サラ、ライトアスセンシヨン"))
+    r2 = _later(chichi_uma="サラ、ライトアツスセンシヨン")
+    vals = {("v1:1", "chichi_uma"): ("サラ、ライトアスセンシヨン",) * 2,
+            ("v2:1", "chichi_uma"): ("サラ、ライトアツスセンシヨン",) * 2,
+            ("v1:1", "uma_mei"): ("イワイ", "イワイ"), ("v2:1", "uma_mei"): ("イワイ", "イワイ")}
+    cells = _run([r1, r2], ["uma_mei", "chichi_uma"], vals)
+    v = carry.variant_pairs(cells)
+    assert [(x["read"], x["registered"], x["horse"]) for x in v] == \
+        [("ライトアツスセンシヨン", "ライトアスセンシヨン", "イワイ")]
+    assert carry.blood_names("濠、ヒンドスタン雑、ミス") == ["ヒンドスタン", "ミス"]
+
+
+def test_promote_variants_candidates():
+    from collections import Counter
+    from tools import promote_fixed as pf
+    rows = [{"read": "第四綾浪", "registered": "第四綾波", "field": "haha_uma", "vid": "v2",
+             "horse": "イワイ", "reg_human": "0"},
+            {"read": "ソツソー", "registered": "[不明]", "field": "haha_no_fubo", "vid": "v2",
+             "horse": "イチ", "reg_human": "1"}]
+    c = pf.variant_candidates(rows, Counter({"綾浪": 8, "綾波": 2}), {})
+    assert len(c) == 1                               # [不明] は外す
+    assert (c[0]["read"], c[0]["registered"], c[0]["n_read"], c[0]["n_reg"]) == \
+        ("綾浪", "綾波", 8, 2)                       # 「第◯」は両方から外して名前で数える

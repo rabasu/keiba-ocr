@@ -482,7 +482,8 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
                 fields: list[str], vols: dict, samples: Path | None, path: Path) -> None:
     """データの層の出力（設計書「全巻のデータ化の形」）。巻を季の順に処理し、既知の馬は登録値、
     初見の馬は今の段階判定の値。人が見るセルは、評価では正解データを人の値として登録に回す
-    （出力の「値」は人が見る前の値）。"""
+    （出力の「値」は人が見る前の値）。血統の読みと登録値が名前の単位で違う組は同じフォルダの
+    variants.csv に書く（固定置換の候補。python -m tools.promote_fixed --variants）。"""
     import csv
     from src.entity import carry
     vids = list(vols)
@@ -495,6 +496,12 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
     order = sorted(vids, key=lambda v: vols[v].season_order)
     cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, data_truth(truth))
     rows_by = {r.row_id: r for r in rows}
+    vpath = path.with_name("variants.csv")
+    with open(vpath, "w", encoding="utf-8", newline="") as f:
+        cols = ["read", "registered", "field", "stage", "row_id", "vid", "horse", "reg_human"]
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerows(carry.variant_pairs(cells))
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(["row_id", "field", "horse", "known", "stage", "look", "value", "registered",

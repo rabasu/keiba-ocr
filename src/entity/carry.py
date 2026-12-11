@@ -21,7 +21,15 @@
    - 種類: 同じ条件で「見直し候補」（実態の変化ではなく初回登録の直しに近い）。
    - 毛色: A=B で登録値と違う（癖で説明できない）→「見直し候補」。
    - 血統（父馬・母馬・母ノ父母）: A=B で登録値と違い、差が種類トークン（濠→雑 など）だけ
-     →「見直し候補」。それ以外の違いと産地は注記（この巻ではこう読める・未確認）にする。
+     →「見直し候補」。
+   - 父馬・母馬: 登録値を人が確かめておらず、A=B で登録値と違う値が読めた →「見直し候補」。
+     括弧書き（舊名）の付け外しだけの違いは除く（注記）。
+     母ノ父母: 登録値を人が確かめておらず、A・B のどちらも登録値と一致しない →「見直し候補」。
+     （初回登録で A=B がそろって誤った値・原本の誤植が後の巻へ流れ続けるのを止める。人が一度
+     確かめた登録値には掛けない。ただの表記揺れと人が判断した名前は normalize.fixed_names に書けば
+     以後は出ない。候補の一覧は variant_pairs → output/pilot/variants.csv →
+     python -m tools.promote_fixed --variants）
+   - それ以外の違いと産地は注記（この巻ではこう読める・未確認）にする。
    読み手の癖は印を落とす向きにしか出ないので、A=B の方が印が多い差（スクヱーア と スクエーア 等）は
    癖とみなさない。
 3. 登録: 初見の馬は、人が見たセルは人の値（評価では正解データ）・見なかったセルは採った値を登録する
@@ -97,6 +105,9 @@ BLOOD = {"chichi_uma", "haha_uma", "haha_no_fubo"}
 # 登録値を人が確かめていないとき、A・B のどちらも登録値と一致しなければ見直し候補にする項目
 # （初回登録で A=B がそろって誤った値が、後の巻へ流れ続けるのを止める）
 RECHECK_UNCONFIRMED = {"haha_no_fubo"}
+# 登録値を人が確かめていないとき、A=B で登録値と違う値が読めたら見直し候補にする項目
+# （初回登録の原本の誤植・同じ誤読。7春 イナズマ の母馬「大瀧」→後の巻は「大龍」。2026-12-11 ユーザー承認）
+RECHECK_AGREED = {"chichi_uma", "haha_uma"}
 MARK = "△"
 
 
@@ -113,6 +124,7 @@ def _own_diff(a: str, b: str, reg: str) -> str | None:
 
 
 _BREED_TOK = None
+_PAREN = re.compile(r"[（(].*?[）)]")      # 括弧書き（舊名 など）
 
 
 def strip_breed(v: str) -> str:
@@ -124,6 +136,12 @@ def strip_breed(v: str) -> str:
         alt = "|".join(sorted((re.escape(t) for t in _BREED_VOCAB), key=len, reverse=True))
         _BREED_TOK = re.compile(f"(?:{alt})、")
     return _BREED_TOK.sub("", v)
+
+
+def blood_names(v: str) -> list[str]:
+    """血統欄の比較用の値を名前ごとに分ける（種類トークンと読点を区切りに使う）。"""
+    strip_breed("")
+    return [n for n in _BREED_TOK.split(v) if n]
 
 
 def _is_pointer(r: RowInfo) -> bool:
@@ -144,6 +162,7 @@ class CarryCell:
     reg: str = ""       # 照らした登録値
     reg_human: bool = False
     reg_mark: bool = False   # 馬名: 前に出た巻で △ があったか
+    read: str = ""           # A=B で読めた、登録値と違う値（癖で説明できないもの）
 
 
 def _known_cell(cc: CarryCell, c, f: str, R: tuple[str, bool], mark: bool,
@@ -176,13 +195,15 @@ def _known_cell(cc: CarryCell, c, f: str, R: tuple[str, bool], mark: bool,
             cc.stage = "更新の確認" if f in UPDATABLE else "見直し候補"
             cc.value, cc.looked = c.value, True
         return
+    own = _own_diff(a, b, rv)
+    cc.read = own or ""
     if f in RECHECK_UNCONFIRMED and not rh and _r1(a, b, rv):
         cc.stage, cc.value, cc.looked = "見直し候補", c.value, True
         return
-    own = _own_diff(a, b, rv)
     if own is None:
         return
-    if f == "keiro" or (f in BLOOD and strip_breed(own) == strip_breed(rv)):
+    if f == "keiro" or (f in BLOOD and strip_breed(own) == strip_breed(rv)) or \
+            (f in RECHECK_AGREED and not rh and _PAREN.sub("", own) != _PAREN.sub("", rv)):
         cc.stage, cc.looked = "見直し候補", True
         cc.value = own
     else:
@@ -244,6 +265,28 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
                 reg[h][f] = (val, human)
         for r in by_vol.get(v, []):
             seen[horse_of[r.row_id]].append(r)
+    return out
+
+
+def variant_pairs(cells: dict) -> list[dict]:
+    """既知の馬の血統欄で、A=B の読みと登録値が名前の単位で違う組（見直し候補・注記）。
+    人が「ただの表記揺れ」と判断した名前を固定置換（normalize.fixed_names）に書く材料。
+    括弧書き（舊名）だけの違いは外す。"""
+    out = []
+    for (rid, f), cc in sorted(cells.items()):
+        if not cc.known or f not in BLOOD or not cc.read or not cc.reg:
+            continue
+        rn, on = blood_names(cc.reg), blood_names(cc.read)
+        if len(rn) != len(on):
+            continue
+        name = cells.get((rid, "uma_mei"))
+        for r, o in zip(rn, on):
+            if r == o or _PAREN.sub("", r) == _PAREN.sub("", o):
+                continue
+            out.append({"read": o, "registered": r, "field": f, "stage": cc.stage,
+                        "row_id": rid, "vid": cc.vid,
+                        "horse": name.value if name is not None else "",
+                        "reg_human": int(cc.reg_human)})
     return out
 
 

@@ -21,9 +21,17 @@ promote_fixed.py — エラッタから固定置換（normalize.fixed_names）�
 馬が実在する・今後出る（条件2は既存の正解データしか見られない）なら承認しない。どの名前の馬が
 実在するかを知っているのはユーザーだけ（ユーザー判断 2026-12-10）。
 
+もう一つの入口（--variants）: 既知の馬の血統欄で、後の巻の A=B の読みが登録値と名前の単位で違った組
+（output/pilot/variants.csv。tools.pilot run が書く。src/entity/carry.variant_pairs）。巻ごとの表記揺れ
+（ライトアスセンシヨン／ライトアツスセンシヨン など）は、見直し候補で人が「ただの揺れ」と判断したら
+固定置換に書けば以後は出ない。字数の変わる揺れも多いので、ここでは差の大きさで足切りせず、判断の
+材料（正解データでの出現数・近い名前・登録値を人が確かめたか）を並べるだけにする。どちらの表記に
+そろえるか・書くかはユーザーが決める（2026-12-11）。
+
 使い方:
     python -m tools.promote_fixed                 # 候補と、外した理由の一覧
     python -m tools.promote_fixed --min-cells 2 --min-volumes 1
+    python -m tools.promote_fixed --variants      # 巻ごとの表記揺れ（output/pilot/variants.csv）
 """
 from __future__ import annotations
 
@@ -158,11 +166,88 @@ def evaluate(errata_rows: list[dict], names: Counter, vocab: list[str],
     return passed, rejected
 
 
+def load_variants(path: Path) -> list[dict]:
+    import csv
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def variant_candidates(rows: list[dict], names: Counter, fixed: dict) -> list[dict]:
+    """variants.csv の組を（読んだ形, 登録の形）ごとにまとめ、判断の材料を付ける。
+    [不明] を含む組（登録値の穴。固定置換の対象ではない）は外す。"""
+    from src.normalize import fix_fixed_names
+    agg: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        a, b = strip_common_ordinal(r["read"], r["registered"])
+        if not a or not b or "[不明]" in a + b:
+            continue
+        d = agg.setdefault((a, b), {"read": a, "registered": b, "cells": 0, "vols": set(),
+                                    "horses": set(), "fields": set(), "reg_human": 0})
+        d["cells"] += 1
+        d["vols"].add(r.get("vid", ""))
+        d["horses"].add(r.get("horse", ""))
+        d["fields"].add(r.get("field", ""))
+        d["reg_human"] += r.get("reg_human") == "1"
+    out = []
+    for (a, b), d in sorted(agg.items()):
+        def count(n: str) -> int:
+            return sum(c for k, c in names.items() if k == n or _ORDINAL.sub("", k) == n)
+        notes = []
+        if fix_fixed_names(a) != a or fix_fixed_names(b) != b:
+            notes.append("固定置換が当たる: " + "・".join(
+                f"{x}→{fix_fixed_names(x)}" for x in (a, b) if fix_fixed_names(x) != x))
+        lim = allowed_distance(a, b)
+        if lim == 0:
+            notes.append("2字以下の名前（似た名前が多い）")
+        else:
+            near = [n for n in _near(a, names, lim) + _near(b, names, lim)
+                    if _ORDINAL.sub("", n) not in (a, b) and "〓" not in n]
+            if near:
+                notes.append("近い名前が他にある: " + "・".join(sorted(set(near))[:5]))
+        if d["reg_human"]:
+            notes.append(f"登録値を人が確かめ済み（{d['reg_human']}セル。読み手の誤読かもしれない）")
+        d.update(dist=nd.levenshtein(nd.normalize(a), nd.normalize(b)),
+                 n_read=count(a), n_reg=count(b), notes=notes,
+                 vols=sorted(d["vols"]), horses=sorted(d["horses"]), fields=sorted(d["fields"]))
+        out.append(d)
+    return out
+
+
+def main_variants(path: Path) -> int:
+    vocab = nd.load_breed_vocab(vcsv.load_rules())
+    paths = sorted(nd.SAMPLES_DIR.glob("*_manual.csv")) + \
+        sorted((nd.SAMPLES_DIR / "pilot").glob("*_manual.csv"))
+    names = corpus_names(paths, vocab)
+    rows = load_variants(path)
+    if not rows:
+        print(f"{path} がありません（python -m tools.pilot run を先に）。")
+        return 1
+    cands = variant_candidates(rows, names, FIXED_NAMES)
+    print(f"# 巻ごとの表記揺れ（{path}）\n")
+    print("既知の馬の血統欄で、A=B の読みが登録値と名前の単位で違った組。ただの表記揺れと判断したものは、")
+    print("そろえる表記を決めて config/validation.yaml の normalize.fixed_names に書き足す")
+    print("（左が直す前、右がそろえる表記。出現数は正解データの行数。誤読・誤植・別の名前なら書かない）。\n")
+    for d in cands:
+        src, dst = (d["read"], d["registered"]) if d["n_reg"] >= d["n_read"] else \
+            (d["registered"], d["read"])
+        print(f'    "{src}": "{dst}"    # 出現 {d["registered"]} {d["n_reg"]}行・{d["read"]} {d["n_read"]}行'
+              f'／差{d["dist"]}字／{"・".join(d["horses"])}（{"・".join(d["vols"])}）')
+        for n in d["notes"]:
+            print(f"        - {n}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--min-cells", type=int, default=3)
     ap.add_argument("--min-volumes", type=int, default=2)
+    ap.add_argument("--variants", nargs="?", const=str(ROOT / "output" / "pilot" / "variants.csv"),
+                    help="巻ごとの表記揺れ（既定 output/pilot/variants.csv）から候補を挙げる")
     args = ap.parse_args(argv)
+    if args.variants:
+        return main_variants(Path(args.variants))
     vocab = nd.load_breed_vocab(vcsv.load_rules())
     paths = sorted(nd.SAMPLES_DIR.glob("*_manual.csv")) + \
         sorted((nd.SAMPLES_DIR / "pilot").glob("*_manual.csv"))
