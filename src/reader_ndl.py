@@ -283,10 +283,19 @@ class LineDetector:
         self.det = DEIM(str(src / "model" / DEIM_MODEL), str(src / "config" / "ndl.yaml"),
                         score_threshold=0.2, conf_threshold=0.2, iou_threshold=0.4)
 
-    def cell_boxes(self, cells: list[np.ndarray]) -> list[list[tuple]]:
-        """セル（右→左の列順）ごとに、行の箱 (x0, y0, x1, y1) を右→左に並べて返す。"""
+    def cell_boxes(self, cells: list[np.ndarray],
+                   widths: list[int] | None = None) -> list[list[tuple]]:
+        """セル（右→左の列順）ごとに、行の箱 (x0, y0, x1, y1) を右→左に並べて返す。
+
+        widths は列の窓の幅（列ごと）。左へのはみ出しを広げたセル（volume_page_cells）は、
+        窓の幅に切ってから並べる（広げたセルがあると帯の並びが変わり、同じページの他のセルの
+        検出まで変わった。12春155右 列13）。窓の外に出た行は union_lines の「箱の外の残り」で拾う。"""
         if not cells:
             return []
+        offs = [0] * len(cells)
+        if widths is not None:
+            offs = [max(0, c.shape[1] - wd) for c, wd in zip(cells, widths)]
+            cells = [c[:, o:] for c, o in zip(cells, offs)]
         h = max(c.shape[0] for c in cells)
         w = max(c.shape[1] for c in cells)
         padded = [cv2.copyMakeBorder(c, 0, h - c.shape[0], 0, w - c.shape[1],
@@ -301,11 +310,10 @@ class LineDetector:
             k = int(((x0 + x1) / 2) // w)
             cx = (x0 + x1) / 2 - k * w
             # 中心がセルの端に寄った箱は隣の列のはみ出し（3巻の全ページで端から8px未満の
-            # 箱6本はすべてそれ。本物の行は12px以上内側）。セルの幅はそろっていない
-            # （左へのはみ出しを広げたセルがある）ので、右端はそのセル自身の幅で見る
-            cw = cells[n - 1 - k].shape[1] if 0 <= k < n else w
-            if 0 <= k < n and EDGE_PX <= cx <= cw - EDGE_PX:
-                per[n - 1 - k].append((x0 - k * w, y0, x1 - k * w, y1, float(d["confidence"])))
+            # 箱6本はすべてそれ。本物の行は12px以上内側）
+            if 0 <= k < n and EDGE_PX <= cx <= w - EDGE_PX:
+                o = offs[n - 1 - k] - k * w
+                per[n - 1 - k].append((x0 + o, y0, x1 + o, y1, float(d["confidence"])))
         out = []
         for boxes in per:
             kept = []
@@ -425,7 +433,8 @@ def read_page(
     if detector is not None:
         for j, cell in enumerate(layout):
             if set(cell["keys"]) & DETECT_KEYS:
-                det_boxes[j] = detector.cell_boxes([cells[j] for cells in page_cells])
+                det_boxes[j] = detector.cell_boxes([cells[j] for cells in page_cells],
+                                                   [col.shape[1] for col in cols])
     rows = []
     for ci, col in enumerate(cols):
         values, confs = [], []

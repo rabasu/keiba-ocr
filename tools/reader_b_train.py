@@ -164,7 +164,8 @@ def cmd_make_data(args) -> None:
         if detector is not None:
             for j, cell in enumerate(layout):
                 if set(cell["keys"]) & DETECT_KEYS:
-                    det_boxes[j] = detector.cell_boxes([cells[j] for cells in cells_by_col])
+                    det_boxes[j] = detector.cell_boxes([cells[j] for cells in cells_by_col],
+                                                       [col.shape[1] for col in cols])
         match = _align_columns(names, gt_rows)
         stats["pages"] += 1
         stats["columns"] += len(cols)
