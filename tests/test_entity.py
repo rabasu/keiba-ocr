@@ -512,3 +512,16 @@ def test_split_spread_gutter_finds_dark_band():
     img[:, 108:112] = 40                          # 綴じ目（中央から右へずれている）
     right, left = split_spread_gutter(img)
     assert left.shape[1] in range(108, 112) and right.shape[1] + left.shape[1] == 200
+
+
+def test_glyph_scale_lowers_narrow_line_ink_only_for_name_fields():
+    """字が小さい所蔵（glyph_scale<1）では、名前の欄の「ー」の行を拾う閾値と箱の外の残りの閾値だけ下げる。"""
+    from src.volumes import NARROW_LINE_MIN_INK, cell_layout, load_volumes
+    vols = load_volumes(include_copies=True)
+    by_key = {c["keys"][0]: c for c in cell_layout(vols["s12k"]) if len(c["keys"]) == 1}
+    assert by_key["haha_uma"]["min_ink"] < NARROW_LINE_MIN_INK
+    assert by_key["shurui"]["min_ink"] == NARROW_LINE_MIN_INK
+    assert by_key["haha_no_fubo"]["min_ink"] == NARROW_LINE_MIN_INK
+    assert by_key["haha_no_fubo"]["residual_min_ink"] < NARROW_LINE_MIN_INK
+    for c in cell_layout(vols["s12s"]):      # 元の巻は変わらない
+        assert c["min_ink"] == c["residual_min_ink"] == NARROW_LINE_MIN_INK
