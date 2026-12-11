@@ -462,7 +462,13 @@ def cmd_copy_eval(args) -> None:
     readers = [x.strip() for x in args.readers.split(",") if x.strip()]
     tot: dict = {}
     skipped = []
+    only = None
+    if args.koma:                          # 別の所蔵の側のコマで絞る（学習に使っていないページだけで測る等）
+        a, _, b = args.koma.partition("-")
+        only = set(range(int(a), int(b or a) + 1))
     for k, side in vol.pages():
+        if only is not None and k not in only:
+            continue
         ok_ = vol.orig_koma(k)
         gp = SAMPLES / "pilot" / f"{orig.vid}_{ok_:04d}_{side}_manual.csv"
         if not gp.exists():
@@ -544,6 +550,7 @@ def main() -> None:
     ce = sub.add_parser("copy-eval", help="別の所蔵の読みを元の巻の正解データで採点する")
     ce.add_argument("--vol", required=True, help="別の所蔵の巻ID（例: s12k）")
     ce.add_argument("--readers", default="A,B_ft9", help="比べる出力フォルダ（カンマ区切り）")
+    ce.add_argument("--koma", help="別の所蔵の側のコマで絞る（例: 324-325）")
     rp = sub.add_parser("run")
     rp.add_argument("--a", help="読み手Aとして使う出力フォルダ（例: A_fubo_up3）。既定は A")
     rp.add_argument("--b", help="読み手Bとして使う出力フォルダ（例: B_ft）。既定は B")
