@@ -525,3 +525,32 @@ def test_glyph_scale_lowers_narrow_line_ink_only_for_name_fields():
     assert by_key["haha_no_fubo"]["residual_min_ink"] < NARROW_LINE_MIN_INK
     for c in cell_layout(vols["s12s"]):      # 元の巻は変わらない
         assert c["min_ink"] == c["residual_min_ink"] == NARROW_LINE_MIN_INK
+
+
+def _bar_cell(xs, w=200, h=120):
+    """白地に縦の棒（行のかわり）を描いたセル。xs は (x0, x1, y0, y1) の並び。"""
+    import numpy as np
+    img = np.full((h, w, 3), 255, np.uint8)
+    for x0, x1, y0, y1 in xs:
+        img[y0:y1, x0:x1] = 0
+    return img
+
+
+def test_left_overflow_extends_own_last_line():
+    """自分の行が窓の左端（x=edge）をまたいで続くときだけ広げる。"""
+    from src.segment import left_overflow_x
+    edge, pitch = 40, 90.0
+    # 自分の行が4本、最後の行（左端）が窓の端をまたいでいる。左隣の列の字は 25px 先
+    cell = _bar_cell([(130, 150, 15, 105), (105, 127, 15, 105), (80, 102, 15, 105),
+                      (30, 52, 15, 105), (55, 77, 15, 105), (0, 5, 15, 105)])
+    assert left_overflow_x(cell, edge, pitch) == 28
+    # 窓の端にかかっているのは左隣の列の字（自分の字まで広い空白）: 広げない
+    cell = _bar_cell([(130, 150, 15, 105), (105, 127, 15, 105), (25, 45, 15, 105),
+                      (0, 20, 15, 105)])
+    assert left_overflow_x(cell, edge, pitch) == edge
+    # 名前の折り返しの1字（「ン」）: 自分の字まで7px、左隣の字まで9px → 自分の行
+    cell = _bar_cell([(52, 150, 15, 105), (30, 45, 40, 60), (0, 21, 15, 105)])
+    assert left_overflow_x(cell, edge, pitch) == 28
+    # 窓の端の塊が左隣の字と隙間なくつながっていて遠くまで続く: 広げない
+    cell = _bar_cell([(80, 150, 15, 105), (5, 75, 15, 105)])
+    assert left_overflow_x(cell, edge, pitch) == edge

@@ -180,14 +180,38 @@ def segment_volume_page(page_bgr, vol: Volume, info: dict | None = None):
     行は巻の型（row_heights）を当てはめて決める（segment.build_row_grid_pattern）。
     型が当てはまらないページは例外で止まる。戻り値: (列画像のリスト, グリッド)。
     """
+    cols, grid, _ = _segment(page_bgr, vol, info)
+    return cols, grid
+
+
+def _segment(page_bgr, vol: Volume, info: dict | None):
     from src import segment
     n = len(cell_layout(vol))
     if not vol.row_heights or len(vol.row_heights) != n:
         raise ValueError(f"{vol.vid}: 型（row_heights、{n}個）が volumes.yaml にありません。"
                          "`python -m tools.pilot layout --vol " + vol.vid + "` で測って書く")
-    cols = segment.segment_page(page_bgr, header_band_frac=vol.header_band)
+    bounds = segment.build_column_bounds(page_bgr, header_band_frac=vol.header_band)
+    cols = [segment.crop_column_dewarped(page_bgr, b) for b in bounds]
     keep = segment.select_table_columns(cols, n)
     cols = [cols[i] for i in keep]
+    bounds = [bounds[i] for i in keep]
     grid = segment.build_row_grid_pattern(cols, list(vol.row_heights),
                                           header_band_frac=vol.header_band, info=info)
-    return cols, grid
+    return cols, grid, bounds
+
+
+def volume_page_cells(page_bgr, vol: Volume, info: dict | None = None):
+    """segment_volume_page に加えて、列ごとのセル画像を返す: (列画像, グリッド, セル[列][欄])。
+
+    セルは segment.crop_cells と同じ切り方。ただし行数の決まっていない欄（max_lines が1でない）で、
+    最後の行が列の窓の左端を越えていれば、そのセルだけ左へ広げる（segment.left_overflow_x）。
+    1行の欄（馬名）は広げない: 隣の列の馬名と隙間なく並ぶことがあり、取り込んでしまう。"""
+    import os
+    from src import segment
+    cols, grid, bounds = _segment(page_bgr, vol, info)
+    # NDLOCR_OVERFLOW=0 で広げない（効果の測定用）
+    on = os.environ.get("NDLOCR_OVERFLOW", "1") != "0"
+    extend = [on and c["max_lines"] != 1 for c in cell_layout(vol)]
+    cells = [segment.cells_with_left_overflow(page_bgr, b, grid[ci], extend)
+             for ci, b in enumerate(bounds)]
+    return cols, grid, cells

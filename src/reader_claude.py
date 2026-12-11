@@ -22,7 +22,7 @@ import numpy as np
 
 from src import ocr, prompts, segment
 from src.volumes import (SPLITTERS, Volume, cell_layout, expand_cells,
-                         segment_volume_page)
+                         volume_page_cells)
 
 # 巻の欄構成にある新しい欄（fields.yaml に無いもの）のラベルと注記
 EXTRA_FIELD_DEFS = {
@@ -122,11 +122,11 @@ def page_cell_lines(page_bgr: np.ndarray, vol: Volume,
     only_fields を指定すると、それ以外の欄は行画像を空にする（送らない）。"""
     layout = cell_layout(vol)
     n = len(layout)
-    cols, grid = segment_volume_page(page_bgr, vol)
+    cols, grid, page_cells = volume_page_cells(page_bgr, vol)
     out = []
     for ci, col in enumerate(cols):
         cell_lines = []
-        for c, cell in zip(segment.crop_cells(col, grid[ci]), layout):
+        for c, cell in zip(page_cells[ci], layout):
             if only_fields and (cell["split"] or cell["keys"][0]) not in only_fields:
                 cell_lines.append([])
                 continue

@@ -1011,6 +1011,90 @@ def crop_cells(
     return cells
 
 
+# --- セルの左へのはみ出し（3巻実証。docs/pilot_3vol_design.md「列の切り出しのはみ出し」） ---
+# 列は見出しの字の中心から決まった幅の窓で切る（build_column_bounds）。行は右→左に折り返すので、
+# 行数の多いセルでは最後の行（母ノ父母の4行目・名前の折り返しの「ン」「ー」）が窓の左端を越える。
+OVERFLOW_MAX_FRAC = 0.25     # 左へ広げてよい幅（列の間隔に対する比。実例の最大は 0.2）
+OVERFLOW_FRAG_GAP_FRAC = 0.15  # 窓の端の塊を自分の行とみなす、自分の字までの隙間の上限
+OVERFLOW_MERGE_GAP = 4       # これ未満の空白は同じ塊（行間の隙間は 2〜3px）
+OVERFLOW_MIN_INK = 30.0      # これ未満のインクの塊はシミとして無視する
+
+
+def _ink_runs(mask: np.ndarray) -> list[list[int]]:
+    out: list[list[int]] = []
+    x, w = 0, len(mask)
+    while x < w:
+        if mask[x]:
+            x0 = x
+            while x < w and mask[x]:
+                x += 1
+            if out and x0 - out[-1][1] < OVERFLOW_MERGE_GAP:
+                out[-1][1] = x
+            else:
+                out.append([x0, x])
+        else:
+            x += 1
+    return out
+
+
+def left_overflow_x(cell_wide: np.ndarray, edge: int, pitch: float,
+                    rule_margin: int = 8) -> int:
+    """左へ edge px 広げて切ったセルで、自分の字が窓の左端（x=edge）を越えて続いていれば、
+    その塊の左端（少し余白を足す）を返す。越えていなければ edge。
+
+    窓の左端にかかる塊（空白 OVERFLOW_MERGE_GAP 未満でつながるインク）を C とする。
+    - C が窓の内側へ深く入っている（pitch の 1/4 以上）: 自分の字がそのまま端を越えている。
+    - C が端の小さな塊: 自分の字までの隙間が左隣の字までの隙間より狭く、pitch の 0.15 倍以下なら自分の行
+      （名前の折り返しの「ン」）。左隣の列の字が窓の端にかかっているだけなら、自分の字まで広い空白がある。
+    - C の左端が edge から pitch の 1/4 より遠い（左隣の列の字とつながっている）なら広げない。
+    """
+    gray = cv2.cvtColor(cell_wide, cv2.COLOR_BGR2GRAY)
+    binary = binarize(gray)
+    h = binary.shape[0]
+    rows = binary[rule_margin:h - rule_margin] if h > rule_margin * 3 else binary
+    dens = rows.sum(axis=0) / 255.0
+    rs = [r for r in _ink_runs(dens > 2.0) if dens[r[0]:r[1]].sum() >= OVERFLOW_MIN_INK]
+    hit = [i for i, r in enumerate(rs) if r[0] < edge + 3 and r[1] > edge - 3]
+    if not hit:
+        return edge
+    i = hit[0]
+    c0, c1 = rs[i]
+    if c0 >= edge - 1 or edge - c0 > OVERFLOW_MAX_FRAC * pitch:
+        return edge
+    if c1 < edge + 0.25 * pitch:
+        g_own = rs[i + 1][0] - c1 if i + 1 < len(rs) else None
+        g_nb = c0 - rs[i - 1][1] if i > 0 else None
+        if g_own is None or g_own > OVERFLOW_FRAG_GAP_FRAC * pitch or (
+                g_nb is not None and g_own >= g_nb):
+            return edge
+    return max(0, c0 - 2)
+
+
+def cells_with_left_overflow(page_bgr: np.ndarray, bounds: "ColumnBounds", rules: list[int],
+                             extend: list[bool], pad: int = 3) -> list[np.ndarray]:
+    """crop_cells と同じセルを返す。ただし extend が真のセルで、字が窓の左端を越えていれば
+    左へ広げる（そのセルだけ幅が広くなる）。"""
+    import dataclasses
+    pitch = bounds.half_width * 2
+    ext = int(np.ceil(OVERFLOW_MAX_FRAC * pitch)) + 4
+    base = crop_column_dewarped(page_bgr, bounds)
+    wide = crop_column_dewarped(page_bgr, dataclasses.replace(
+        bounds, center_x=bounds.center_x - ext / 2, half_width=bounds.half_width + ext / 2))
+    out_w = base.shape[1]
+    h = base.shape[0]
+    cells = []
+    for (y0, y1), ok in zip(zip(rules[:-1], rules[1:]), extend):
+        ys = slice(max(0, y0 - pad), min(h, y1 + pad + 1))
+        cell = base[ys]
+        if ok:
+            cw = wide[ys, :ext + out_w]
+            x = left_overflow_x(cw, ext, pitch)
+            if x < ext:
+                cell = cw[:, x:]
+        cells.append(cell)
+    return cells
+
+
 def _longest_run(mask: np.ndarray) -> int:
     best = cur = 0
     for v in mask:

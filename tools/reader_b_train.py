@@ -89,7 +89,7 @@ def cmd_make_data(args) -> None:
     from src import segment
     from src.reader_ndl import (DETECT_KEYS, NO_TRIM_KEYS, TRIM_PX, LineDetector, ParseqReader,
                                 _trim, cell_lines, union_lines)
-    from src.volumes import cell_layout, load_volumes, segment_volume_page
+    from src.volumes import cell_layout, load_volumes, volume_page_cells
 
     vols = load_volumes(include_copies=True)   # 別の所蔵（個人送信資料など）も教材にできる
     reader = ParseqReader()
@@ -152,13 +152,12 @@ def cmd_make_data(args) -> None:
             stats["pages_skipped"].append(f"{tag}: 画像なし（{vol.image_name(koma)}）")
             continue
         try:
-            cols, grid = segment_volume_page(page_img, vol)
+            cols, grid, cells_by_col = volume_page_cells(page_img, vol)
         except ValueError as e:
             stats["pages_skipped"].append(f"{tag}: 切り出し失敗（{e}）")
             continue
         with open(path, encoding="utf-8-sig") as f:
             gt_rows = list(csv.DictReader(f))
-        cells_by_col = [segment.crop_cells(col, grid[ci]) for ci, col in enumerate(cols)]
         names = [_name_text(reader, cells[0]) for cells in cells_by_col]
         # 行検出の箱（読み取りの read_page と同じく、1ページ分の同じ欄を並べた帯で検出する）
         det_boxes = {}

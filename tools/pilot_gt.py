@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import cv2  # noqa: E402
 
 from src import segment  # noqa: E402
-from src.volumes import cell_layout, load_volumes, segment_volume_page  # noqa: E402
+from src.volumes import cell_layout, load_volumes, volume_page_cells  # noqa: E402
 from tools import make_review_html as mrh  # noqa: E402
 from tools import name_dict as nd  # noqa: E402
 from tools import validate_csv as vcsv  # noqa: E402
@@ -173,11 +173,11 @@ def build_html(root: Path, pid: str) -> str:
         raise FileNotFoundError(f"画像がありません: samples/{vol.image_name(koma)}"
                                 "（python -m tools.pilot fetch で取得）")
     right, left = segment.split_spread(img)
-    cols, grid = segment_volume_page(right if side == "right" else left, vol)
+    cols, grid, page_cells = volume_page_cells(right if side == "right" else left, vol)
     vlay = cell_layout(vol)
     for col in data:
         ci = int(col["column_index"])
-        cells = segment.crop_cells(cols[ci], grid[ci])
+        cells = page_cells[ci]
         for cell in col["cells"]:
             j = phys[cell["cell_pos"]]
             spans = segment.split_cell_line_spans(cells[j], max_lines=vlay[j]["max_lines"])

@@ -31,7 +31,7 @@ import yaml
 from src import segment
 from tools.eval_csv import normalize as _fold
 from src.volumes import (
-    KEIRO_VOCAB, SEI_VOCAB, Volume, cell_layout, expand_cells, segment_volume_page,
+    KEIRO_VOCAB, SEI_VOCAB, Volume, cell_layout, expand_cells, volume_page_cells,
 )
 
 DEFAULT_NDLOCR_SRC = "/home/user/ndl-lab/ndlocr-lite/src"
@@ -411,12 +411,11 @@ def read_page(
     """1ページを読む。戻り値は列ごとの dict（column_index・各項目・conf_各項目）。
 
     列の並びは右→左（読み順）。切り出しは読み手A・確認画面と共通の
-    segment_volume_page（表の外の列を落として 0 から振り直し、行は巻の型を当てはめる）。
+    volume_page_cells（表の外の列を落として 0 から振り直し、行は巻の型を当てはめる。最後の行が列の窓の左端を越えるセルは左へ広げる）。
     """
     layout = cell_layout(vol)
     n = len(layout)
-    cols, grid = segment_volume_page(page_bgr, vol)
-    page_cells = [segment.crop_cells(col, grid[ci]) for ci, col in enumerate(cols)]
+    cols, grid, page_cells = volume_page_cells(page_bgr, vol)
     # 行検出の箱（欄ごと・列ごと）。今の行分割で読めた行より多くの行を見つけたセルだけ
     # 箱で切って読み直す
     # （箱で全部切ると、きつい切り出し・二重の箱で字の誤読が増える。実測で6秋が悪化）。
