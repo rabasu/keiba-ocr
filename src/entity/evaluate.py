@@ -410,14 +410,21 @@ def report_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
     return "\n".join(out)
 
 
+def data_truth(truth: Truth) -> dict:
+    """データの層の正解: 正解データにエラッタの正しい値を当てたもの（原本の誤植は直した値）。
+    人が見たセルに人が入れるのもこの値。評価から外したセル（推定・補完）は除いたまま。"""
+    return {k: truth.led.get(k, v) for k, v in truth.score.items()}
+
+
 def carry_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth, base: dict,
                   vids: list[str], vols: dict) -> str:
     """既知の馬は登録し直さない（src/entity/carry.py）の効果。巻を季の順に処理する。"""
     from src.entity import carry
     order = sorted(vids, key=lambda v: vols[v].season_order)
     fields = sorted({k[1] for k in base})
-    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, truth.score)
-    t = carry.carry_table(cells, base, truth.score, NO_LOOK, horse_of)
+    gt = data_truth(truth)
+    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, gt)
+    t = carry.carry_table(cells, base, gt, NO_LOOK, horse_of)
     out = ["既知の馬は登録し直さない（設計書「全巻のデータ化の形」）。巻を "
            + " → ".join(vols[v].title for v in order) + " の順に処理し、先の巻で登録した同じ馬の"
            "値を使う。既知の馬で人が見るのは「更新の確認」（馬名・性・登録区分で A・B のどちらも"
@@ -425,7 +432,8 @@ def carry_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth, b
            "トークン）だけ。人が見ないで残る誤りのうち、既知の馬のものを「印字の揺れ」（同じ馬の"
            "他の巻の正解データと同じ値）・「更新の取りこぼし」（馬名・性・登録区分）・「誤り」"
            "（登録値の誤り）に分ける。（ ）内の「変化」は人が見たセルのうち正解データが登録値と"
-           "違ったもの、注記の「正」はこの巻の正解データと一致したもの。\n",
+           "違ったもの、注記の「正」はこの巻の正解データと一致したもの。正解はエラッタの正しい値を当てた"
+           "もの（原本の誤植は直した値。今の判定の誤りもこれで数える）。\n",
            "| 巻 | 既知の馬 | 人が見る 今→新 | 内訳（初見／更新の確認（変化）／見直し候補（変化）） "
            "| 見ない誤り 今→新 | 内訳（初見／揺れ／取りこぼし／誤り） | 注記（正） |",
            "|---|---|---|---|---|---|---|"]
@@ -485,7 +493,7 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
         base.update({k: c for k, c in row_stages(rows, horse_of, fields, led).items()
                      if c.vid == v})
     order = sorted(vids, key=lambda v: vols[v].season_order)
-    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, truth.score)
+    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, data_truth(truth))
     rows_by = {r.row_id: r for r in rows}
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
