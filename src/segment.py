@@ -1236,6 +1236,17 @@ def split_spread(spread_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return spread_bgr[:, w // 2:], spread_bgr[:, :w // 2]
 
 
+def split_spread_gutter(spread_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """見開き画像を綴じ目（幅の 40〜60% の範囲で最も暗い縦の帯）で (右ページ, 左ページ) に分ける。
+    本を開いて撮った画像（個人送信資料）は綴じ目が中央からずれる（12春の別所蔵で約50px）。"""
+    h, w = spread_bgr.shape[:2]
+    gray = spread_bgr if spread_bgr.ndim == 2 else cv2.cvtColor(spread_bgr, cv2.COLOR_BGR2GRAY)
+    x0, x1 = int(w * 0.4), int(w * 0.6)
+    prof = gray[int(h * 0.1):int(h * 0.9), x0:x1].mean(axis=0)
+    gut = x0 + int(np.argmin(prof))
+    return spread_bgr[:, gut:], spread_bgr[:, :gut]
+
+
 def segment_page(
     page_bgr: np.ndarray,
     header_band_frac: tuple[float, float] = (0.09, 0.15),

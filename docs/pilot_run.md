@@ -65,3 +65,21 @@ python -m tools.pilot run            # → output/pilot/report.md ほか
 
 読み手Aの出力が無ければ読み手Bだけで集計する（その場合「単独」は出ない＝同じ行を
 2人が読んでいないため）。
+
+## 別の所蔵（個人送信資料）を読む（2026-12-11、12春の PID 1904998）
+
+同じ版の別の本は `config/volumes.yaml` に `copy_of`（元の巻）・`copy_koma`（コマの対応）つきで書く
+（例 `s12k`）。`run`（3巻実証の判定・評価）には入らず、`--vol s12k` と名指ししたときだけ読む。
+
+1. 個人送信のPDFから取り出した元のJPEGを `samples/1904998_0324.jpg` 〜 `_0328.jpg` に置く（git に入れない。
+   `fetch` は個人送信資料を取りに行かない）。
+2. 読む:
+   ```bash
+   python -m tools.pilot read-b --vol s12k --rec30 output/b_train/parseq-keiba-30-v9.onnx --squeeze --tag ft9
+   python -m tools.pilot read-a --vol s12k --page 324_right,324_left,325_right,325_left,326_right,326_left,327_right,327_left,328_left
+   ```
+   （コマ328右＝12春のコマ151右は凡例の列が混じって列がずれ、採点から外すので読まない。A は約 $1.1）
+3. 採点（元の巻の正解データで、元の巻の同じ読み手と並べる）:
+   ```bash
+   python -m tools.pilot copy-eval --vol s12k --readers A,B_ft9
+   ```

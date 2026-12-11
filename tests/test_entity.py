@@ -494,3 +494,21 @@ def test_row_stages_reader_quirk_and_ledger_fragile_flag():
     assert ev.row_stages([b], {b.row_id: "h"}, ["uma_mei"], led)[(b.row_id, "uma_mei")].stage == "要確認"
     led.add("uma_mei", "イマツ")      # 台帳にあれば印は付けない
     assert ev.row_stages([b], {b.row_id: "h"}, ["uma_mei"], led)[(b.row_id, "uma_mei")].stage == "確定"
+
+
+def test_copy_volume_maps_koma_and_is_left_out_by_default():
+    from src.volumes import load_volumes
+    assert "s12k" not in load_volumes()            # 3巻実証の判定・評価には入れない
+    k = load_volumes(include_copies=True)["s12k"]
+    assert k.copy_of == "s12s" and k.personal
+    assert k.orig_koma(324) == 155 and k.orig_koma(328) == 151   # 逆順に並ぶ所蔵
+    assert load_volumes()["s12s"].orig_koma(151) == 151
+
+
+def test_split_spread_gutter_finds_dark_band():
+    import numpy as np
+    from src.segment import split_spread_gutter
+    img = np.full((100, 200, 3), 230, np.uint8)
+    img[:, 108:112] = 40                          # 綴じ目（中央から右へずれている）
+    right, left = split_spread_gutter(img)
+    assert left.shape[1] in range(108, 112) and right.shape[1] + left.shape[1] == 200

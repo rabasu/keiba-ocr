@@ -52,13 +52,19 @@ def write_rows(path: Path, rows: list[dict]) -> None:
 
 
 def _select(vol_arg: str | None) -> list[Volume]:
-    vols = load_volumes()
-    return [vols[v] for v in vol_arg.split(",")] if vol_arg else list(vols.values())
+    """巻を選ぶ。既定は別の所蔵（copy_of のある巻）を除いた全巻。別の所蔵は ID で指定する。"""
+    if vol_arg:
+        vols = load_volumes(include_copies=True)
+        return [vols[v] for v in vol_arg.split(",")]
+    return list(load_volumes().values())
 
 
 def cmd_fetch(args) -> None:
     from tools.fetch_iiif import fetch_koma, output_path
     for vol in _select(args.vol):
+        if vol.personal:
+            print(f"[fetch] {vol.vid}: 個人送信資料は取得しません（画像は手元で samples/ に置く）")
+            continue
         for koma in range(vol.koma[0], vol.koma[1] + 1):
             dest = output_path(SAMPLES, vol.pid, koma)
             if dest.exists():
@@ -70,11 +76,15 @@ def cmd_fetch(args) -> None:
 
 def _load_page(vol: Volume, koma: int, side: str):
     import cv2
-    from src.segment import split_spread
+    from src.segment import split_spread, split_spread_gutter
     img = cv2.imread(str(SAMPLES / vol.image_name(koma)))
     if img is None:
-        raise FileNotFoundError(f"{vol.image_name(koma)} が samples/ にありません（pilot fetch）")
-    right, left = split_spread(img)
+        hint = "手元の画像を置く" if vol.personal else "pilot fetch"
+        raise FileNotFoundError(f"{vol.image_name(koma)} が samples/ にありません（{hint}）")
+    if vol.crop:
+        y0, y1, x0, x1 = vol.crop
+        img = img[y0:y1, x0:x1]
+    right, left = (split_spread_gutter if vol.split == "gutter" else split_spread)(img)
     return right if side == "right" else left
 
 
@@ -437,6 +447,58 @@ def cmd_report(args) -> None:
     print((OUT / "report.md").read_text(encoding="utf-8"))
 
 
+def cmd_copy_eval(args) -> None:
+    """別の所蔵（個人送信資料など）の読みを、元の巻の正解データで採点し、元の巻の同じ読み手と並べる。
+
+    列数が正解データと合わないページ（凡例の列が混じる等）は外す（両方とも）。"""
+    from src.entity.pipeline import PILOT_GT_FIELDS
+    from src.entity.textutil import norm
+    from src.normalize import unify_names
+    vols = load_volumes(include_copies=True)
+    vol = vols[args.vol]
+    if not vol.copy_of:
+        sys.exit(f"{vol.vid} は別の所蔵ではありません（copy_of が無い）")
+    orig = vols[vol.copy_of]
+    readers = [x.strip() for x in args.readers.split(",") if x.strip()]
+    tot: dict = {}
+    skipped = []
+    for k, side in vol.pages():
+        ok_ = vol.orig_koma(k)
+        gp = SAMPLES / "pilot" / f"{orig.vid}_{ok_:04d}_{side}_manual.csv"
+        if not gp.exists():
+            continue
+        gt = _read_csv_rows(gp)
+        got = {}
+        for rd in readers:
+            for v, kk in ((vol, k), (orig, ok_)):
+                path = page_csv(rd, v, kk, side)
+                got[(rd, v.vid)] = _read_csv_rows(path) if path.exists() else None
+        if any(r is None or len(r) != len(gt) for r in got.values()):
+            skipped.append(f"{ok_}{side}")
+            continue
+        for i, g in enumerate(gt):
+            for f in PILOT_GT_FIELDS:
+                gv = norm(unify_names(g[f], f), f)
+                for key, rows in got.items():
+                    c = tot.setdefault((f, key), [0, 0])
+                    c[0] += norm(unify_names(rows[i][f], f), f) == gv
+                    c[1] += 1
+    print(f"{vol.title} を {orig.title} の正解データで採点（外したページ: {', '.join(skipped) or 'なし'}）")
+    cols = [(rd, v) for rd in readers for v in (orig.vid, vol.vid)]
+    print("| 項目 | " + " | ".join(f"{rd} {v}" for rd, v in cols) + " |")
+    print("|---" * (len(cols) + 1) + "|")
+    sums = {c: [0, 0] for c in cols}
+    for f in PILOT_GT_FIELDS:
+        cells = []
+        for c in cols:
+            a, n = tot.get((f, c), [0, 0])
+            sums[c][0] += a
+            sums[c][1] += n
+            cells.append(f"{a / n:.1%}" if n else "—")
+        print(f"| {f} | " + " | ".join(cells) + " |")
+    print("| 計 | " + " | ".join(f"{a / n:.1%}（{n}）" if n else "—" for a, n in sums.values()) + " |")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -479,13 +541,16 @@ def main() -> None:
     ep_.add_argument("--fields", default="haha_no_fubo")
     ep_.add_argument("--base", default="A_fubo_base",
                      help="勝ち負けの基準にする出力フォルダ（既定 A_fubo_base）")
+    ce = sub.add_parser("copy-eval", help="別の所蔵の読みを元の巻の正解データで採点する")
+    ce.add_argument("--vol", required=True, help="別の所蔵の巻ID（例: s12k）")
+    ce.add_argument("--readers", default="A,B_ft9", help="比べる出力フォルダ（カンマ区切り）")
     rp = sub.add_parser("run")
     rp.add_argument("--a", help="読み手Aとして使う出力フォルダ（例: A_fubo_up3）。既定は A")
     rp.add_argument("--b", help="読み手Bとして使う出力フォルダ（例: B_ft）。既定は B")
     sub.add_parser("report")
     args = p.parse_args()
     {"fetch": cmd_fetch, "layout": cmd_layout, "read-b": cmd_read_b, "read-a": cmd_read_a,
-     "eval-a": cmd_eval_a, "fubo-exp": cmd_fubo_exp, "run": cmd_run, "report": cmd_report}[args.cmd](args)
+     "eval-a": cmd_eval_a, "copy-eval": cmd_copy_eval, "fubo-exp": cmd_fubo_exp, "run": cmd_run, "report": cmd_report}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,24 @@ class Volume:
     # 巻の型: 表のセル高さの並び（px、上から。欄の数と同じ長さ）。`pilot layout` で
     # 全ページを測り、ページ間で揃っていることを確かめてから書く。
     row_heights: tuple[float, ...] | None = None
+    # 同じ版の別の所蔵（個人送信資料など）: copy_of は元の巻の ID、copy_koma はこの所蔵の
+    # koma[0]・koma[1] に当たる元の巻のコマ（逆順に並ぶ所蔵もある）。正解データと季は元の巻のもの。
+    # 3巻実証の判定・評価（run）には入れない（同じ馬の行が重複する）。
+    copy_of: str | None = None
+    copy_koma: tuple[int, int] | None = None
+    # 画像の写り方: crop は紙の範囲 [y0, y1, x0, x1]（背景・表紙まで写った画像用）、split は
+    # 見開きの分け方（center＝幅の中央、gutter＝中央付近の最も暗い縦の帯＝綴じ目）。
+    crop: tuple[int, int, int, int] | None = None
+    split: str = "center"
+    personal: bool = False      # 個人送信資料（IIIF で取れない。画像は git に入れない）
+
+    def orig_koma(self, koma: int) -> int:
+        """この所蔵のコマ → 元の巻のコマ（copy_of が無ければそのまま）。"""
+        if not self.copy_koma:
+            return koma
+        a, b = self.copy_koma
+        step = 1 if b >= a else -1
+        return a + (koma - self.koma[0]) * step
 
     def pages(self) -> list[tuple[int, str]]:
         """(コマ, 'right'|'left') を読み順に。"""
@@ -64,10 +82,13 @@ def _load() -> dict:
         return yaml.safe_load(f)
 
 
-def load_volumes() -> dict[str, Volume]:
+def load_volumes(include_copies: bool = False) -> dict[str, Volume]:
+    """巻の設定。別の所蔵（copy_of のある巻）は include_copies のときだけ含める。"""
     data = _load()
     out = {}
     for vid, v in data["volumes"].items():
+        if v.get("copy_of") and not include_copies:
+            continue
         out[vid] = Volume(
             vid=vid, title=v["title"], pid=str(v["pid"]),
             season_year=int(v["season_year"]), season=v["season"],
@@ -76,6 +97,11 @@ def load_volumes() -> dict[str, Volume]:
             layout_name=v["layout"], ground_truth=bool(v.get("ground_truth")),
             row_heights=tuple(float(x) for x in v["row_heights"])
             if v.get("row_heights") else None,
+            copy_of=v.get("copy_of"),
+            copy_koma=tuple(v["copy_koma"]) if v.get("copy_koma") else None,
+            crop=tuple(v["crop"]) if v.get("crop") else None,
+            split=v.get("split", "center"),
+            personal=bool(v.get("personal")),
         )
     return out
 
