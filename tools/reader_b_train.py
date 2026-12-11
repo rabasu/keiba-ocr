@@ -91,7 +91,7 @@ def cmd_make_data(args) -> None:
                                 _trim, cell_lines, union_lines)
     from src.volumes import cell_layout, load_volumes, segment_volume_page
 
-    vols = load_volumes()
+    vols = load_volumes(include_copies=True)   # 別の所蔵（個人送信資料など）も教材にできる
     reader = ParseqReader()
     detector = None if args.no_detect else LineDetector()
     charset = set(reader.charlist)
@@ -117,6 +117,11 @@ def cmd_make_data(args) -> None:
     from tools.validate_csv import load_errata
     errata = load_errata()
     jobs = []      # (巻, コマ, 側, 正解データ, 画像名の頭, 使う項目, エラッタの page_id)
+    koma_only: dict[str, set[int]] = {}    # --koma s12s=151-153,s12k=326-328（残りは評価用に取っておく）
+    for part in filter(None, args.koma.split(",")):
+        vid, _, rng_ = part.partition("=")
+        a, _, b = rng_.partition("-")
+        koma_only.setdefault(vid, set()).update(range(int(a), int(b or a) + 1))
     for vid in args.vols.split(","):
         vol = vols[vid]
         if vol.ground_truth:               # 昭和6秋: 単巻パイプラインの正解データ（全項目）
@@ -126,22 +131,26 @@ def cmd_make_data(args) -> None:
                                  None, f"page{page:02d}_{side}"))
         else:                              # 他の巻: 3巻実証の正解データ（人が確かめた項目だけ）
             from src.entity.pipeline import PILOT_GT_FIELDS, gt_path
+            # 別の所蔵の巻は、元の巻の同じページの正解データを使う（コマは orig_koma で対応）
+            gt_vol = vols[vol.copy_of] if vol.copy_of else vol
             for koma, side in vol.pages():
-                path = gt_path(SAMPLES, vol, koma, side)
+                if vid in koma_only and koma not in koma_only[vid]:
+                    continue
+                ok = vol.orig_koma(koma)
+                path = gt_path(SAMPLES, gt_vol, ok, side)
                 if path:
                     jobs.append((vol, koma, side, path, f"{vid}_{koma}{side[0]}",
-                                 set(PILOT_GT_FIELDS), f"{vid}_{koma:04d}_{side}"))
+                                 set(PILOT_GT_FIELDS), f"{gt_vol.vid}_{ok:04d}_{side}"))
 
     for vol, koma, side, path, tag, use_fields, page_id in jobs:
         page = tag
         layout = cell_layout(vol)
-        img_path = SAMPLES / vol.image_name(koma)
-        spread = cv2.imread(str(img_path))
-        if spread is None:
-            stats["pages_skipped"].append(f"{tag}: 画像なし（{img_path.name}）")
+        from tools.pilot import _load_page   # 読み取りと同じ切り方（crop・のどでの分割）
+        try:
+            page_img = _load_page(vol, koma, side)
+        except FileNotFoundError:
+            stats["pages_skipped"].append(f"{tag}: 画像なし（{vol.image_name(koma)}）")
             continue
-        right, left = segment.split_spread(spread)
-        page_img = right if side == "right" else left
         try:
             cols, grid = segment_volume_page(page_img, vol)
         except ValueError as e:
@@ -483,6 +492,8 @@ def main() -> None:
                    help="教材にする巻（カンマ区切り）。s06a 以外は 3巻実証の正解データの、人が確かめた項目")
     d.add_argument("--append", action="store_true",
                    help="--out に既にある教材（train.tsv・val.tsv）に足す")
+    d.add_argument("--koma", default="",
+                   help="巻ごとに教材に使うコマを絞る（例 s12s=151-153,s12k=326-328）。残りは評価用")
     d.add_argument("--no-detect", action="store_true",
                    help="行検出（DEIM）を使わない（以前の教材づくり）")
     d.add_argument("--include-pages", default="",
