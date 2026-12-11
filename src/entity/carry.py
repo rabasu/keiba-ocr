@@ -1,10 +1,11 @@
 """
-既知の馬は登録済みの値を流用する（実験。docs/pilot_3vol_design.md「全巻のテキスト化に向けた案」）。
+既知の馬は登録し直さない（docs/pilot_3vol_design.md「全巻のデータ化の形」、2026-12-11 ユーザー方針）。
 
-巻を季の順に処理し、先の巻で登録された同じ馬の値を、後の巻の判定に使う。
+巻を季の順に処理し、先の巻で登録した同じ馬の値を、後の巻の判定に使う。読み取りは全セルで行い、
+省くのは人の確認。
 
-1. 流用に使う紐付け（strict_link）: 今の対応付け（link.py、ゆるい）でまとめられた馬のうち、
-   次をすべて満たす先の巻の行があるときだけ「既知の馬」とする。満たさなければ初見の馬。
+1. 既知の馬（strict_link）: 今の対応付け（link.py、ゆるい）でまとめられた馬のうち、
+   次をすべて満たす先の巻の行があるとき。満たさなければ初見の馬（今の段階判定のまま）。
    - 馬名が一致する（括弧書きの注記は外して比べる）。1字違いは、濁点・半濁点／長音／ヱ・ヰの差
      （読み手の癖）だけ許す。
    - アラブ血量が両方にあれば一致する。
@@ -12,18 +13,20 @@
    - 性が一致する（先が牡・後が騸だけ変化を許す）。
    - 母馬が一致する（類似度 0.75 以上）。
    - 父馬が矛盾しない（類似度 0.3 以上。父馬は印字の揺れがあるので一致までは求めない）。
-2. 既知の馬のセル（年齢・性を除く）:
-   - A か B が登録値と一致 → 流用（人は見ない）。
-   - 母ノ父母でそれ以外 → 人が見る（印字が潰れて読みにくく、A・B が割れやすい）。
-   - 他の項目でそれ以外 → 登録値を流用（人は見ない）。A=B で登録値と違う値が読めたときは、
-     差が読み手の癖（濁点・長音・ヱ・ヰ）で説明できなければ「この巻ではこう読める（未確認）」
-     の注記にする（翻刻の層の表記。馬の値は登録値）。癖は印を落とす向きにしか出ないので、
-     A=B の方が印が多い差（トリニチースクヱーア と スクエーア 等）は印字の違いとして注記する。
-   - 馬名に改名・舊名の注記がある行は馬名を流用しない（注記は巻ごとに変わる）。
-3. 初見の馬のセルは今の段階判定（evaluate.row_stages）のまま。
-4. 登録: 巻を処理し終えたら、人が見たセルは人の値（評価では正解データ）・見なかったセルは採った
-   値を登録する。登録値は「人が確かめたか」を持ち、後の巻で人が見た値で上書きする（人が見て
-   いない誤読が後の巻へ流れ続けるのを止める）。
+   改名の案内の行（馬名に「改名」。他の欄は空）は既知の馬として扱わない。
+2. 既知の馬のセル。値は登録値（年齢は登録した生年から）。人が見るのは次だけ:
+   - 更新されうる項目（馬名・性・登録区分）: A・B のどちらも登録値と一致しない（A=B で差が読み手の
+     癖だけのものは除く）→「更新の確認」。馬名は △ を外して比べ、△ は季ごとの印として別に扱う:
+     A だけが △ を読み、登録時に △ が無かったときも「更新の確認」（12春 イシマキザン）。
+   - 種類: 同じ条件で「見直し候補」（実態の変化ではなく初回登録の直しに近い）。
+   - 毛色: A=B で登録値と違う（癖で説明できない）→「見直し候補」。
+   - 血統（父馬・母馬・母ノ父母）: A=B で登録値と違い、差が種類トークン（濠→雑 など）だけ
+     →「見直し候補」。それ以外の違いと産地は注記（この巻ではこう読める・未確認）にする。
+   読み手の癖は印を落とす向きにしか出ないので、A=B の方が印が多い差（スクヱーア と スクエーア 等）は
+   癖とみなさない。
+3. 登録: 初見の馬は、人が見たセルは人の値（評価では正解データ）・見なかったセルは採った値を登録する
+   （後の巻で人が見た値で上書きする）。既知の馬は登録し直さず、人が見たセル（更新の確認・
+   見直し候補）だけ人の値で登録を更新する。馬名の △ は季ごとの印なので、最後に出た巻の有無を持つ。
 """
 
 from __future__ import annotations
@@ -31,11 +34,13 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from src.entity.crossvol import flag_kind
-from src.entity.link import RowInfo
-from src.entity.textutil import NAME_MARKS, levenshtein, similarity
+import re
 
-NO_CARRY = {"nenrei", "sei"}          # 季ごとに変わる／正当に変わりうる
+from src.entity.crossvol import flag_kind, name_mark_only
+from src.entity.link import RowInfo
+from src.entity.textutil import (drop_name_marks, int_to_kansuji, kansuji_to_int, levenshtein,
+                                 similarity)
+
 _MARKS = set("ヱヰー一") | {"\u3099", "\u309a"}
 
 
@@ -48,13 +53,6 @@ def reader_quirk(own: str, reg: str) -> bool:
     """A=B の読み own と登録値 reg の差が、読み手の癖で説明できるか。癖は印を落とす向き
     （濁点・半濁点・ヱ・ヰ・長音が消える）にしか出ないので、own の方が印が少ないときだけ。"""
     return flag_kind(own, reg) and _n_marks(own) < _n_marks(reg)
-
-
-def _has_name_note(reads: dict[str, str]) -> bool:
-    return any(("（" in x or "(" in x or any(m in x for m in NAME_MARKS))
-               for x in reads.values() if x)
-STRICT = {"haha_no_fubo"}             # 一致しなければ人が見る項目
-GROUP = {"haha_no_fubo": "母ノ父母"}  # 報告の分け方（それ以外は「その他」）
 
 
 def _best(a: set[str], b: set[str]) -> float | None:
@@ -92,18 +90,103 @@ def strict_link(earlier: RowInfo, later: RowInfo) -> tuple[bool, str]:
     return True, ""
 
 
+LOOK = ("更新の確認", "見直し候補")    # 既知の馬で人が見る段階
+UPDATABLE = {"uma_mei", "sei", "kubun_touroku"}       # 更新されうる項目
+REVIEW_R1 = {"shurui"}                                 # 同じ条件で見直し候補
+BLOOD = {"chichi_uma", "haha_uma", "haha_no_fubo"}
+# 登録値を人が確かめていないとき、A・B のどちらも登録値と一致しなければ見直し候補にする項目
+# （初回登録で A=B がそろって誤った値が、後の巻へ流れ続けるのを止める）
+RECHECK_UNCONFIRMED = {"haha_no_fubo"}
+MARK = "△"
+
+
+def _r1(a: str, b: str, reg: str) -> bool:
+    """A・B のどちらも登録値と一致しない（A=B で差が読み手の癖だけのものは除く）。"""
+    return reg not in (a, b) and not (a and a == b and reader_quirk(a, reg))
+
+
+def _own_diff(a: str, b: str, reg: str) -> str | None:
+    """A=B で登録値と違い、差が読み手の癖で説明できない読み。"""
+    if a and a == b and a != reg and not reader_quirk(a, reg):
+        return a
+    return None
+
+
+_BREED_TOK = None
+
+
+def strip_breed(v: str) -> str:
+    """血統欄の値から種類トークン（読点の前）を外す。血統名の中の読点は消して統一してあるので、
+    読点の直前は種類トークン。"""
+    global _BREED_TOK
+    if _BREED_TOK is None:
+        from src.normalize import _BREED_VOCAB
+        alt = "|".join(sorted((re.escape(t) for t in _BREED_VOCAB), key=len, reverse=True))
+        _BREED_TOK = re.compile(f"(?:{alt})、")
+    return _BREED_TOK.sub("", v)
+
+
+def _is_pointer(r: RowInfo) -> bool:
+    """改名の案内の行（「（改名 キングホース）」。馬名以外は空欄が正しい）。"""
+    return any("改名" in x for x in r.values("uma_mei"))
+
+
 @dataclass
 class CarryCell:
     vid: str
     row_id: str
     field: str
-    stage: str          # 流用 / 登録と違う / （初見の馬は元の段階）
+    stage: str          # 登録値 / 更新の確認 / 見直し候補 （初見の馬は元の段階）
     value: str
     looked: bool
     known: bool
     note: str = ""      # 注記（この巻では A=B でこう読める・未確認）
     reg: str = ""       # 照らした登録値
     reg_human: bool = False
+    reg_mark: bool = False   # 馬名: 前に出た巻で △ があったか
+
+
+def _known_cell(cc: CarryCell, c, f: str, R: tuple[str, bool], mark: bool,
+                birth: int | None, year: int) -> None:
+    """既知の馬のセルの段階と値を決める（cc を書き換える）。"""
+    rv, rh = R
+    cc.reg, cc.reg_human = rv, rh
+    a, b = c.a or "", c.b or ""
+    cc.stage, cc.value, cc.looked = "登録値", rv, False
+    if f == "nenrei":
+        n = year - birth if birth is not None else None
+        if n is not None and 1 <= n <= 30:
+            cc.value = cc.reg = int_to_kansuji(n)
+        else:
+            cc.stage, cc.value, cc.looked = c.stage, c.value, None
+        return
+    if f == "uma_mei":
+        cc.reg_mark = mark
+        m = name_mark_only(a, b)
+        ma, mb = (m, m) if m else (a, b)
+        ab, bb = drop_name_marks(ma), drop_name_marks(mb)
+        a_only = a.startswith(MARK) and not b.startswith(MARK)
+        if _r1(ab, bb, rv) or (a_only and not mark):
+            cc.stage, cc.value, cc.looked = "更新の確認", c.value, True
+        else:
+            cc.value = (MARK if c.value.startswith(MARK) else "") + rv
+        return
+    if f in UPDATABLE or f in REVIEW_R1:
+        if _r1(a, b, rv):
+            cc.stage = "更新の確認" if f in UPDATABLE else "見直し候補"
+            cc.value, cc.looked = c.value, True
+        return
+    if f in RECHECK_UNCONFIRMED and not rh and _r1(a, b, rv):
+        cc.stage, cc.value, cc.looked = "見直し候補", c.value, True
+        return
+    own = _own_diff(a, b, rv)
+    if own is None:
+        return
+    if f == "keiro" or (f in BLOOD and strip_breed(own) == strip_breed(rv)):
+        cc.stage, cc.looked = "見直し候補", True
+        cc.value = own
+    else:
+        cc.note = own
 
 
 def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
@@ -116,12 +199,14 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
         by_vol[r.vid].append(r)
     seen: dict[str, list[RowInfo]] = defaultdict(list)       # 馬 → 処理済みの行
     reg: dict[str, dict[str, tuple[str, bool]]] = defaultdict(dict)
+    mark: dict[str, bool] = {}                                # 馬 → 最後に出た巻の △
+    birth: dict[str, tuple[int, bool]] = {}                   # 馬 → (生年, 人が確かめたか)
     out: dict[tuple[str, str], CarryCell] = {}
     for v in order:
         done = []
         for r in by_vol.get(v, []):
             h = horse_of[r.row_id]
-            known = any(strict_link(e, r)[0] for e in seen[h])
+            known = not _is_pointer(r) and any(strict_link(e, r)[0] for e in seen[h])
             for f in fields:
                 k = (r.row_id, f)
                 c = base.get(k)
@@ -129,33 +214,34 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
                     continue
                 looked = c.stage not in no_look
                 cc = CarryCell(v, r.row_id, f, c.stage, c.value, looked, known)
-                R = reg[h].get(f) if known and f not in NO_CARRY else None
-                if R is not None and (_has_name_note(r.reads.get(f, {}))
-                                      or _has_name_note({"": R[0]})):
-                    R = None        # 改名・舊名・血量の注記は巻ごとに付いたり付かなかったりする
-                                    # （馬名にも母馬にも付く。版面から読む）
+                if f == "nenrei":
+                    bh = birth.get(h)
+                    R = ("", bh[1]) if known and bh is not None else None
+                else:
+                    R = reg[h].get(f) if known else None
                 if R is not None:
-                    rv, rh = R
-                    cc.reg, cc.reg_human = rv, rh
-                    own = c.a if c.a and c.a == c.b else None
-                    if rv in (c.a, c.b):
-                        cc.stage, cc.value, cc.looked = "流用", rv, False
-                    elif f in STRICT:
-                        cc.stage, cc.looked = "登録と違う", True
-                    else:
-                        cc.stage, cc.value, cc.looked = "流用", rv, False
-                        if own is not None and not reader_quirk(own, rv):
-                            cc.note = own
+                    _known_cell(cc, c, f, R, mark.get(h, False),
+                                birth.get(h, (None,))[0], r.season_year)
+                    if cc.looked is None:        # 生年が分からない（元の段階のまま）
+                        cc.looked = looked
                 out[k] = cc
-                done.append((h, k, cc))
-        for h, k, cc in done:
-            if cc.field in NO_CARRY:
-                continue
+                done.append((h, k, cc, r.season_year))
+        for h, k, cc, year in done:
             human = cc.looked and k in human_value
             val = human_value[k] if human else cc.value
-            old = reg[h].get(cc.field)
-            if old is None or (human and not old[1]):
-                reg[h][cc.field] = (val, human)
+            f = cc.field
+            if f == "uma_mei":
+                mark[h] = val.startswith(MARK)
+                val = drop_name_marks(val)
+            if f == "nenrei":
+                n = kansuji_to_int(val)
+                old_b = birth.get(h)
+                if n is not None and (old_b is None or (human and not old_b[1])):
+                    birth[h] = (year - n, human)
+                continue
+            old = reg[h].get(f)
+            if old is None or (human and (cc.known or not old[1])):
+                reg[h][f] = (val, human)
         for r in by_vol.get(v, []):
             seen[horse_of[r.row_id]].append(r)
     return out
@@ -163,13 +249,14 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
 
 def carry_table(cells: dict, base: dict, gt: dict, no_look: tuple[str, ...],
                 horse_of: dict[str, str]) -> dict:
-    """巻 → 群（母ノ父母／その他）→ Counter。流用で見なくなった誤りは、同じ馬の他の巻の
-    正解データと同じ値（＝この巻の印字の揺れ）か、それとも誤り（連鎖・登録値の誤り）かに分ける。"""
+    """巻 → Counter。人が見るセル（今の判定・既知の馬の規則）と、人が見ないで残る誤り。
+    既知の馬の見ない誤りは、同じ馬の他の巻の正解データと同じ値（＝この巻の印字の揺れ）、
+    更新されうる項目の取りこぼし、それ以外の誤り（登録値の誤り）に分ける。"""
     gt_by_horse: dict[tuple[str, str], set[str]] = defaultdict(set)
     for (rid, f), g in gt.items():
         if rid in horse_of:
             gt_by_horse[(horse_of[rid], f)].add(g)
-    t: dict[str, dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))
+    t: dict[str, Counter] = defaultdict(Counter)
     rows_known: dict[str, set] = defaultdict(set)
     rows_all: dict[str, set] = defaultdict(set)
     for k, cc in cells.items():
@@ -177,24 +264,36 @@ def carry_table(cells: dict, base: dict, gt: dict, no_look: tuple[str, ...],
         if g is None:
             continue
         rows_all[cc.vid].add(cc.row_id)
-        if cc.known:
-            rows_known[cc.vid].add(cc.row_id)
+        K = t[cc.vid]
         c = base[k]
-        K = t[cc.vid][GROUP.get(cc.field, "その他")]
         b_look = c.stage not in no_look
         K["n"] += 1
         K["base_look"] += b_look
         K["base_err"] += (not b_look) and c.value != g
-        K["look"] += cc.looked
+        K["look"] += bool(cc.looked)
+        if cc.known:
+            rows_known[cc.vid].add(cc.row_id)
+            K["known_n"] += 1
+        K["look_" + (cc.stage if cc.known and cc.stage in LOOK else "初見")] += bool(cc.looked)
+        if cc.stage in LOOK:
+            K[cc.stage + "_real"] += g != cc.reg if cc.field != "uma_mei" else \
+                drop_name_marks(g) != cc.reg or (g.startswith(MARK) and not cc.reg_mark)
         if not cc.looked and cc.value != g:
             K["err"] += 1
-            others = gt_by_horse[(horse_of[cc.row_id], cc.field)] - {g}
-            K["err_variant" if cc.value in others else "err_wrong"] += 1
+            if not cc.known:
+                K["err_new"] += 1
+            elif cc.value in gt_by_horse[(horse_of[cc.row_id], cc.field)] - {g}:
+                K["err_variant"] += 1
+            elif cc.field in UPDATABLE:
+                K["err_update"] += 1
+            else:
+                K["err_wrong"] += 1
         if cc.note:
             K["note"] += 1
             K["note_ok"] += cc.note == g
     for v in t:
-        t[v]["_rows"] = Counter(all=len(rows_all[v]), known=len(rows_known[v]))
+        t[v]["rows"] = len(rows_all[v])
+        t[v]["rows_known"] = len(rows_known[v])
     return t
 
 

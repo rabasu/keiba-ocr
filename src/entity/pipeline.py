@@ -179,6 +179,8 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
     export_horses(con, rows, lk, res, out_dir / "horses.csv")
     evaluate.export_translation(rows, lk.horse_of, truth, PILOT_GT_FIELDS,
                                 vols, samples, out_dir / "translation.csv")
+    evaluate.export_data(rows, lk.horse_of, truth, PILOT_GT_FIELDS, vols, samples,
+                         out_dir / "data.csv")
     return report
 
 

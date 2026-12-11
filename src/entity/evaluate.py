@@ -412,30 +412,40 @@ def report_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
 
 def carry_section(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth, base: dict,
                   vids: list[str], vols: dict) -> str:
-    """既知の馬の流用（実験。src/entity/carry.py）の効果。巻を季の順に処理する。"""
+    """既知の馬は登録し直さない（src/entity/carry.py）の効果。巻を季の順に処理する。"""
     from src.entity import carry
     order = sorted(vids, key=lambda v: vols[v].season_order)
     fields = sorted({k[1] for k in base})
     cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, truth.score)
     t = carry.carry_table(cells, base, truth.score, NO_LOOK, horse_of)
-    out = ["既知の馬の流用（実験。設計書「全巻のテキスト化に向けた案」）。巻を "
+    out = ["既知の馬は登録し直さない（設計書「全巻のデータ化の形」）。巻を "
            + " → ".join(vols[v].title for v in order) + " の順に処理し、先の巻で登録した同じ馬の"
-           "値を使う。母ノ父母は登録値と一致しなければ人が見る、その他は登録値を流用する。"
-           "「印字の揺れ」は流用した値が同じ馬の他の巻の正解データと同じもの（この巻の印字と違う"
-           "だけ）、「誤り」はそれ以外。注記は A=B で登録値と違う値が読めたもの（正＝この巻の"
-           "正解データと一致）。\n",
-           "| 巻 | 既知の馬 | 群 | セル | 人が見る 今→流用 | 見ない誤り 今→流用"
-           "（印字の揺れ／誤り） | 注記（正） |",
+           "値を使う。既知の馬で人が見るのは「更新の確認」（馬名・性・登録区分で A・B のどちらも"
+           "登録値と一致しない、A だけが △ を読んだ）と「見直し候補」（種類・毛色・血統の種類"
+           "トークン）だけ。人が見ないで残る誤りのうち、既知の馬のものを「印字の揺れ」（同じ馬の"
+           "他の巻の正解データと同じ値）・「更新の取りこぼし」（馬名・性・登録区分）・「誤り」"
+           "（登録値の誤り）に分ける。（ ）内の「変化」は人が見たセルのうち正解データが登録値と"
+           "違ったもの、注記の「正」はこの巻の正解データと一致したもの。\n",
+           "| 巻 | 既知の馬 | 人が見る 今→新 | 内訳（初見／更新の確認（変化）／見直し候補（変化）） "
+           "| 見ない誤り 今→新 | 内訳（初見／揺れ／取りこぼし／誤り） | 注記（正） |",
            "|---|---|---|---|---|---|---|"]
+    tot = Counter()
     for v in order:
-        rw = t[v]["_rows"]
-        for g in ("母ノ父母", "その他"):
-            K = t[v][g]
-            out.append(f"| {vols[v].title} | {rw['known']}/{rw['all']} | {g} | {K['n']} "
-                       f"| {K['base_look']}→{K['look']} | {K['base_err']}→{K['err']}"
-                       f"（{K['err_variant']}／{K['err_wrong']}） | {K['note']}（{K['note_ok']}） |")
+        K = t[v]
+        tot.update(K)
+        out.append(_carry_row(vols[v].title, K))
+    out.append(_carry_row("計", tot))
     out.append("")
     return "\n".join(out)
+
+
+def _carry_row(title: str, K: Counter) -> str:
+    return (f"| {title} | {K['rows_known']}/{K['rows']} | {K['base_look']}→{K['look']} "
+            f"| {K['look_初見']}／{K['look_更新の確認']}（{K['更新の確認_real']}）"
+            f"／{K['look_見直し候補']}（{K['見直し候補_real']}） "
+            f"| {K['base_err']}→{K['err']} "
+            f"| {K['err_new']}／{K['err_variant']}／{K['err_update']}／{K['err_wrong']} "
+            f"| {K['note']}（{K['note_ok']}） |")
 
 
 def export_translation(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
@@ -458,3 +468,32 @@ def export_translation(rows: list[RowInfo], horse_of: dict[str, str], truth: Tru
             w.writerow([c.row_id, c.field, c.stage, c.raw,
                         rows_by[c.row_id].raws.get(c.field, {}).get("A", ""),
                         rows_by[c.row_id].raws.get(c.field, {}).get("B", "")])
+
+
+def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
+                fields: list[str], vols: dict, samples: Path | None, path: Path) -> None:
+    """データの層の出力（設計書「全巻のデータ化の形」）。巻を季の順に処理し、既知の馬は登録値、
+    初見の馬は今の段階判定の値。人が見るセルは、評価では正解データを人の値として登録に回す
+    （出力の「値」は人が見る前の値）。"""
+    import csv
+    from src.entity import carry
+    vids = list(vols)
+    manual = next((v for v in vids if vols[v].ground_truth), None)
+    base: dict = {}
+    for v in vids:
+        led = ledger_for(v, truth, vids, samples, manual)
+        base.update({k: c for k, c in row_stages(rows, horse_of, fields, led).items()
+                     if c.vid == v})
+    order = sorted(vids, key=lambda v: vols[v].season_order)
+    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, truth.score)
+    rows_by = {r.row_id: r for r in rows}
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["row_id", "field", "horse", "known", "stage", "look", "value", "registered",
+                    "note", "A", "B"])
+        for k, cc in sorted(cells.items(), key=lambda x: (order.index(x[1].vid), x[0][0],
+                                                          fields.index(x[0][1]))):
+            raws = rows_by[cc.row_id].raws.get(cc.field, {})
+            w.writerow([cc.row_id, cc.field, horse_of[cc.row_id], int(cc.known), cc.stage,
+                        int(bool(cc.looked)), cc.value, cc.reg, cc.note,
+                        raws.get("A", ""), raws.get("B", "")])

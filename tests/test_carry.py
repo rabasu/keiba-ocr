@@ -1,4 +1,4 @@
-"""既知の馬は登録済みの値を流用する（src/entity/carry.py）。"""
+"""既知の馬は登録し直さない（src/entity/carry.py）。"""
 
 from src.entity import carry
 from src.entity.evaluate import Cell, NO_LOOK
@@ -71,45 +71,105 @@ def _cells(rows, fields, values, stage="確定"):
     return out
 
 
-def test_carry_stages_rules_and_human_override():
+def _run(rows, fields, vals, human=None):
+    horse = {r.row_id: "h" for r in rows}
+    base = _cells(rows, fields, vals)
+    return carry.carry_stages(rows, horse, fields, base, [r.vid for r in rows], NO_LOOK,
+                              human or {})
+
+
+def test_known_horse_reference_fields_use_registered_value():
     r1 = _row("v1:1", "v1", 6, 1, **BASE)
     r2 = _later()
     r3 = _row("v3:1", "v3", 7, 3, **dict(BASE, nenrei="五"))
-    horse = {"v1:1": "h", "v2:1": "h", "v3:1": "h"}
     fields = ["sanchi", "haha_no_fubo", "chichi_uma"]
     vals = {
         ("v1:1", "sanchi"): ("日高", "日高"),
         ("v1:1", "haha_no_fubo"): ("黒雲", "黒雲"),          # 両方が同じ誤読（人は見ない）
         ("v1:1", "chichi_uma"): ("ガロン", "ガロン"),
-        ("v2:1", "sanchi"): ("北海道", "北海道"),            # A=B で登録と違う → 流用＋注記
-        ("v2:1", "haha_no_fubo"): ("黒鷹", "黒雪"),          # 母ノ父母は一致しなければ人
-        ("v2:1", "chichi_uma"): ("ガロソ", "ガロン"),        # 片方が登録と一致 → 流用
+        ("v2:1", "sanchi"): ("北海道", "北海道"),            # A=B で登録と違う → 登録値＋注記
+        ("v2:1", "haha_no_fubo"): ("黒鷹", "黒雪"),          # 登録を人が確かめていない → 見直し候補
+        ("v2:1", "chichi_uma"): ("ガロソ", "ガロワ"),        # どちらも違っても登録値（人は見ない）
         ("v3:1", "sanchi"): ("日高", "日高"),
-        ("v3:1", "haha_no_fubo"): ("黒鷹", "黒雲"),          # v2 で人が見た値で上書き済み
+        ("v3:1", "haha_no_fubo"): ("黒鷲", "黒雲"),          # v2 で人が見た値で登録し直し済み
         ("v3:1", "chichi_uma"): ("ガロン", "ガロン"),
     }
-    base = _cells([r1, r2, r3], fields, vals)
-    human = {("v2:1", "haha_no_fubo"): "黒鷹"}
-    out = carry.carry_stages([r1, r2, r3], horse, fields, base, ["v1", "v2", "v3"], NO_LOOK, human)
+    out = _run([r1, r2, r3], fields, vals, {("v2:1", "haha_no_fubo"): "黒鷹"})
     assert not out[("v1:1", "sanchi")].known
     c = out[("v2:1", "sanchi")]
-    assert (c.stage, c.value, c.looked, c.note) == ("流用", "日高", False, "北海道")
+    assert (c.stage, c.value, c.looked, c.note) == ("登録値", "日高", False, "北海道")
     c = out[("v2:1", "haha_no_fubo")]
-    assert (c.stage, c.looked) == ("登録と違う", True)
-    assert out[("v2:1", "chichi_uma")].stage == "流用"
-    c = out[("v3:1", "haha_no_fubo")]
-    assert (c.stage, c.value, c.looked, c.reg, c.reg_human) == ("流用", "黒鷹", False, "黒鷹", True)
+    assert (c.stage, c.looked) == ("見直し候補", True)
+    c = out[("v2:1", "chichi_uma")]
+    assert (c.stage, c.value, c.looked, c.note) == ("登録値", "ガロン", False, "")
+    c = out[("v3:1", "haha_no_fubo")]          # 人が確かめた登録値は、違っても見直さない
+    assert (c.stage, c.value, c.looked, c.reg, c.reg_human) == ("登録値", "黒鷹", False, "黒鷹", True)
 
 
-def test_carry_skips_name_with_note():
+def test_known_horse_updatable_fields():
     r1 = _row("v1:1", "v1", 6, 1, **BASE)
-    r2 = _later(uma_mei=("イワイ", "イワイ（舊名ハル）"))
-    vals = {("v1:1", "uma_mei"): ("イワイ", "イワイ"),
-            ("v2:1", "uma_mei"): ("イワイ", "イワイ（舊名ハル）")}
-    base = _cells([r1, r2], ["uma_mei"], vals)
-    out = carry.carry_stages([r1, r2], {"v1:1": "h", "v2:1": "h"}, ["uma_mei"], base,
-                             ["v1", "v2"], NO_LOOK, {})
-    assert out[("v2:1", "uma_mei")].stage == "要確認"
+    r2 = _later()
+    fields = ["kubun_touroku", "sei", "shurui"]
+    vals = {
+        ("v1:1", "kubun_touroku"): ("六秋札呼", "六秋札呼"),
+        ("v1:1", "sei"): ("牝", "牝"),
+        ("v1:1", "shurui"): ("サラ", "サラ"),
+        ("v2:1", "kubun_touroku"): ("七秋札抽", "七秋札抽"),  # どちらも違う → 更新の確認
+        ("v2:1", "sei"): ("牝", "牡"),                        # 片方が一致 → 登録値
+        ("v2:1", "shurui"): ("アラ", "アラ"),                 # 種類は見直し候補
+    }
+    out = _run([r1, r2], fields, vals)
+    assert (out[("v2:1", "kubun_touroku")].stage, out[("v2:1", "kubun_touroku")].looked) == \
+        ("更新の確認", True)
+    assert (out[("v2:1", "sei")].stage, out[("v2:1", "sei")].value) == ("登録値", "牝")
+    assert out[("v2:1", "shurui")].stage == "見直し候補"
+
+
+def test_known_horse_reader_quirk_is_not_an_update():
+    r1 = _row("v1:1", "v1", 6, 1, **dict(BASE, uma_mei="イヅミ"))
+    r2 = _later(uma_mei="イツミ")
+    out = _run([r1, r2], ["uma_mei"], {("v1:1", "uma_mei"): ("イヅミ", "イヅミ"),
+                                       ("v2:1", "uma_mei"): ("イツミ", "イツミ")})
+    c = out[("v2:1", "uma_mei")]
+    assert (c.stage, c.value, c.looked) == ("登録値", "イヅミ", False)
+
+
+def test_known_horse_age_comes_from_birth_year():
+    r1 = _row("v1:1", "v1", 6, 1, **BASE)
+    r2 = _row("v2:1", "v2", 10, 2, **dict(BASE, nenrei="八"))
+    out = _run([r1, r2], ["nenrei"], {("v1:1", "nenrei"): ("四", "四"),
+                                      ("v2:1", "nenrei"): ("三", "八")})
+    c = out[("v2:1", "nenrei")]
+    assert (c.stage, c.value, c.looked) == ("登録値", "八", False)
+
+
+def test_known_horse_breed_token_only_goes_to_review():
+    r1 = _row("v1:1", "v1", 6, 1, **BASE)
+    r2 = _later()
+    out = _run([r1, r2], ["haha_uma"], {("v1:1", "haha_uma"): ("濠、春風", "濠、春風"),
+                                        ("v2:1", "haha_uma"): ("雑、春風", "雑、春風")})
+    c = out[("v2:1", "haha_uma")]
+    assert (c.stage, c.looked) == ("見直し候補", True)
+    assert carry.strip_breed("濠、ヒンドスタン雑、ミス") == "ヒンドスタンミス"
+
+
+def test_name_note_change_is_an_update():
+    r1 = _row("v1:1", "v1", 6, 1, **BASE)
+    r2 = _later(uma_mei="イワイ（舊名ハル）")
+    out = _run([r1, r2], ["uma_mei"], {("v1:1", "uma_mei"): ("イワイ", "イワイ"),
+                                       ("v2:1", "uma_mei"): ("イワイ（舊名ハル）", "イワイ（舊名ハル）")})
+    assert out[("v2:1", "uma_mei")].stage == "更新の確認"
+
+
+def test_rename_pointer_row_is_not_known():
+    """「（改名 キングホース）」の行は改名後の列への案内（他の欄は空）。既知の馬として扱わない。"""
+    r1 = _row("v1:1", "v1", 6, 1, **BASE)
+    r2 = _later(uma_mei="イワイ（改名キングホース）")
+    out = _run([r1, r2], ["uma_mei", "sanchi"],
+               {("v1:1", "uma_mei"): ("イワイ", "イワイ"), ("v1:1", "sanchi"): ("日高", "日高"),
+                ("v2:1", "uma_mei"): ("イワイ（改名キングホース）",) * 2,
+                ("v2:1", "sanchi"): ("", "")})
+    assert not out[("v2:1", "sanchi")].known
 
 
 def test_name_note_is_ignored_for_linking_and_ketsuryou_is_evidence():
@@ -132,22 +192,18 @@ def test_dam_note_is_ignored_for_linking():
     assert carry.strict_link(e, _later(haha_uma="雑、春風（舊名フリーン）"))[0]
 
 
-def test_value_with_note_is_not_carried():
-    """この行か登録値のどちらかに括弧書きがある欄は流用しない（印字から離れるため）。"""
-    for v1, v2 in (("雑、春風", "雑、春風（舊名フリーン）"),      # この行に注記
-                   ("雑、春風（舊名フリーン）", "雑、春雨")):       # 登録値に注記
-        r1 = _row("v1:1", "v1", 6, 1, **dict(BASE, haha_uma=v1))
-        r2 = _later(haha_uma=v2)
-        base = _cells([r1, r2], ["haha_uma"], {("v1:1", "haha_uma"): (v1, v1),
-                                               ("v2:1", "haha_uma"): (v2, v2)})
-        out = carry.carry_stages([r1, r2], {"v1:1": "h", "v2:1": "h"}, ["haha_uma"],
-                                 base, ["v1", "v2"], NO_LOOK, {})
-        c = out[("v2:1", "haha_uma")]
-        assert c.reg == "" and c.value == v2
+def test_dam_note_becomes_note():
+    """母馬の括弧書き（舊名）は巻ごとに付いたり付かなかったりする。登録値を使い、注記に残す。"""
+    r1 = _row("v1:1", "v1", 6, 1, **dict(BASE, haha_uma="雑、春風"))
+    r2 = _later(haha_uma="雑、春風（舊名フリーン）")
+    out = _run([r1, r2], ["haha_uma"], {("v1:1", "haha_uma"): ("雑、春風", "雑、春風"),
+                                        ("v2:1", "haha_uma"): ("雑、春風（舊名フリーン）",) * 2})
+    c = out[("v2:1", "haha_uma")]
+    assert (c.value, c.note, c.looked) == ("雑、春風", "雑、春風（舊名フリーン）", False)
 
 
 def test_local_racing_mark_is_ignored_for_linking():
-    """昭和12春の「△」（地方競馬に出馬登録した古馬の印）は照合では外し、流用もしない。"""
+    """昭和12春の「△」（地方競馬に出馬登録した古馬の印）は照合では外し、季ごとの印として扱う。"""
     from src.entity.textutil import split_name_note
     assert split_name_note("△イワヲ") == ("イワヲ", ["△"])
     assert split_name_note("△イチフク（三九・一）") == ("イチフク", ["△", "三九・一"])
@@ -158,7 +214,13 @@ def test_local_racing_mark_is_ignored_for_linking():
                                          ("v2:1", "uma_mei"): ("△イワイ", "△イワイ")})
     out = carry.carry_stages([e, r2], {"v1:1": "h", "v2:1": "h"}, ["uma_mei"], base,
                              ["v1", "v2"], NO_LOOK, {})
-    assert out[("v2:1", "uma_mei")].reg == ""
+    c = out[("v2:1", "uma_mei")]          # A=B がそろって△を読んだ: 季の印として付ける
+    assert (c.stage, c.value, c.looked) == ("登録値", "△イワイ", False)
+    # A だけが△を読み、登録時に△が無い → 更新の確認（12春 イシマキザン）
+    r3 = _later(uma_mei=("△イワイ（五五・九）", "イワイ"))
+    out = _run([e, r3], ["uma_mei"], {("v1:1", "uma_mei"): ("イワイ", "イワイ"),
+                                      ("v2:1", "uma_mei"): ("△イワイ（五五・九）", "イワイ")})
+    assert out[("v2:1", "uma_mei")].stage == "更新の確認"
 
 
 def test_prefer_a_name_mark():
