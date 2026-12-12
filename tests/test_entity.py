@@ -581,3 +581,25 @@ def test_candidate_pairs_match_brute_force():
             if rows[a].vid != rows[b].vid
             and levenshtein(rows[a].reads["uma_mei"]["A"], rows[b].reads["uma_mei"]["A"]) <= 2}
     assert want <= got
+
+
+def test_volume_readers_choose_folder(tmp_path):
+    import dataclasses
+    from src.entity import db as dbm
+    from src.entity.pipeline import ingest
+    from src.volumes import load_volumes
+    vol = dataclasses.replace(load_volumes()["s07s"], koma=(121, 121),
+                              reader_dirs=(("B", "B_new"),))
+    out = tmp_path / "reads"
+    for d in ("B", "B_new", "B_named"):
+        (out / d).mkdir(parents=True)
+        (out / d / "s07s_0121_right.csv").write_text(
+            f"column_index,uma_mei\n0,{d}\n", encoding="utf-8")
+    con = dbm.connect(tmp_path / "x.sqlite")
+    dbm.reset_derived(con)
+    rows = ingest(con, out, {"s07s": vol}, tmp_path / "samples")
+    assert rows[0].raws["uma_mei"]["B"] == "B_new"          # 巻の readers
+    con = dbm.connect(tmp_path / "y.sqlite")
+    dbm.reset_derived(con)
+    rows = ingest(con, out, {"s07s": vol}, tmp_path / "samples", {"B": "B,s07s=B_named"})
+    assert rows[0].raws["uma_mei"]["B"] == "B_named"        # --b での名指しが先

@@ -33,6 +33,7 @@ volumes:
     koma: [111, 115]
     header_band: [0.14, 0.22]
     layout: L6
+    readers: {B: B_ft8u}
     row_heights: [524, 65, 65, 65, 54, 54, 66, 125, 263, 95, 244, 245, 203, 345]
     legend_column: {koma: 111, side: right, index: 0}
     ground_truth: true
@@ -45,6 +46,7 @@ volumes:
     koma: [121, 125]
     header_band: [0.14, 0.22]
     layout: L7
+    readers: {B: B_ft8u}
     row_heights: [498, 62, 60, 62, 118, 61, 118, 248, 62, 230, 230, 192, 330]
   s07a:
     title: 競馬成績書 昭和7年秋季
@@ -55,6 +57,7 @@ volumes:
     koma: [120, 125]
     header_band: [0.14, 0.22]
     layout: L7
+    readers: {B: B_ft8u}
     row_heights: [488, 65, 65, 66, 126, 65, 126, 265, 66, 246, 247, 204, 380]
   s08a:
     title: 競馬成績書 昭和8年秋季
@@ -65,6 +68,7 @@ volumes:
     koma: [130, 135]
     header_band: [0.10, 0.19]
     layout: L8
+    readers: {B: B_ft9}
     # 表に下枠の線が無い（出馬登録倶楽部名の欄が下に開いている）ので pilot layout では
     # 測れない。上の13欄は全12ページの罫線の中央値（ページ間の差は数px）、最後の欄は
     # 文字の下端とページ下の余白から決めた（2026-12-09）。
@@ -80,6 +84,7 @@ volumes:
     # 数え違える（152右・155左で13列）。帯を馬名の上半分に絞る（2026-12-09）。
     header_band: [0.145, 0.18]
     layout: L8
+    readers: {B: B_ft9}
     row_heights: [500, 61, 63, 91, 63, 119, 62, 120, 281, 63, 234, 234, 197, 286]
 
   # 12春の別の所蔵（個人送信資料。2026-12-11 実験）。同じ版の別の本なので 12春の正解データで採点できる

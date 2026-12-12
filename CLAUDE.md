@@ -9,6 +9,7 @@
   「CLAUDE.md §x.y」はこのファイルの節番号。**構造を変える前に該当の節を読むこと**（多くの設計に失敗の経緯がある）。
 - `docs/pilot_3vol_design.md` — 3巻実証以降の設計と結果（新しい経緯はここに追記する）。
 - `docs/pilot_run.md` — 3巻実証の動かし方。`docs/reader_b_training.md` — 読み手Bの追加学習。
+- `docs/production_run.md` — 本番（全巻）の手順。巻を足す・画像・型・読み・判定・確認・学習の回し方。
 
 ## 1. 目的
 
@@ -31,7 +32,8 @@
   既知の馬は登録し直さず、更新（馬名・性・登録区分・△）と登録値の見直し候補だけ人が見る
   （`src/entity/carry.py`。完成する馬データは `data/horse_*.csv`（本番の人の値＝正解データ＋確認画面の判断）、セルごとの判定は `output/pilot/data.csv`。
   設計書「全巻のデータ化の形」）。
-  巻の設定は `config/volumes.yaml`（6秋・7春・7秋・8秋・12春）。段階5（新しい巻での検証）の途中。
+  巻の設定は `config/volumes.yaml`（6秋・7春・7秋・8秋・12春）。本番は昭和2春〜12春の21季を季の順に
+  （公開版と個人送信版。`docs/production_run.md`）。
   正解データは review_server の「3巻実証の正解データ作り」（`tools/pilot_gt.py`、保存先 `samples/pilot/`）。
   人が見るセルの本番の確認は review_server の「3巻実証の確認」（スマホでセルごとにスワイプ、
   `tools/pilot_review.py`・`src/entity/review.py`、判断は `samples/pilot/review/decisions.csv`）。
@@ -100,10 +102,12 @@
 
 ```bash
 pytest -q tests/                                   # テスト（Windows は PYTHONIOENCODING=utf-8）
-python -m tools.pilot run --b "B_ft8u,s08a=B_ft9,s12s=B_ft9"   # 3巻実証の判定・評価 → output/pilot/report.md
+python -m tools.pilot run                          # 判定・評価 → output/pilot/report.md・確認待ち一覧・data/
+                                                   # （読み手の出力フォルダは volumes.yaml の巻の readers）
 python -m tools.review_server                      # レビューサーバ（URLとスマホ用QRを表示。トークンは .review_token）
 ```
-3巻実証の読み取り（fetch / layout / read-b / read-a）は `docs/pilot_run.md`。
+3巻実証の読み取り（fetch / layout / read-b / read-a）は `docs/pilot_run.md`。新しい巻を足す道具
+（new-vol / import-pdf / page-setup）と読み手Bの新旧比較（`reader_b_train gate`）は `docs/production_run.md`。
 単巻パイプライン: `python -m tools.batch ocr --count 5 | --redo-stale`・`batch status`（§6）。
 
 - 置き場所: 読み手の読み `reads/pilot/<A・B_*>/` と完成する馬データ `data/` は git に入れる。`output/` は

@@ -62,6 +62,9 @@ class Volume:
     # 字の大きさ（元の巻＝1）。画素の面積で決めた閾値（1字だけの「ー」の行を拾うインク量）を
     # glyph_scale² 倍する。別の所蔵で字が小さい画像用（12春の個人送信版は 0.857）
     glyph_scale: float = 1.0
+    # 判定（run）で使う読み手の出力フォルダ（reads/pilot/<フォルダ>）。本番では巻ごとに読んだときの
+    # 読み手Bのモデルが違う（例 B_ft11）。run の --a/--b で巻を名指ししたときはそちらが先。
+    reader_dirs: tuple[tuple[str, str], ...] = ()
 
     def orig_koma(self, koma: int) -> int:
         """この所蔵のコマ → 元の巻のコマ（copy_of が無ければそのまま）。"""
@@ -106,6 +109,7 @@ def load_volumes(include_copies: bool = False) -> dict[str, Volume]:
             split=v.get("split", "center"),
             personal=bool(v.get("personal")),
             glyph_scale=float(v.get("glyph_scale", 1.0)),
+            reader_dirs=tuple((k, str(d)) for k, d in (v.get("readers") or {}).items()),
         )
     return out
 

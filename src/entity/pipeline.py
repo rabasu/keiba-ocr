@@ -86,8 +86,12 @@ def ingest(con, out_dir: Path | list[Path], vols: dict[str, Volume], samples: Pa
     dirs.update(reader_dirs or {})
 
     def folder(reader: str, vid: str) -> str:
+        """--a/--b で巻を名指ししたフォルダ ＞ volumes.yaml の巻の readers ＞ --a/--b の既定。"""
         default, *pairs = dirs[reader].split(",")
-        return dict(p.split("=", 1) for p in pairs).get(vid, default)
+        named = dict(p.split("=", 1) for p in pairs)
+        if vid in named:
+            return named[vid]
+        return dict(vols[vid].reader_dirs).get(reader, default) if vid in vols else default
 
     rows: dict[str, RowInfo] = {}
     for vol in vols.values():
