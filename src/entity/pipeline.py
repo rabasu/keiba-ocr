@@ -1,7 +1,8 @@
 """
 取り込み → 対応付け → 確定判定 → 評価・報告 の一括実行（tools/pilot.py run から呼ぶ）。
 
-読み取り結果は output/pilot/{A,B}/{vid}_{koma}_{side}.csv（tools/pilot.py read-a / read-b）。
+読み取り結果は reads/pilot/{A,B}/{vid}_{koma}_{side}.csv（tools/pilot.py read-a / read-b。
+2026-12-12 より前の置き場所 output/pilot/ も探す。reader_dir）。
 正解データ（samples/pageXX_side_manual.csv、昭和6秋のみ）は評価にだけ使い、
 対応付け・確定判定には入れない。
 """
@@ -55,11 +56,32 @@ def _read_csv(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
-def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path,
+READS_REL = Path("reads") / "pilot"      # 読み手の読み（git に入れる）
+DATA_REL = Path("data") / "pilot"        # 完成する馬データ（git に入れる）
+OUT_REL = Path("output") / "pilot"       # 作り直せる中間物・報告（gitignore）
+
+
+def reader_dir(root: Path, folder: str) -> Path:
+    """読み手の出力フォルダ。reads/pilot/<folder> を見て、無ければ output/pilot/<folder>
+    （2026-12-12 より前の置き場所。git に入れていない実験の読みはそこに残る）。どちらにも
+    無ければ reads/pilot/<folder>（新しく書く先）。"""
+    p = root / READS_REL / folder
+    if p.exists():
+        return p
+    old = root / OUT_REL / folder
+    return old if old.exists() else p
+
+
+def ingest(con, out_dir: Path | list[Path], vols: dict[str, Volume], samples: Path,
            reader_dirs: dict[str, str] | None = None) -> list[RowInfo]:
-    """reader_dirs: 読み手 → 出力フォルダ名（既定は読み手名と同じ。追加学習した読み手Bの
+    """out_dir: 読み手の出力フォルダを探す親（並べたら前から順に探す）。
+    reader_dirs: 読み手 → 出力フォルダ名（既定は読み手名と同じ。追加学習した読み手Bの
     出力 B_ft を「B」として比べるときなどに使う）。巻ごとに変えるときは
     「B_ft8u,s08a=B_ft9,s12s=B_ft9」（既定のフォルダ、続けて 巻=フォルダ）。"""
+    bases = out_dir if isinstance(out_dir, list) else [out_dir]
+
+    def base_of(name: str) -> Path:
+        return next((b / name for b in bases if (b / name).exists()), bases[0] / name)
     dirs = {r: r for r in READERS}
     dirs.update(reader_dirs or {})
 
@@ -70,7 +92,7 @@ def ingest(con, out_dir: Path, vols: dict[str, Volume], samples: Path,
     rows: dict[str, RowInfo] = {}
     for vol in vols.values():
         for koma, side in vol.pages():
-            sources = {r: out_dir / folder(r, vol.vid) / f"{vol.vid}_{koma:04d}_{side}.csv"
+            sources = {r: base_of(folder(r, vol.vid)) / f"{vol.vid}_{koma:04d}_{side}.csv"
                        for r in READERS}
             gt = gt_path(samples, vol, koma, side)
             if gt:
@@ -146,10 +168,13 @@ def _single_reader_acc(con, reader: str, gt: dict) -> dict[str, tuple[int, int]]
 
 
 def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path,
-            seed: int = 0, reader_dirs: dict[str, str] | None = None) -> str:
+            seed: int = 0, reader_dirs: dict[str, str] | None = None,
+            reads: list[Path] | None = None, data_dir: Path | None = None) -> str:
+    """reads: 読み手の出力を探す親（既定 out_dir）。data_dir: 完成する馬データの置き場所
+    （既定 out_dir）。中間物・報告は out_dir に書く。"""
     con = dbm.connect(db_path)
     dbm.reset_derived(con)
-    rows = ingest(con, out_dir, vols, samples, reader_dirs)
+    rows = ingest(con, reads or out_dir, vols, samples, reader_dirs)
     readers = {rd for r in rows for f in r.reads.values() for rd in f}
     if not rows:
         return "読み取り結果がありません（tools/pilot.py read-b / read-a を先に）。"
@@ -180,7 +205,7 @@ def run_all(db_path: Path, out_dir: Path, vols: dict[str, Volume], samples: Path
     evaluate.export_translation(rows, lk.horse_of, truth, PILOT_GT_FIELDS,
                                 vols, samples, out_dir / "translation.csv")
     evaluate.export_data(rows, lk.horse_of, truth, PILOT_GT_FIELDS, vols, samples,
-                         out_dir / "data.csv", {"reader_dirs": reader_dirs or {}})
+                         out_dir / "data.csv", {"reader_dirs": reader_dirs or {}}, data_dir)
     return report
 
 

@@ -29,7 +29,8 @@
   クラウド環境にAPIキーは無い）と読み手B＝NDLOCR-Lite（手元で動かし追加学習済み）— を
   突き合わせ、巻をまたいで同じ馬を紐付け（`src/entity/`）、一致・台帳で値を決め、残りを人が見る。
   既知の馬は登録し直さず、更新（馬名・性・登録区分・△）と登録値の見直し候補だけ人が見る
-  （`src/entity/carry.py`、出力 `output/pilot/data.csv`。設計書「全巻のデータ化の形」）。
+  （`src/entity/carry.py`。完成する馬データは `data/pilot/horse_*.csv`、セルごとの判定は `output/pilot/data.csv`。
+  設計書「全巻のデータ化の形」）。
   巻の設定は `config/volumes.yaml`（6秋・7春・7秋・8秋・12春）。段階5（新しい巻での検証）の途中。
   正解データは review_server の「3巻実証の正解データ作り」（`tools/pilot_gt.py`、保存先 `samples/pilot/`）。
   人が見るセルの本番の確認は review_server の「3巻実証の確認」（スマホでセルごとにスワイプ、
@@ -104,7 +105,8 @@ python -m tools.review_server                      # レビューサーバ（URL
 3巻実証の読み取り（fetch / layout / read-b / read-a）は `docs/pilot_run.md`。
 単巻パイプライン: `python -m tools.batch ocr --count 5 | --redo-stale`・`batch status`（§6）。
 
-- `output/` は gitignore。3巻実証の出力（`output/pilot/A`・`B_*`）は `git add -f` で上げる。
+- 置き場所: 読み手の読み `reads/pilot/<A・B_*>/` と完成する馬データ `data/pilot/` は git に入れる。`output/` は
+  作り直せる中間物・報告で gitignore（前の置き場所 `output/pilot/<読み手>` も読むときは探す。`pipeline.reader_dir`）。
 - review_server はコード変更なら再起動が要る（`validation.yaml` の一部はリロードで反映、
   比べる字の一覧 `fold_variants` は起動時に読む）。
 

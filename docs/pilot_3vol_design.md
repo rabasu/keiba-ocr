@@ -1316,6 +1316,15 @@ evaluate._agreed）。名前は全部同じであること、直す側が1つに
 5巻で 352頭・741行・表記の記録36（未確認19・人が確認6・後の巻で訂正11。訂正の例: イナズマ 大瀧→大龍、
 イ、ワイキキー 第四綾波→第四綾浪、6秋 第二白龍→第二白藤）。
 
+#### 置き場所: 読みと完成データを git に入る場所へ（2026-12-12、ユーザー要望）
+完成する馬データと読み手の読みが gitignore の `output/` の下にあった（読みは `git add -f` で上げていた）のを改めた。
+- 読み手の読み → `reads/pilot/<フォルダ>/`（A・A_fubo_*・A_name・B_ft6s・B_ft8u・B_ft9・B_ft10。本番の指定で使う
+  B_ft8u はそれまで git に無かった）。`read-a`・`read-b` も新しくはここへ書く。
+- 完成する馬データ（horse_master・horse_appearances・horse_variants）→ `data/pilot/`。
+- `output/pilot/` は作り直せる中間物と報告（pilot.sqlite・report.md・data.csv・variants.csv・review_queue.json など）。
+- git に入れていない実験の読み（B_ft2 など）は `output/pilot/` に残し、`reads/pilot/` に同じ名前が無ければそこも
+  読む（`src/entity/pipeline.reader_dir`）。移しても判定・報告は同じ（report.md の差分なし）。
+
 #### 本番の確認画面: セルごとにスワイプ（2026-12-12、ユーザー要望）
 「スマホで作業する前提で、セルごとにスワイプで消化していく形」（ユーザー）。既存の確認画面（ページ単位の
 make_review_html）の形は使わない。人が見るセルだけを1枚のカードにして順に出す。

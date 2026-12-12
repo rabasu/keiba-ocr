@@ -84,7 +84,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         con = dbm.connect(Path(td) / "k.sqlite")
         dbm.reset_derived(con)
-        rows = pl.ingest(con, REPO / "output" / "pilot", vols, REPO / "samples",
+        rows = pl.ingest(con, [REPO / "reads" / "pilot", REPO / "output" / "pilot"], vols, REPO / "samples",
                          {"A": args.a, "B": args.b})
         lk = link_rows(rows)
         truth = pl._truth(con, lk.horse_of, vols)

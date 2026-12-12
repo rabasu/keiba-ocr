@@ -554,3 +554,12 @@ def test_left_overflow_extends_own_last_line():
     # 窓の端の塊が左隣の字と隙間なくつながっていて遠くまで続く: 広げない
     cell = _bar_cell([(80, 150, 15, 105), (5, 75, 15, 105)])
     assert left_overflow_x(cell, edge, pitch) == edge
+
+
+def test_reader_dir_prefers_reads_and_falls_back_to_output(tmp_path):
+    from src.entity.pipeline import reader_dir
+    assert reader_dir(tmp_path, "B_x") == tmp_path / "reads" / "pilot" / "B_x"   # 新しく書く先
+    (tmp_path / "output" / "pilot" / "B_x").mkdir(parents=True)
+    assert reader_dir(tmp_path, "B_x") == tmp_path / "output" / "pilot" / "B_x"  # 前の置き場所
+    (tmp_path / "reads" / "pilot" / "B_x").mkdir(parents=True)
+    assert reader_dir(tmp_path, "B_x") == tmp_path / "reads" / "pilot" / "B_x"

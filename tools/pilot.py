@@ -3,9 +3,9 @@ pilot.py — 3巻実証（docs/pilot_3vol_design.md）の実行CLI。
 
   python -m tools.pilot fetch                 # 画像を samples/ に取得（既存はスキップ）
   python -m tools.pilot layout [--write]      # 巻の型（セル高さの並び）を測る → volumes.yaml
-  python -m tools.pilot read-b [--vol s07s]   # 読み手B（NDLOCR-Lite）で読む → output/pilot/B/
+  python -m tools.pilot read-b [--vol s07s]   # 読み手B（NDLOCR-Lite）で読む → reads/pilot/B/
   python -m tools.pilot read-b --repost       # 読み直さず後処理だけ掛け直す
-  python -m tools.pilot read-a [--vol s07s]   # 読み手A（Claude）で読む → output/pilot/A/（要 APIキー）
+  python -m tools.pilot read-a [--vol s07s]   # 読み手A（Claude）で読む → reads/pilot/A/（要 APIキー）
   python -m tools.pilot read-a --vol s07s --page 122_right --force   # 1ページだけ読み直す
   （read-a は2段: 全欄を opus で読み、母ノ父母だけ fable で読み直して置き換える）
   python -m tools.pilot read-a --fubo-only    # 既存の A の母ノ父母だけ今の手順で読み直す
@@ -33,11 +33,19 @@ sys.path.insert(0, str(REPO))
 from src.volumes import ALL_FIELDS, Volume, load_volumes  # noqa: E402
 
 SAMPLES = REPO / "samples"
-OUT = REPO / "output" / "pilot"
+OUT = REPO / "output" / "pilot"          # 作り直せる中間物・報告（gitignore）
+READS = REPO / "reads" / "pilot"         # 読み手の読み（git に入れる）
+DATA = REPO / "data" / "pilot"           # 完成する馬データ（git に入れる）
+
+
+def reader_path(reader: str) -> Path:
+    """読み手の出力フォルダ（reads/pilot。無ければ前の置き場所 output/pilot も見る）。"""
+    from src.entity.pipeline import reader_dir
+    return reader_dir(REPO, reader)
 
 
 def page_csv(reader: str, vol: Volume, koma: int, side: str) -> Path:
-    return OUT / reader / f"{vol.vid}_{koma:04d}_{side}.csv"
+    return reader_path(reader) / f"{vol.vid}_{koma:04d}_{side}.csv"
 
 
 def write_rows(path: Path, rows: list[dict]) -> None:
@@ -278,8 +286,8 @@ def cmd_read_a(args) -> None:
             write_rows(page_csv(reader, vol, k, s), rows)
     print(f"[{reader}] 合計 推定 ${total:.2f}")
     if args.tag:
-        (OUT / reader).mkdir(parents=True, exist_ok=True)
-        (OUT / reader / "_condition.txt").write_text(
+        reader_path(reader).mkdir(parents=True, exist_ok=True)
+        (reader_path(reader) / "_condition.txt").write_text(
             f"model={args.model} effort={args.effort} upscale={args.upscale or 'default'} "
             f"fields={','.join(sorted(only)) if only else 'all'} cost_usd={total:.4f}\n",
             encoding="utf-8")
@@ -346,7 +354,7 @@ def cmd_fubo_exp(args) -> None:
     if failed:
         sys.exit(f"[fubo-exp] 失敗した条件: {', '.join(failed)}（ログを見てください）")
     others = [n for n in names if n != "fubo_base"]
-    if "fubo_base" in names and others and (OUT / "A_fubo_base").exists():
+    if "fubo_base" in names and others and reader_path("A_fubo_base").exists():
         args.tags, args.fields, args.base = ",".join(others), "haha_no_fubo", "A_fubo_base"
         cmd_eval_a(args)
 
@@ -386,7 +394,7 @@ def cmd_eval_a(args) -> None:
     dirs = [args.base] + [t if t.startswith("A") else f"A_{t}" for t in tags]
     con = dbm.connect(Path(tempfile.mkdtemp()) / "eval.sqlite")
     dbm.reset_derived(con)
-    rows = ep.ingest(con, OUT, vols, SAMPLES, {"A": args.base})
+    rows = ep.ingest(con, [READS, OUT], vols, SAMPLES, {"A": args.base})
     truth = ep._truth(con, link_rows(rows).horse_of, vols).score
 
     def read(d):
@@ -425,7 +433,7 @@ def cmd_eval_a(args) -> None:
         n = win + lose
         pval = (min(1.0, 2 * sum(math.comb(n, i) for i in range(0, min(win, lose) + 1)) / 2 ** n)
                 if n else 1.0)
-        cond = OUT / d / "_condition.txt"
+        cond = reader_path(d) / "_condition.txt"
         note = cond.read_text(encoding="utf-8").strip() if cond.exists() else ""
         print(f"| {d} | " + " | ".join(cells) + f" | {tot:.1%} | "
               + ("—" if d == dirs[0] else f"{win}/{lose}") + " | "
@@ -438,7 +446,7 @@ def cmd_run(args) -> None:
     db = OUT / "pilot.sqlite"
     dirs = {k: v for k, v in (("A", args.a), ("B", args.b)) if v}
     report = ep.run_all(db, OUT, load_volumes(), REPO / "samples",
-                        reader_dirs=dirs or None)
+                        reader_dirs=dirs or None, reads=[READS, OUT], data_dir=DATA)
     (OUT / "report.md").write_text(report, encoding="utf-8")
     print(report)
 

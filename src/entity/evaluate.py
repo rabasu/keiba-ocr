@@ -480,13 +480,14 @@ def export_translation(rows: list[RowInfo], horse_of: dict[str, str], truth: Tru
 
 def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
                 fields: list[str], vols: dict, samples: Path | None, path: Path,
-                queue_meta: dict | None = None) -> None:
+                queue_meta: dict | None = None, data_dir: Path | None = None) -> None:
     """データの層の出力（設計書「全巻のデータ化の形」）。巻を季の順に処理し、既知の馬は登録値、
     初見の馬は今の段階判定の値。人が見るセルは、評価では正解データを人の値として登録に回す
     （出力の「値」は人が見る前の値）。血統の読みと登録値が名前の単位で違う組は同じフォルダの
     variants.csv に書く（固定置換の候補。python -m tools.promote_fixed --variants）。
     完成する馬データは horse_master.csv（馬1頭1行）・horse_appearances.csv（出現の履歴）・
-    horse_variants.csv（表記の記録）。"""
+    horse_variants.csv（表記の記録）で、data_dir（既定は path と同じフォルダ。tools.pilot run では
+    git に入れる data/pilot/）に書く。"""
     import csv
     from src.entity import carry
     vids = list(vols)
@@ -512,7 +513,9 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
                        ("horse_variants.csv", notes)):
         if not recs:
             continue
-        with open(path.with_name(name), "w", encoding="utf-8", newline="") as f:
+        ddir = data_dir or path.parent
+        ddir.mkdir(parents=True, exist_ok=True)
+        with open(ddir / name, "w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(recs[0]))
             w.writeheader()
             w.writerows(recs)
