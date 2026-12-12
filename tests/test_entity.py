@@ -563,3 +563,21 @@ def test_reader_dir_prefers_reads_and_falls_back_to_output(tmp_path):
     assert reader_dir(tmp_path, "B_x") == tmp_path / "output" / "pilot" / "B_x"  # 前の置き場所
     (tmp_path / "reads" / "pilot" / "B_x").mkdir(parents=True)
     assert reader_dir(tmp_path, "B_x") == tmp_path / "reads" / "pilot" / "B_x"
+
+
+def test_candidate_pairs_match_brute_force():
+    import random
+    from src.entity.link import RowInfo, candidate_pairs, levenshtein
+    random.seed(1)
+    kana = "アイウエオカキクケコサシスセソ"
+    rows = []
+    for i in range(120):
+        n = "".join(random.choice(kana) for _ in range(random.randint(2, 6)))
+        r = RowInfo(f"v{i % 3}:1:right:{i}", f"v{i % 3}", 6, i % 3)
+        r.reads = {"uma_mei": {"A": n}}
+        rows.append(r)
+    got = candidate_pairs(rows)
+    want = {(a, b) for a in range(len(rows)) for b in range(a + 1, len(rows))
+            if rows[a].vid != rows[b].vid
+            and levenshtein(rows[a].reads["uma_mei"]["A"], rows[b].reads["uma_mei"]["A"]) <= 2}
+    assert want <= got

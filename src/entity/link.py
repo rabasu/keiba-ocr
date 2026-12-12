@@ -117,19 +117,54 @@ class LinkResult:
     pairs: list[tuple[str, str, float, int, bool, dict]]
 
 
+MAX_NAME_DIST = 2    # score_pair が名前の距離2を超える組を捨てる
+
+
+def _deletions(s: str, k: int = MAX_NAME_DIST) -> set[str]:
+    """s から k 字以内を消した文字列の集合（symmetric delete）。"""
+    out, frontier = {s}, {s}
+    for _ in range(k):
+        frontier = {x[:i] + x[i + 1:] for x in frontier for i in range(len(x))}
+        out |= frontier
+    return out
+
+
+def candidate_pairs(rows: list[RowInfo]) -> set[tuple[int, int]]:
+    """名前の編集距離が2以内になりうる、別の巻の行の組（rows の添字、小さい方が先）。
+
+    全組を比べると巻×行の2乗になり全巻では回らない。距離 k 以内の2語は、それぞれから k 字以内を
+    消すと同じ文字列になる（置換は両側で1字ずつ、挿入・削除は片側で1字）ので、消した文字列の
+    索引で引けば取りこぼさない。"""
+    index: dict[str, list[int]] = {}
+    for i, r in enumerate(rows):
+        for key in {d for n in r.names() for d in _deletions(n)}:
+            index.setdefault(key, []).append(i)
+    out = set()
+    for ids in index.values():
+        for a, b in combinations(ids, 2):
+            if rows[a].vid != rows[b].vid:
+                out.add((a, b) if a < b else (b, a))
+    return out
+
+
 def link_rows(rows: list[RowInfo]) -> LinkResult:
     by_vol: dict[str, list[RowInfo]] = {}
     for r in rows:
         by_vol.setdefault(r.vid, []).append(r)
+    # 比べる順（並べ替えの同点の扱い）を全組比較のときと同じにする: 巻の名前順、巻の中の行順
+    vrank = {v: i for i, v in enumerate(sorted(by_vol))}
+    pos = {r.row_id: i for v in by_vol for i, r in enumerate(by_vol[v])}
 
     cands = []
-    for va, vb in combinations(sorted(by_vol), 2):
-        for r1 in by_vol[va]:
-            for r2 in by_vol[vb]:
-                s = score_pair(r1, r2)
-                if s is not None:
-                    cands.append((s[0], s[1], s[2], r1, r2, s[3]))
-    cands.sort(key=lambda c: (-c[0], c[2]))
+    for a, b in candidate_pairs(rows):
+        r1, r2 = rows[a], rows[b]
+        if vrank[r1.vid] > vrank[r2.vid]:
+            r1, r2 = r2, r1
+        s = score_pair(r1, r2)
+        if s is not None:
+            cands.append((s[0], s[1], s[2], r1, r2, s[3]))
+    cands.sort(key=lambda c: (-c[0], c[2], vrank[c[3].vid], vrank[c[4].vid],
+                              pos[c[3].row_id], pos[c[4].row_id]))
 
     # union-find（1頭に同じ巻の行は1つまで）
     parent = {r.row_id: r.row_id for r in rows}
