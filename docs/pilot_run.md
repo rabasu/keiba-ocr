@@ -66,6 +66,18 @@ python -m tools.pilot run            # → output/pilot/report.md ほか
 読み手Aの出力が無ければ読み手Bだけで集計する（その場合「単独」は出ない＝同じ行を
 2人が読んでいないため）。
 
+## 4. 人が見るセルを確認する（スマホ）
+
+```bash
+python -m tools.review_server       # 表示されたURLの「3巻実証の確認（スマホでセルごとにスワイプ）」
+```
+
+`tools.pilot run` が書いた `output/pilot/review_queue.json` のセルを1枚ずつ出す。右スワイプ＝採用、
+左＝保留、上＝直す（打ち直す）。判断は `samples/pilot/review/decisions.csv` に保存し、次の
+`tools.pilot run` で人の値として判定に戻る。巻を終えたら画面の「作り直す」で一覧を作り直してから次の巻へ
+（後の巻の既知の馬のセルは前の巻の判断で変わる）。画像は `samples/` の見開き画像から切り出すので、
+画像の無い巻はセルの画像が出ない。
+
 ## 別の所蔵（個人送信資料）を読む（2026-12-11、12春の PID 1904998）
 
 同じ版の別の本は `config/volumes.yaml` に `copy_of`（元の巻）・`copy_koma`（コマの対応）つきで書く

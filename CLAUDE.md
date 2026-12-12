@@ -32,6 +32,8 @@
   （`src/entity/carry.py`、出力 `output/pilot/data.csv`。設計書「全巻のデータ化の形」）。
   巻の設定は `config/volumes.yaml`（6秋・7春・7秋・8秋・12春）。段階5（新しい巻での検証）の途中。
   正解データは review_server の「3巻実証の正解データ作り」（`tools/pilot_gt.py`、保存先 `samples/pilot/`）。
+  人が見るセルの本番の確認は review_server の「3巻実証の確認」（スマホでセルごとにスワイプ、
+  `tools/pilot_review.py`・`src/entity/review.py`、判断は `samples/pilot/review/decisions.csv`）。
 - **単巻パイプライン（旧系統・廃止前提）**: 昭和6秋をセル単位でOCR→検証→スマホでレビュー（ウェーブ運用、
   `tools/batch.py`・`tools/review_server.py`、正解データ `samples/pageXX_side_manual.csv`）。手順は §6。
 - 国会図書館サイトのOCRテキスト（lab.ndl.go.jp、§3.16）を使うのは単巻パイプラインのレビュー画面だけ。

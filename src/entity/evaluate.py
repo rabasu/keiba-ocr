@@ -479,7 +479,8 @@ def export_translation(rows: list[RowInfo], horse_of: dict[str, str], truth: Tru
 
 
 def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
-                fields: list[str], vols: dict, samples: Path | None, path: Path) -> None:
+                fields: list[str], vols: dict, samples: Path | None, path: Path,
+                queue_meta: dict | None = None) -> None:
     """データの層の出力（設計書「全巻のデータ化の形」）。巻を季の順に処理し、既知の馬は登録値、
     初見の馬は今の段階判定の値。人が見るセルは、評価では正解データを人の値として登録に回す
     （出力の「値」は人が見る前の値）。血統の読みと登録値が名前の単位で違う組は同じフォルダの
@@ -500,6 +501,9 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
     cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, data_truth(truth),
                                registry)
     rows_by = {r.row_id: r for r in rows}
+    if samples is not None:
+        _export_review_queue(rows, horse_of, fields, vols, samples, base, order, rows_by,
+                             path.with_name("review_queue.json"), queue_meta or {})
     master, appear, notes = carry.horse_records(registry, horse_of, cells)
     name_of = {m["horse_id"]: m["uma_mei"] for m in master}
     for d in notes:
@@ -528,3 +532,17 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
             w.writerow([cc.row_id, cc.field, horse_of[cc.row_id], int(cc.known), cc.stage,
                         int(bool(cc.looked)), cc.value, cc.reg, cc.note,
                         raws.get("A", ""), raws.get("B", "")])
+
+
+def _export_review_queue(rows, horse_of, fields, vols, samples: Path, base: dict, order: list,
+                         rows_by: dict, path: Path, meta: dict) -> None:
+    """本番の確認作業の一覧（src/entity/review.py）。人の値は正解データではなく、確認画面で人が
+    入れた判断（samples/pilot/review/decisions.csv）を使う。"""
+    import json
+    from src.entity import carry, review
+    dec = review.load_decisions(samples.parent / review.DECISIONS_REL)
+    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK,
+                               review.human_values(dec))
+    items = review.build_queue(cells, base, rows_by, vols, order, fields, dec)
+    path.write_text(json.dumps({"meta": meta, "items": items}, ensure_ascii=False),
+                    encoding="utf-8")

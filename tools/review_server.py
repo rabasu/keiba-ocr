@@ -104,6 +104,20 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
         if not PID_RE.fullmatch(m3.group(2)):
             return None
         return ("pgt_" + m3.group(1), m3.group(2))
+    # 3巻実証の本番の確認画面（スマホでセルを1枚ずつ。tools/pilot_review.py）。
+    # 保存先は samples/pilot/review/decisions.csv。
+    if rest == "/pr":
+        return ("pr", None)
+    if rest in ("/pr/queue", "/pr/save", "/pr/undo", "/pr/rebuild"):
+        return ("pr_" + rest[4:], None)
+    m4 = re.match(r"^/pr/img/([^/]+)/([a-z_]+)$", rest)
+    if m4 is not None:
+        from urllib.parse import unquote
+        from tools.pilot_review import ROW_ID_RE
+        rid = unquote(m4.group(1))
+        if not ROW_ID_RE.fullmatch(rid):
+            return None
+        return ("pr_img", f"{rid}|{m4.group(2)}")
     if rest == "/nameaudit":
         return ("nameaudit", None)
     if rest == "/nameaudit/save":
@@ -370,6 +384,10 @@ def render_index(entries: list[dict], token: str) -> str:
                  "<span>馬名の類似監査（コーパス掃除）</span>"
                  '<span class="meta">似た血統名の入力ミスを採用/却下</span>'
                  "</a></li>"
+                 f'<li><a href="/t/{token}/pr">'
+                 "<span>3巻実証の確認（スマホでセルごとにスワイプ）</span>"
+                 '<span class="meta">人が見るセルだけ・判断は samples/pilot/review/</span>'
+                 "</a></li>"
                  f'<li><a href="/t/{token}/pgt">'
                  "<span>3巻実証の正解データ作り（7春・7秋・8秋・12春）</span>"
                  '<span class="meta">全項目・ページ単位</span>'
@@ -523,6 +541,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
                                  f"{type(e).__name__}: {e}</p>").encode("utf-8"))
                 return
             self._send(200, body.encode("utf-8"))
+        elif action in ("pr", "pr_queue", "pr_img", "pr_rebuild"):
+            self._get_pilot_review(action, page_id)
         elif action == "font":
             # HackGen woff2 を長期キャッシュ付きで配信（静的・不変）。
             fp = self.server.root / "assets" / "fonts" / "HackGen-Regular.woff2"
@@ -556,6 +576,31 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self._get_review(page_id, flagged_only=not show_all)
         else:  # save への GET は無効（POSTのみ）
             self._send(404, _NOT_FOUND)
+
+    def _get_pilot_review(self, action: str, arg: str | None) -> None:
+        from tools import pilot_review as pr
+        try:
+            if action == "pr":
+                self._send(200, pr.render(self.server.token).encode("utf-8"))
+            elif action == "pr_queue":
+                self._send_json(200, pr.queue(self.server.root))
+            elif action == "pr_rebuild":
+                self._send_json(200, pr.rebuild_status())
+            else:
+                rid, field = arg.split("|")
+                ctx = parse_qs(urlparse(self.path).query).get("ctx", [""])[0]
+                if ctx == "pos":
+                    self._send_json(200, pr.cell_pos(rid, field))
+                    return
+                body = pr.cell_jpeg(rid, field, ctx)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                self.wfile.write(body)
+        except Exception as e:  # noqa: BLE001 — 画像欠落等。止めない
+            self._send_json(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
 
     def _get_review(self, page_id: str, flagged_only: bool = True) -> None:
         entries = self.server.manifest_loader()
@@ -607,6 +652,29 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 return
             print(f"[save] 正解データ {result['path']}")
             self._send_json(200, result)
+            return
+        if r is not None and r[0] in ("pr_save", "pr_undo", "pr_rebuild"):
+            from tools import pilot_review as pr
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON がオブジェクトではありません")
+                if r[0] == "pr_save":
+                    result = pr.save(self.server.root, payload)
+                    print(f"[save] 確認 {result['row_id']} {result['field']} "
+                          f"{result['action']} {result['value']}")
+                elif r[0] == "pr_undo":
+                    result = pr.undo(self.server.root, payload)
+                else:
+                    result = pr.start_rebuild(self.server.root)
+            except (ValueError, json.JSONDecodeError) as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+                return
+            self._send_json(200, {"ok": True, **result})
             return
         if r is not None and r[0] == "nameaudit_save":
             from tools import name_audit as na
