@@ -212,9 +212,12 @@ def _known_cell(cc: CarryCell, c, f: str, R: tuple[str, bool], mark: bool,
 
 def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str],
                  base: dict, order: list[str], no_look: tuple[str, ...],
-                 human_value: dict) -> dict[tuple[str, str], CarryCell]:
+                 human_value: dict, registry: dict | None = None
+                 ) -> dict[tuple[str, str], CarryCell]:
     """base: (row_id, 項目) → evaluate.Cell（今の段階判定）。order: 処理する巻の順。
-    human_value: 人が見たセルに人が入れる値（評価では正解データ）。無いセルは採った値。"""
+    human_value: 人が見たセルに人が入れる値（評価では正解データ）。無いセルは採った値。
+    registry: 渡すと、処理し終えた登録（馬の値）・出現の履歴・表記の記録を入れて返す
+    （horse_records の材料）。"""
     by_vol: dict[str, list[RowInfo]] = defaultdict(list)
     for r in rows:
         by_vol[r.vid].append(r)
@@ -222,6 +225,9 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
     reg: dict[str, dict[str, tuple[str, bool]]] = defaultdict(dict)
     mark: dict[str, bool] = {}                                # 馬 → 最後に出た巻の △
     birth: dict[str, tuple[int, bool]] = {}                   # 馬 → (生年, 人が確かめたか)
+    src: dict[str, dict[str, str]] = defaultdict(dict)        # 馬 → 項目 → 登録値を作った行
+    notes: list[dict] = []                                    # 表記の記録
+    rows_val: dict[tuple[str, str], str] = {}                 # (行, 項目) → この巻の値
     out: dict[tuple[str, str], CarryCell] = {}
     for v in order:
         done = []
@@ -251,6 +257,18 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
             human = cc.looked and k in human_value
             val = human_value[k] if human else cc.value
             f = cc.field
+            rows_val[k] = val
+            old = reg[h].get(f)
+            if cc.note:
+                notes.append({"horse": h, "field": f, "row_id": k[0], "value": cc.note,
+                              "kind": "この巻の読み（A=B・未確認）", "by": ""})
+            if cc.known and cc.stage == "見直し候補" and human and old is not None:
+                if _PAREN.sub("", val) != _PAREN.sub("", old[0]):
+                    notes.append({"horse": h, "field": f, "row_id": src[h].get(f, ""),
+                                  "value": old[0], "kind": "後の巻で訂正した値", "by": k[0]})
+                elif cc.read:
+                    notes.append({"horse": h, "field": f, "row_id": k[0], "value": cc.read,
+                                  "kind": "この巻の読み（人が確認・登録値のまま）", "by": ""})
             if f == "uma_mei":
                 mark[h] = val.startswith(MARK)
                 val = drop_name_marks(val)
@@ -260,12 +278,53 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
                 if n is not None and (old_b is None or (human and not old_b[1])):
                     birth[h] = (year - n, human)
                 continue
-            old = reg[h].get(f)
             if old is None or (human and (cc.known or not old[1])):
                 reg[h][f] = (val, human)
+                src[h][f] = k[0]
         for r in by_vol.get(v, []):
             seen[horse_of[r.row_id]].append(r)
+    if registry is not None:
+        registry.update(reg=reg, mark=mark, birth=birth, src=src, notes=notes, rows=rows_val,
+                        order={r.row_id: (order.index(r.vid), r.row_id) for r in rows
+                               if r.vid in order})
     return out
+
+
+HORSE_FIELDS = ("uma_mei", "shurui", "keiro", "sei", "sanchi", "kubun_touroku",
+                "chichi_uma", "haha_uma", "haha_no_fubo")
+APPEAR_FIELDS = ("uma_mei", "sei", "nenrei", "kubun_touroku")   # 巻ごとに変わりうる値
+
+
+def horse_records(registry: dict, horse_of: dict[str, str], cells: dict) -> tuple[list, list, list]:
+    """完成する馬データ: (馬1頭1行, 出現の履歴, 表記の記録)。馬の値は処理し終えた登録
+    （人が見たセルは人の値）。出現の履歴は巻ごとに変わりうる値（馬名の△・括弧書き、性、年齢、
+    登録区分）をその巻の値で持つ。表記の記録は、A=B で登録値と違って読めた値（未確認）・人が
+    確かめて登録値のままにした読み・後の巻で訂正した前の値（＝その巻の行の値）。"""
+    rows_of: dict[str, list[str]] = defaultdict(list)
+    for rid, h in horse_of.items():
+        if rid in registry["order"]:
+            rows_of[h].append(rid)
+    for h in rows_of:
+        rows_of[h].sort(key=lambda r: registry["order"][r])
+    master, appear = [], []
+    for h, rids in sorted(rows_of.items(), key=lambda x: registry["order"][x[1][0]]):
+        R = registry["reg"].get(h, {})
+        rec = {"horse_id": h}
+        for f in HORSE_FIELDS:
+            rec[f] = R.get(f, ("", False))[0]
+        b = registry["birth"].get(h)
+        rec["birth_year"] = 1925 + b[0] if b else ""      # 西暦（巻の年は昭和）
+        rec["first_row"], rec["last_row"], rec["n_rows"] = rids[0], rids[-1], len(rids)
+        rec["confirmed"] = "・".join(f for f in HORSE_FIELDS if R.get(f, ("", False))[1])
+        master.append(rec)
+        for rid in rids:
+            a = {"horse_id": h, "row_id": rid,
+                 "known": int(bool(cells.get((rid, "uma_mei")) and cells[(rid, "uma_mei")].known))}
+            for f in APPEAR_FIELDS:
+                a[f] = registry["rows"].get((rid, f), "")
+            a["looked"] = "・".join(f for (r2, f), cc in cells.items() if r2 == rid and cc.looked)
+            appear.append(a)
+    return master, appear, registry["notes"]
 
 
 def variant_pairs(cells: dict) -> list[dict]:

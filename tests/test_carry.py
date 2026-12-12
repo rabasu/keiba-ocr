@@ -356,3 +356,23 @@ def test_promote_variants_candidates():
     assert len(c) == 1                               # [不明] は外す
     assert (c[0]["read"], c[0]["registered"], c[0]["n_read"], c[0]["n_reg"]) == \
         ("綾浪", "綾波", 8, 2)                       # 「第◯」は両方から外して名前で数える
+
+
+def test_horse_records_keep_corrected_value_as_variant():
+    """後の巻で訂正した登録値は、馬の値を直し、前の巻の値は表記の記録に残す（エラッタを書かずに済む）。"""
+    r1 = _row("v1:1", "v1", 7, 1, **dict(BASE, haha_uma="内アア、大瀧"))
+    r2 = _row("v2:1", "v2", 7, 2, **dict(BASE, haha_uma="内アア、大龍"))
+    vals = {("v1:1", "haha_uma"): ("内アア、大瀧",) * 2, ("v2:1", "haha_uma"): ("内アア、大龍",) * 2,
+            ("v1:1", "uma_mei"): ("イワイ",) * 2, ("v2:1", "uma_mei"): ("イワイ",) * 2,
+            ("v1:1", "nenrei"): ("四",) * 2, ("v2:1", "nenrei"): ("四",) * 2}
+    horse = {"v1:1": "h", "v2:1": "h"}
+    base = _cells([r1, r2], ["uma_mei", "nenrei", "haha_uma"], vals)
+    reg: dict = {}
+    cells = carry.carry_stages([r1, r2], horse, ["uma_mei", "nenrei", "haha_uma"], base,
+                               ["v1", "v2"], NO_LOOK, {("v2:1", "haha_uma"): "内アア、大龍"}, reg)
+    master, appear, notes = carry.horse_records(reg, horse, cells)
+    assert len(master) == 1 and master[0]["haha_uma"] == "内アア、大龍"
+    assert master[0]["birth_year"] == 1925 + 3 and master[0]["n_rows"] == 2
+    assert [a["row_id"] for a in appear] == ["v1:1", "v2:1"]
+    assert notes == [{"horse": "h", "field": "haha_uma", "row_id": "v1:1", "value": "内アア、大瀧",
+                      "kind": "後の巻で訂正した値", "by": "v2:1"}]

@@ -483,7 +483,9 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
     """データの層の出力（設計書「全巻のデータ化の形」）。巻を季の順に処理し、既知の馬は登録値、
     初見の馬は今の段階判定の値。人が見るセルは、評価では正解データを人の値として登録に回す
     （出力の「値」は人が見る前の値）。血統の読みと登録値が名前の単位で違う組は同じフォルダの
-    variants.csv に書く（固定置換の候補。python -m tools.promote_fixed --variants）。"""
+    variants.csv に書く（固定置換の候補。python -m tools.promote_fixed --variants）。
+    完成する馬データは horse_master.csv（馬1頭1行）・horse_appearances.csv（出現の履歴）・
+    horse_variants.csv（表記の記録）。"""
     import csv
     from src.entity import carry
     vids = list(vols)
@@ -494,8 +496,22 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
         base.update({k: c for k, c in row_stages(rows, horse_of, fields, led).items()
                      if c.vid == v})
     order = sorted(vids, key=lambda v: vols[v].season_order)
-    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, data_truth(truth))
+    registry: dict = {}
+    cells = carry.carry_stages(rows, horse_of, fields, base, order, NO_LOOK, data_truth(truth),
+                               registry)
     rows_by = {r.row_id: r for r in rows}
+    master, appear, notes = carry.horse_records(registry, horse_of, cells)
+    name_of = {m["horse_id"]: m["uma_mei"] for m in master}
+    for d in notes:
+        d["uma_mei"] = name_of.get(d["horse"], "")
+    for name, recs in (("horse_master.csv", master), ("horse_appearances.csv", appear),
+                       ("horse_variants.csv", notes)):
+        if not recs:
+            continue
+        with open(path.with_name(name), "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(recs[0]))
+            w.writeheader()
+            w.writerows(recs)
     vpath = path.with_name("variants.csv")
     with open(vpath, "w", encoding="utf-8", newline="") as f:
         cols = ["read", "registered", "field", "stage", "row_id", "vid", "horse", "reg_human"]
