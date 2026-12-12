@@ -56,9 +56,9 @@ python -m tools.pilot layout --vol s02s --write                     # 型（row_
 ## 4. 読み手B（無料・CPU）
 
 ```bash
-python -m tools.pilot read-b --vol s02s --rec30 output/b_train/parseq-keiba-30-v10.onnx --squeeze --tag ft10
+python -m tools.pilot read-b --vol s02s --rec30 models/parseq-keiba-30-v10.onnx --squeeze --tag ft10
 ```
-- 最新の採用モデルで読む（いまは v10）。読んだフォルダを `volumes.yaml` の巻に `readers: {B: B_ft10}` と書く
+- 最新の採用モデル（`models/`、いまは v10）で読む。読んだフォルダを `volumes.yaml` の巻に `readers: {B: B_ft10}` と書く
   （`run` はこれを使う）。
 - 「セルのずれの疑い」が出たページは、型・見出し帯を見直す（読み手Aを読む前に）。
 
@@ -101,13 +101,13 @@ commit・push する（画像は入らない）。
 ```bash
 python -m tools.reader_b_train make-data --out output/b_train/data11 --append --vols s02s,s02a   # data10 を複写してから
 python -m tools.reader_b_train train ...  &&  python -m tools.reader_b_train export ...
-python -m tools.reader_b_train gate --old output/b_train/parseq-keiba-30-v10.onnx \
+python -m tools.reader_b_train gate --old models/parseq-keiba-30-v10.onnx \
     --new output/b_train/parseq-keiba-30-v11.onnx --squeeze
 ```
 - 検査ページ（`config/b_holdout.yaml`）は教材に入らない（make-data が外す）。
 - `gate` は合計で新しいモデルだけ正しいセルが古いモデルだけ正しいセル以上なら「採用してよい」。負け越した
   項目は、新しいモデルだけ誤ったセルを並べるので中身を見る。
-- 採用したモデルは、その後に処理する巻から使う。**処理済みの巻は読み直さない**（登録値はそのまま）。
+- 採用したモデルは `models/` に置いて git に入れ（`models/README.md` の表に1行）、その後に処理する巻から使う。**処理済みの巻は読み直さない**（登録値はそのまま）。
 - 教材の切り抜きは画像なので `output/b_train/` に置き、git に入れない。学習はPC（CPU で1エポック約3分）。
 
 ## まだ決めていない・できていないこと

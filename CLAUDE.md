@@ -110,7 +110,8 @@ python -m tools.review_server                      # レビューサーバ（URL
 （new-vol / import-pdf / page-setup）と読み手Bの新旧比較（`reader_b_train gate`）は `docs/production_run.md`。
 単巻パイプライン: `python -m tools.batch ocr --count 5 | --redo-stale`・`batch status`（§6）。
 
-- 置き場所: 読み手の読み `reads/pilot/<A・B_*>/` と完成する馬データ `data/` は git に入れる。`output/` は
+- 置き場所: 読み手の読み `reads/pilot/<A・B_*>/`、完成する馬データ `data/`、読み手Bの採用モデル `models/`
+  （本番で使うと決めた版だけ。2026-12-12 ユーザー了承）は git に入れる。`output/` は
   作り直せる中間物・報告で gitignore（前の置き場所 `output/pilot/<読み手>` も読むときは探す。`pipeline.reader_dir`）。
 - review_server はコード変更なら再起動が要る（`validation.yaml` の一部はリロードで反映、
   比べる字の一覧 `fold_variants` は起動時に読む）。
