@@ -7,6 +7,7 @@ reader_b_train.py
   python -m tools.reader_b_train train --ckpt ...     # 国会図書館の学習済みモデルから微調整（GPU）
   python -m tools.reader_b_train export --ckpt ...    # 読み手Bで使える ONNX に変換
   python -m tools.reader_b_train check-export --ckpt ...  # 変換手順の検証（下記）
+  python -m tools.reader_b_train gate --old v10.onnx --new v11.onnx --squeeze  # 検査ページで新旧を比べる
 
 教材:
 - 正解データ samples/pageXX_side_manual.csv（昭和6秋）の各セルを、読み手Bと同じ切り出し
@@ -34,6 +35,20 @@ REPO = Path(__file__).resolve().parent.parent
 SAMPLES = REPO / "samples"
 OUT = REPO / "output" / "b_train"
 EVAL_PAGES = range(2, 12)          # 3巻実証の評価に使う6秋イ節（教材に入れない）
+HOLDOUT_YAML = REPO / "config" / "b_holdout.yaml"   # 検査ページ（教材に入れない。gate で使う）
+
+
+def holdout_pages(path: Path = HOLDOUT_YAML) -> set[tuple[str, int]]:
+    """検査ページ {(巻ID, コマ)}。"""
+    import yaml
+    if not path.exists():
+        return set()
+    out = set()
+    for item in (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("pages") or []:
+        vid, _, rng = str(item).partition(":")
+        a, _, b = rng.partition("-")
+        out.update((vid.strip(), k) for k in range(int(a), int(b or a) + 1))
+    return out
 VAL_FRAC = 0.05                    # 教材の一部を学習中の確認用に取り分ける（セル単位で無作為）
 NAME_MATCH_MIN = 0.5               # 列の対応: 読んだ馬名と正解の馬名の一致度の下限
 SKIP_MARKS = ("[不明]", "?", "？")
@@ -122,6 +137,7 @@ def cmd_make_data(args) -> None:
         vid, _, rng_ = part.partition("=")
         a, _, b = rng_.partition("-")
         koma_only.setdefault(vid, set()).update(range(int(a), int(b or a) + 1))
+    holdout = holdout_pages()
     for vid in args.vols.split(","):
         vol = vols[vid]
         if vol.ground_truth:               # 昭和6秋: 単巻パイプラインの正解データ（全項目）
@@ -135,6 +151,10 @@ def cmd_make_data(args) -> None:
             gt_vol = vols[vol.copy_of] if vol.copy_of else vol
             for koma, side in vol.pages():
                 if vid in koma_only and koma not in koma_only[vid]:
+                    continue
+                if (vid, koma) in holdout:     # 検査ページは教材に入れない（config/b_holdout.yaml）
+                    if side == "right":
+                        print(f"[make-data] {vid} コマ{koma} は検査ページなので教材に入れない")
                     continue
                 ok = vol.orig_koma(koma)
                 path = gt_path(SAMPLES, gt_vol, ok, side)
@@ -479,6 +499,113 @@ def cmd_check_export(args) -> None:
         sys.exit(1)
 
 
+GATE_FIELDS = ("uma_mei", "shurui", "keiro", "sei", "nenrei", "sanchi", "kubun_touroku",
+               "chichi_uma", "haha_uma", "haha_no_fubo")
+
+
+def gate_compare(gt: dict, old: dict, new: dict) -> dict:
+    """{(ページ, 列, 項目): 値} の正解・旧・新から、項目ごとの (セル数, 旧の正解, 新の正解, 新だけ正しい,
+    旧だけ正しい) と合計。"""
+    from collections import Counter
+    per: dict = {}
+    for k, g in gt.items():
+        if k not in old or k not in new:
+            continue
+        c = per.setdefault(k[2], Counter())
+        o, n = old[k] == g, new[k] == g
+        c["n"] += 1
+        c["old"] += o
+        c["new"] += n
+        c["win"] += n and not o
+        c["lose"] += o and not n
+    tot = Counter()
+    for c in per.values():
+        tot.update(c)
+    return {"fields": per, "total": tot}
+
+
+def gate_verdict(res: dict, field_margin: int = 3) -> tuple[bool, list[str]]:
+    """採否: 合計で新だけ正しいセルが旧だけ正しいセル以上なら採用。負け越しが field_margin 以上の
+    項目は別に返す（数十セルでの数セルは学習の揺らぎでも出るので止めないが、中身を見て確かめる。
+    v9→v10 は合計 25勝8敗で母馬だけ 0勝3敗だった）。"""
+    t = res["total"]
+    warn = [f for f, c in res["fields"].items() if c["lose"] - c["win"] >= field_margin]
+    return t["win"] >= t["lose"], warn
+
+
+def cmd_gate(args) -> None:
+    """新旧の読み手Bのモデルで検査ページを読み、正解データと比べて採否を出す（教材に入っていない
+    ページだけで測る）。読みは output/b_train/gate/ に置く（別の所蔵の画像の読みも出さない）。"""
+    import math
+    from src.entity.pipeline import gt_path
+    from src.entity.textutil import norm
+    from src.normalize import unify_names
+    from src.reader_ndl import LineDetector, ParseqReader, read_page
+    from src.volumes import load_volumes
+    from tools.pilot import _load_page
+    vols = load_volumes(include_copies=True)
+    pages = sorted(holdout_pages(Path(args.holdout)) if not args.pages else
+                   {(p.split(":")[0], k) for p in args.pages.split(",")
+                    for k in _range(p.split(":")[1])})
+    models = {}
+    for tag, path in (("old", args.old), ("new", args.new)):
+        rec30 = None if path == "public" else path
+        models[tag] = ParseqReader(rec30=rec30, squeeze=args.squeeze and rec30 is not None)
+    detector = LineDetector()
+    gt, got = {}, {"old": {}, "new": {}}
+    for vid, koma in pages:
+        vol = vols[vid]
+        gvol = vols[vol.copy_of] if vol.copy_of else vol
+        for side in ("right", "left"):
+            path = gt_path(SAMPLES, gvol, vol.orig_koma(koma), side)
+            if path is None:
+                print(f"[gate] {vid} コマ{koma}{side}: 正解データが無いので飛ばす")
+                continue
+            with open(path, encoding="utf-8-sig") as f:
+                grows = list(csv.DictReader(f))
+            img = _load_page(vol, koma, side)
+            reads = {t: read_page(m, img, vol, detector) for t, m in models.items()}
+            if any(len(r) != len(grows) for r in reads.values()):
+                print(f"[gate] {vid} コマ{koma}{side}: 列数が正解データと合わないので飛ばす")
+                continue
+            for i, g in enumerate(grows):
+                for f in GATE_FIELDS:
+                    key = (f"{vid}:{koma}:{side}", i, f)
+                    gt[key] = norm(unify_names(g.get(f) or "", f), f)
+                    for t, rows in reads.items():
+                        got[t][key] = norm(unify_names(rows[i].get(f) or "", f), f)
+            print(f"[gate] {vid} コマ{koma}{side}: {len(grows)}列", flush=True)
+    res = gate_compare(gt, got["old"], got["new"])
+    print("| 項目 | セル | 旧 | 新 | 新だけ正しい | 旧だけ正しい |")
+    print("|---|---|---|---|---|---|")
+    for f in GATE_FIELDS:
+        c = res["fields"].get(f)
+        if c:
+            print(f"| {f} | {c['n']} | {c['old'] / c['n']:.1%} | {c['new'] / c['n']:.1%} | "
+                  f"{c['win']} | {c['lose']} |")
+    t = res["total"]
+    if not t["n"]:
+        sys.exit("[gate] 比べられるセルがありません（検査ページの画像・正解データを確かめる）")
+    n = t["win"] + t["lose"]
+    p = (min(1.0, 2 * sum(math.comb(n, i) for i in range(min(t["win"], t["lose"]) + 1)) / 2 ** n)
+         if n else 1.0)
+    print(f"| 計 | {t['n']} | {t['old'] / t['n']:.1%} | {t['new'] / t['n']:.1%} | "
+          f"{t['win']} | {t['lose']} |（符号検定 p={p:.3f}）")
+    ok, warn = gate_verdict(res)
+    for f in warn:
+        print(f"[gate] {f} で負け越し。新しいモデルだけ誤ったセル（正解 / 旧 / 新）:")
+        for k, g in sorted(gt.items()):
+            if k[2] == f and got["old"].get(k) == g and got["new"].get(k) != g:
+                print(f"    {k[0]} 列{k[1]}: {g} / {got['old'][k]} / {got['new'][k]}")
+    print(f"[gate] {'採用してよい' if ok else '採用しない（今のモデルのまま）'}"
+          + (f"。ただし {', '.join(warn)} の負け越しを上で確かめる" if warn else ""))
+
+
+def _range(s: str) -> range:
+    a, _, b = s.partition("-")
+    return range(int(a), int(b or a) + 1)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -520,9 +647,16 @@ def main() -> None:
     c.add_argument("--data", default=str(OUT / "data"))
     c.add_argument("--out", default=str(OUT / "check.onnx"))
     c.add_argument("--n", type=int, default=200)
+    g = sub.add_parser("gate", help="新旧のモデルを検査ページで比べて採否を出す")
+    g.add_argument("--old", required=True, help="今のモデルの .onnx（公開モデルなら public）")
+    g.add_argument("--new", required=True, help="学習し直したモデルの .onnx")
+    g.add_argument("--squeeze", action="store_true",
+                   help="字間を詰めて読む（--squeeze で学習したモデル。public には当てない）")
+    g.add_argument("--holdout", default=str(HOLDOUT_YAML))
+    g.add_argument("--pages", help="検査ページを手で与える（例 s12s:154-155,s12k:324）")
     args = p.parse_args()
     {"make-data": cmd_make_data, "train": cmd_train, "export": cmd_export,
-     "check-export": cmd_check_export}[args.cmd](args)
+     "check-export": cmd_check_export, "gate": cmd_gate}[args.cmd](args)
 
 
 if __name__ == "__main__":
