@@ -374,5 +374,17 @@ def test_horse_records_keep_corrected_value_as_variant():
     assert len(master) == 1 and master[0]["haha_uma"] == "内アア、大龍"
     assert master[0]["birth_year"] == 1925 + 3 and master[0]["n_rows"] == 2
     assert [a["row_id"] for a in appear] == ["v1:1", "v2:1"]
-    assert notes == [{"horse": "h", "field": "haha_uma", "row_id": "v1:1", "value": "内アア、大瀧",
+    assert notes == [{"horse_id": "h", "field": "haha_uma", "row_id": "v1:1", "value": "内アア、大瀧",
                       "kind": "後の巻で訂正した値", "by": "v2:1"}]
+
+
+def test_name_columns_for_search():
+    c = carry.name_columns(["イスズ（舊名ライト）", "イスズ（舊名ライト）", "イスズ"])
+    assert (c["uma_mei"], c["former_names"], c["record_type"]) == ("イスズ", "ライト", "馬")
+    c = carry.name_columns(["イチヒカリ（舊名フクモリ）（三九・一）"])
+    assert (c["uma_mei"], c["former_names"], c["ketsuryou"]) == ("イチヒカリ", "フクモリ", "三九・一")
+    c = carry.name_columns(["△イチマル"])
+    assert (c["uma_mei"], c["former_names"]) == ("イチマル", "")
+    c = carry.name_columns(["インターホース（改名キングホース）"])
+    assert (c["uma_mei"], c["renamed_to"], c["record_type"]) == \
+        ("インターホース", "キングホース", "改名の案内")

@@ -503,7 +503,7 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
     master, appear, notes = carry.horse_records(registry, horse_of, cells)
     name_of = {m["horse_id"]: m["uma_mei"] for m in master}
     for d in notes:
-        d["uma_mei"] = name_of.get(d["horse"], "")
+        d["uma_mei"] = name_of.get(d["horse_id"], "")
     for name, recs in (("horse_master.csv", master), ("horse_appearances.csv", appear),
                        ("horse_variants.csv", notes)):
         if not recs:
@@ -520,7 +520,7 @@ def export_data(rows: list[RowInfo], horse_of: dict[str, str], truth: Truth,
         w.writerows(carry.variant_pairs(cells))
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["row_id", "field", "horse", "known", "stage", "look", "value", "registered",
+        w.writerow(["row_id", "field", "horse_id", "known", "stage", "look", "value", "registered",
                     "note", "A", "B"])
         for k, cc in sorted(cells.items(), key=lambda x: (order.index(x[1].vid), x[0][0],
                                                           fields.index(x[0][1]))):

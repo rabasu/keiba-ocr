@@ -46,8 +46,8 @@ import re
 
 from src.entity.crossvol import flag_kind, name_mark_only
 from src.entity.link import RowInfo
-from src.entity.textutil import (drop_name_marks, int_to_kansuji, kansuji_to_int, levenshtein,
-                                 similarity)
+from src.entity.textutil import (drop_name_marks, int_to_kansuji, kansuji_to_int, ketsuryou,
+                                 levenshtein, similarity, split_name_note)
 
 _MARKS = set("ヱヰー一") | {"\u3099", "\u309a"}
 
@@ -260,14 +260,14 @@ def carry_stages(rows: list[RowInfo], horse_of: dict[str, str], fields: list[str
             rows_val[k] = val
             old = reg[h].get(f)
             if cc.note:
-                notes.append({"horse": h, "field": f, "row_id": k[0], "value": cc.note,
+                notes.append({"horse_id": h, "field": f, "row_id": k[0], "value": cc.note,
                               "kind": "この巻の読み（A=B・未確認）", "by": ""})
             if cc.known and cc.stage == "見直し候補" and human and old is not None:
                 if _PAREN.sub("", val) != _PAREN.sub("", old[0]):
-                    notes.append({"horse": h, "field": f, "row_id": src[h].get(f, ""),
+                    notes.append({"horse_id": h, "field": f, "row_id": src[h].get(f, ""),
                                   "value": old[0], "kind": "後の巻で訂正した値", "by": k[0]})
                 elif cc.read:
-                    notes.append({"horse": h, "field": f, "row_id": k[0], "value": cc.read,
+                    notes.append({"horse_id": h, "field": f, "row_id": k[0], "value": cc.read,
                                   "kind": "この巻の読み（人が確認・登録値のまま）", "by": ""})
             if f == "uma_mei":
                 mark[h] = val.startswith(MARK)
@@ -295,6 +295,34 @@ HORSE_FIELDS = ("uma_mei", "shurui", "keiro", "sei", "sanchi", "kubun_touroku",
 APPEAR_FIELDS = ("uma_mei", "sei", "nenrei", "kubun_touroku")   # 巻ごとに変わりうる値
 
 
+def name_columns(names: list[str]) -> dict:
+    """出現の順に並べた馬名の欄の値から、検索用の列を作る。
+    uma_mei: 最新の名前（括弧書きと△を外したもの）。former_names: 旧名（「（舊名ライト）」の注記と、
+    前の巻で違っていた名前）。renamed_to: 「（改名 ○○）」の改名先。ketsuryou: 最新のアラブ血量。
+    record_type: 改名の案内の列（他の欄は空。改名先の馬への紐付けは未対応）なら「改名の案内」。"""
+    bodies, former, renamed, ket = [], [], [], ""
+    for v in names:
+        body, notes = split_name_note(v or "")
+        if body:
+            bodies.append(body)
+        for n in notes:
+            n = n.strip()
+            if n.startswith("舊名") or n.startswith("旧名"):
+                former.append(n[2:].strip())
+            elif n.startswith("改名"):
+                renamed.append(n[2:].strip())
+            elif ketsuryou([n]):
+                ket = n
+    latest = bodies[-1] if bodies else ""
+    former += [b for b in bodies if b != latest]
+    uniq = lambda xs: list(dict.fromkeys(  # noqa: E731
+        x for x in xs if x and x != latest and "[不明]" not in x))
+    last_is_pointer = bool(names) and "改名" in (names[-1] or "")
+    return {"uma_mei": latest, "former_names": "・".join(uniq(former)),
+            "renamed_to": "・".join(dict.fromkeys(renamed)), "ketsuryou": ket,
+            "record_type": "改名の案内" if last_is_pointer else "馬"}
+
+
 def horse_records(registry: dict, horse_of: dict[str, str], cells: dict) -> tuple[list, list, list]:
     """完成する馬データ: (馬1頭1行, 出現の履歴, 表記の記録)。馬の値は処理し終えた登録
     （人が見たセルは人の値）。出現の履歴は巻ごとに変わりうる値（馬名の△・括弧書き、性、年齢、
@@ -310,8 +338,10 @@ def horse_records(registry: dict, horse_of: dict[str, str], cells: dict) -> tupl
     for h, rids in sorted(rows_of.items(), key=lambda x: registry["order"][x[1][0]]):
         R = registry["reg"].get(h, {})
         rec = {"horse_id": h}
+        rec.update(name_columns([registry["rows"].get((rid, "uma_mei"), "") for rid in rids]))
         for f in HORSE_FIELDS:
-            rec[f] = R.get(f, ("", False))[0]
+            if f != "uma_mei":
+                rec[f] = R.get(f, ("", False))[0]
         b = registry["birth"].get(h)
         rec["birth_year"] = 1925 + b[0] if b else ""      # 西暦（巻の年は昭和）
         rec["first_row"], rec["last_row"], rec["n_rows"] = rids[0], rids[-1], len(rids)
