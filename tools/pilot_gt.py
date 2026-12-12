@@ -5,9 +5,9 @@ pilot_gt.py
 
 6秋の正解データ作り（tools/make_review_html.py の全項目レビュー）と同じ画面を、巻の型
 （config/volumes.yaml の layout・row_heights）で切り出したセルで出す:
-- 下書きは読み手A（Claude、reads/pilot/A/）の読み。保存済みの正解データがあれば
-  それを下書きにする（続きから作業できる）。
-- 読み手B（reads/pilot/<B_DIR または B_DIR_BY_VOL>/）の読みを第二の読みとして表示する（Aと違うセルは
+- 下書きは読み手A（Claude、reads/pilot/A/）の読み。A がまだ無いページは読み手Bの読み（新しい巻で
+  A の前に正解データを作るとき）。保存済みの正解データがあればそれを下書きにする（続きから作業できる）。
+- 読み手B（reads/pilot/<巻の readers の B、無ければ B_DIR_BY_VOL・B_DIR>/）の読みを第二の読みとして表示する（Aと違うセルは
   紫「B不一致」＋「B: …」の差し替えボタン、同じセルは緑「B一致」）。
 - 対象は3巻実証で評価する10項目（EVAL_FIELDS）。毛色・性・年齢は1つの欄なので、
   同じセル画像を3項目に並べて出す。
@@ -63,15 +63,26 @@ def gt_csv(root: Path, pid: str) -> Path:
     return root / GT_DIR_REL / f"{pid}_manual.csv"
 
 
+def b_dir(vol) -> str:
+    """読み手Bの出力フォルダ名: 巻の readers（本番）＞ B_DIR_BY_VOL ＞ B_DIR。"""
+    return dict(vol.reader_dirs).get("B") or B_DIR_BY_VOL.get(vol.vid, B_DIR)
+
+
+def draft_path(root: Path, vol, pid: str) -> Path:
+    """下書き: 読み手Aの読み。まだ無ければ読み手Bの読み（新しい巻で A の前に正解データを作るとき）。"""
+    a = reader_dir(root, A_DIR) / f"{pid}.csv"
+    return a if a.exists() else reader_dir(root, b_dir(vol)) / f"{pid}.csv"
+
+
 def pages(root: Path) -> list[dict]:
-    """正解データの無い巻のページ（読み手Aの出力があるもの）と、作成済みかどうか。"""
+    """正解データの無い巻のページ（読み手A か B の出力があるもの）と、作成済みかどうか。"""
     out = []
     for vol in load_volumes().values():
         if vol.ground_truth:
             continue
         for koma, side in vol.pages():
             pid = f"{vol.vid}_{koma:04d}_{side}"
-            if not (reader_dir(root, A_DIR) / f"{pid}.csv").exists():
+            if not draft_path(root, vol, pid).exists():
                 continue
             out.append({"pid": pid, "title": vol.title, "koma": koma, "side": side,
                         "done": gt_csv(root, pid).exists()})
@@ -113,12 +124,11 @@ def build_html(root: Path, pid: str) -> str:
     vid, koma, side = parse_pid(pid)
     vol = load_volumes()[vid]
     gt = gt_csv(root, pid)
-    a_path = reader_dir(root, A_DIR) / f"{pid}.csv"
-    rows = _read(gt if gt.exists() else a_path)
+    rows = _read(gt if gt.exists() else draft_path(root, vol, pid))
     if not gt.exists():     # 下書き（読み手A）には名前の表記の統一を当てる（src/normalize.unify_names）
         rows = [{k: (unify_names(v, k) if isinstance(v, str) else v) for k, v in r.items()}
                 for r in rows]
-    b_path = reader_dir(root, B_DIR_BY_VOL.get(vid, B_DIR)) / f"{pid}.csv"
+    b_path = reader_dir(root, b_dir(vol)) / f"{pid}.csv"
     b_rows = {str(r["column_index"]): r for r in _read(b_path)} if b_path.exists() else None
     if b_rows:      # B の読みにも名前の表記の統一（血統名の読点・固定的な誤読）を当ててから比べ・出す
         b_rows = {i: {k: (unify_names(v, k) if isinstance(v, str) else v) for k, v in r.items()}
