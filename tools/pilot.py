@@ -151,22 +151,78 @@ def cmd_layout(args) -> None:
 
 
 def _write_row_heights(vid: str, heights: list[int]) -> None:
-    """volumes.yaml の該当巻の row_heights 行を置き換える（無ければ layout 行の後に足す）。
+    _write_vol_key(vid, "row_heights", str(heights))
+
+
+def _write_vol_key(vid: str, key: str, value: str, path: Path | None = None) -> None:
+    """volumes.yaml の該当巻の key 行を置き換える（無ければ layout 行の後に足す）。
     コメントを残すため YAML を書き直さず、行単位で編集する。"""
     from src.volumes import VOLUMES_YAML
-    lines = VOLUMES_YAML.read_text(encoding="utf-8").splitlines()
+    path = path or VOLUMES_YAML
+    lines = path.read_text(encoding="utf-8").splitlines()
     start = lines.index(f"  {vid}:")
     end = next((i for i in range(start + 1, len(lines))
                 if lines[i].strip() and not lines[i].startswith("    ")), len(lines))
-    new = f"    row_heights: {heights}"
+    new = f"    {key}: {value}"
     for i in range(start, end):
-        if lines[i].startswith("    row_heights:"):
+        if lines[i].startswith(f"    {key}:"):
             lines[i] = new
             break
     else:
         at = next(i for i in range(start, end) if lines[i].startswith("    layout:"))
         lines.insert(at + 1, new)
-    VOLUMES_YAML.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def cmd_import_pdf(args) -> None:
+    """個人送信資料のPDFから元の画像を取り出して samples/ に置く（git に入れない）。"""
+    from tools import pilot_setup as ps
+    pid = args.pid
+    if args.vol:
+        pid = load_volumes(include_copies=True)[args.vol].pid
+    if not pid:
+        sys.exit("--vol か --pid を指定してください")
+    ps.import_pdf(Path(args.pdf), pid, args.first_koma, args.pages, args.force)
+
+
+def cmd_new_vol(args) -> None:
+    """volumes.yaml に巻の雛形を足す。"""
+    from tools import pilot_setup as ps
+    a, _, b = args.koma.partition("-")
+    hb = tuple(float(x) for x in args.header_band.split(","))
+    vid, stub = ps.volume_stub(args.year, args.season, args.pid, (int(a), int(b or a)),
+                               args.personal, args.layout, hb, args.vid)
+    print(stub)
+    if args.write:
+        ps.add_volume(stub, vid)
+        print(f"[new-vol] volumes.yaml に {vid} を足した。凡例を読んで layout・header_band を確かめること")
+
+
+def cmd_page_setup(args) -> None:
+    """1コマの紙の範囲・綴じ目・列の間隔を測り、確かめるための重ね描き画像を出す。"""
+    import json as _json
+    from tools import pilot_setup as ps
+    vol = load_volumes(include_copies=True)[args.vol]
+    crop = tuple(int(x) for x in args.crop.split(",")) if args.crop else None
+    kom = [int(k) for k in args.koma.split(",")] if args.koma else [vol.koma[0]]
+    results = [ps.page_setup(vol, k, crop) for k in kom]
+    for r in results:
+        print(_json.dumps(r, ensure_ascii=False))
+    scales = [r["glyph_scale"] for r in results if r.get("glyph_scale")]
+    g = sorted(scales)[len(scales) // 2] if scales else None
+    if args.scale_from and results[0].get("scale_vs_public"):
+        ref = load_volumes(include_copies=True)[args.scale_from]
+        ratio = results[0]["pitch"] / ps.page_setup(ref, ref.koma[0])["pitch"]
+        print(f"[page-setup] {args.scale_from} の型を {ratio:.3f} 倍: "
+              f"row_heights: {ps.scaled_row_heights(ref.row_heights, ratio)}")
+    print(f"[page-setup] 重ね描き: {', '.join(r['preview'] for r in results)}"
+          "（緑＝紙の範囲、青＝綴じ目、赤＝列、橙＝見出し帯）")
+    if args.write:
+        if vol.personal or crop:
+            _write_vol_key(vol.vid, "crop", str(results[0]["crop"]))
+        if g is not None:
+            _write_vol_key(vol.vid, "glyph_scale", str(g))
+        print(f"[page-setup] volumes.yaml の {vol.vid} に crop・glyph_scale を書いた")
 
 
 ALIGN_MIN_FRAC = 0.6
@@ -559,13 +615,38 @@ def main() -> None:
     ce.add_argument("--vol", required=True, help="別の所蔵の巻ID（例: s12k）")
     ce.add_argument("--readers", default="A,B_ft9", help="比べる出力フォルダ（カンマ区切り）")
     ce.add_argument("--koma", help="別の所蔵の側のコマで絞る（例: 324-325）")
+    ip = sub.add_parser("import-pdf", help="個人送信資料のPDFから元の画像を samples/ に取り出す")
+    ip.add_argument("--pdf", required=True)
+    ip.add_argument("--vol", help="巻ID（PID をここから取る）")
+    ip.add_argument("--pid", help="巻がまだ volumes.yaml に無いときの PID")
+    ip.add_argument("--first-koma", type=int, required=True, help="PDF の1ページ目のコマ番号")
+    ip.add_argument("--pages", help="PDF のページを絞る（例: 3-7）")
+    ip.add_argument("--force", action="store_true")
+    nv = sub.add_parser("new-vol", help="volumes.yaml に巻の雛形を足す")
+    nv.add_argument("--year", type=int, required=True, help="昭和の年")
+    nv.add_argument("--season", required=True, choices=["春", "秋"])
+    nv.add_argument("--pid", required=True)
+    nv.add_argument("--koma", required=True, help="登録馬名簿のコマ範囲（例: 120-160）")
+    nv.add_argument("--personal", action="store_true", help="個人送信資料")
+    nv.add_argument("--layout", default="L8", help="欄の並び（凡例を読んで決める）")
+    nv.add_argument("--header-band", default="0.14,0.22")
+    nv.add_argument("--vid", help="巻ID（既定 s<年2桁><s|a>）")
+    nv.add_argument("--write", action="store_true", help="volumes.yaml に足す（無ければ表示だけ）")
+    ps_ = sub.add_parser("page-setup", help="紙の範囲・綴じ目・列の間隔を測る（重ね描き画像つき）")
+    ps_.add_argument("--vol", required=True)
+    ps_.add_argument("--koma", help="測るコマ（カンマ区切り。既定は最初のコマ）")
+    ps_.add_argument("--crop", help="紙の範囲を手で与える y0,y1,x0,x1")
+    ps_.add_argument("--scale-from", help="同じ欄の並びの巻の型を縮尺で写した row_heights も出す")
+    ps_.add_argument("--write", action="store_true", help="crop・glyph_scale を volumes.yaml に書く")
     rp = sub.add_parser("run")
     rp.add_argument("--a", help="読み手Aとして使う出力フォルダ（例: A_fubo_up3）。既定は A")
     rp.add_argument("--b", help="読み手Bとして使う出力フォルダ（例: B_ft）。既定は B")
     sub.add_parser("report")
     args = p.parse_args()
     {"fetch": cmd_fetch, "layout": cmd_layout, "read-b": cmd_read_b, "read-a": cmd_read_a,
-     "eval-a": cmd_eval_a, "copy-eval": cmd_copy_eval, "fubo-exp": cmd_fubo_exp, "run": cmd_run, "report": cmd_report}[args.cmd](args)
+     "eval-a": cmd_eval_a, "copy-eval": cmd_copy_eval, "fubo-exp": cmd_fubo_exp, "run": cmd_run,
+     "report": cmd_report, "import-pdf": cmd_import_pdf, "new-vol": cmd_new_vol,
+     "page-setup": cmd_page_setup}[args.cmd](args)
 
 
 if __name__ == "__main__":
