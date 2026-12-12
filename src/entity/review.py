@@ -2,7 +2,7 @@
 本番の確認作業（人が見るセルだけを1枚ずつ出す。tools/pilot_review.py の画面）の材料。
 
 - 確認待ちの一覧（キュー）: 判定（evaluate.row_stages ＋ 既知の馬の規則 carry.carry_stages）で
-  人が見るセル（look）だけ。巻を季の順、ページ・列・項目の順に並べる。既知の馬の後の巻のセルは、
+  人が見るセル（look）だけ。正解データのあるセル（人が原本で確かめ済み）は出さない。巻を季の順、ページ・列・項目の順に並べる。既知の馬の後の巻のセルは、
   前の巻で人が入れた値（登録）で変わるので、巻を終えたら作り直す（`tools.pilot run`、または
   画面の「作り直す」）。
 - 人の判断（decisions）: samples/pilot/review/decisions.csv。セルごとに1行（同じセルは上書き）。
@@ -88,11 +88,13 @@ def _split_rid(rid: str) -> tuple[str, int, str, int]:
 
 
 def build_queue(cells: dict, base: dict, rows_by: dict, vols: dict, order: list[str],
-                fields: list[str], decisions: dict) -> list[dict]:
-    """人が見るセルの一覧。候補は A・B の読み（元の表記）、判定の案、既知の馬なら登録値。"""
+                fields: list[str], decisions: dict, skip: set | None = None) -> list[dict]:
+    """人が見るセルの一覧。候補は A・B の読み（元の表記）、判定の案、既知の馬なら登録値。
+    skip: 出さないセル（正解データのあるセル＝人が原本で確かめ済み）。"""
     out = []
+    skip = skip or set()
     for (rid, f), cc in cells.items():
-        if not cc.looked:
+        if not cc.looked or (rid, f) in skip:
             continue
         c = base[(rid, f)]
         r = rows_by[rid]

@@ -63,9 +63,9 @@ python -m tools.pilot run            # → output/pilot/report.md ほか
 | `output/pilot/horses.csv` | 馬1頭1行の確定値と状態 |
 | `output/pilot/links_sample.csv` | 対応付けの抜き取り検査用（50組。最後の列に 同じ/別 を記入） |
 | `output/pilot/data.csv` | セルごとの判定（段階・人が見るか・値・登録値・A・B） |
-| `data/pilot/horse_master.csv` ほか | 完成する馬データ（horse_master・horse_appearances・horse_variants。git に入れる） |
+| `data/horse_master.csv` ほか | 完成する馬データ（horse_master・horse_appearances・horse_variants。人の値は正解データと確認画面の判断。git に入れる） |
 
-置き場所（2026-12-12）: 読み手の読みは `reads/pilot/<フォルダ>/`、完成する馬データは `data/pilot/` で、どちらも
+置き場所（2026-12-12）: 読み手の読みは `reads/pilot/<フォルダ>/`、完成する馬データは `data/` で、どちらも
 git に入れる。`output/pilot/` は作り直せる中間物と報告だけ（gitignore）。前の置き場所 `output/pilot/<フォルダ>`
 にある読み（git に入れていない実験の読み）も、`reads/pilot/` に同じ名前が無ければ読む。
 

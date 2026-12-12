@@ -1346,7 +1346,7 @@ evaluate._agreed）。名前は全部同じであること、直す側が1つに
 完成する馬データと読み手の読みが gitignore の `output/` の下にあった（読みは `git add -f` で上げていた）のを改めた。
 - 読み手の読み → `reads/pilot/<フォルダ>/`（A・A_fubo_*・A_name・B_ft6s・B_ft8u・B_ft9・B_ft10。本番の指定で使う
   B_ft8u はそれまで git に無かった）。`read-a`・`read-b` も新しくはここへ書く。
-- 完成する馬データ（horse_master・horse_appearances・horse_variants）→ `data/pilot/`。
+- 完成する馬データ（horse_master・horse_appearances・horse_variants）→ `data/`（同日、本番の形にしたとき `data/pilot/` から移した）。
 - `output/pilot/` は作り直せる中間物と報告（pilot.sqlite・report.md・data.csv・variants.csv・review_queue.json など）。
 - git に入れていない実験の読み（B_ft2 など）は `output/pilot/` に残し、`reads/pilot/` に同じ名前が無ければそこも
   読む（`src/entity/pipeline.reader_dir`）。移しても判定・報告は同じ（report.md の差分なし）。

@@ -138,3 +138,16 @@ def test_routes():
         ("pr_img", "s06a:111:right:0|sanchi")
     assert rs.route("/t/tok/pr/img/..%2Fx/sanchi", tok) is None
     assert rs.route("/t/bad/pr", tok) is None
+
+
+def test_build_queue_skips_cells_with_ground_truth():
+    vols = {"v1": SimpleNamespace(title="競馬成績書 一")}
+    r = _row("v1:2:left:0", "v1", 6, 1, uma_mei="イワイ", sanchi=("日高", "曰高"))
+    base = {(r.row_id, f): Cell("v1", r.row_id, f, "確定" if f == "uma_mei" else "要確認",
+                                r.raws[f]["B"], r.raws[f]["A"], r.raws[f]["B"], raw=r.raws[f]["B"])
+            for f in ("uma_mei", "sanchi")}
+    cells = carry.carry_stages([r], {r.row_id: "h"}, ["uma_mei", "sanchi"], base, ["v1"],
+                               NO_LOOK, {})
+    args = (cells, base, {r.row_id: r}, vols, ["v1"], ["uma_mei", "sanchi"], {})
+    assert len(review.build_queue(*args)) == 1
+    assert review.build_queue(*args, skip={(r.row_id, "sanchi")}) == []

@@ -57,7 +57,7 @@ def _read_csv(path: Path) -> list[dict]:
 
 
 READS_REL = Path("reads") / "pilot"      # 読み手の読み（git に入れる）
-DATA_REL = Path("data") / "pilot"        # 完成する馬データ（git に入れる）
+DATA_REL = Path("data")                  # 完成する馬データ（git に入れる）
 OUT_REL = Path("output") / "pilot"       # 作り直せる中間物・報告（gitignore）
 
 

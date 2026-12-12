@@ -35,7 +35,7 @@ from src.volumes import ALL_FIELDS, Volume, load_volumes  # noqa: E402
 SAMPLES = REPO / "samples"
 OUT = REPO / "output" / "pilot"          # 作り直せる中間物・報告（gitignore）
 READS = REPO / "reads" / "pilot"         # 読み手の読み（git に入れる）
-DATA = REPO / "data" / "pilot"           # 完成する馬データ（git に入れる）
+DATA = REPO / "data"                     # 完成する馬データ（git に入れる）
 
 
 def reader_path(reader: str) -> Path:
