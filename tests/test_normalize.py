@@ -134,3 +134,54 @@ def test_kogaki_fold_covers_kogaki_kana_pattern():
         assert ch in normalize.KOGAKI_FOLD, f"{ch} が kogaki_fold に無い"
         # 変換後の大書きは pattern に掛からない（＝フラグが消える）
         assert not re.match(pat, normalize.fold_kogaki(ch))
+
+
+def test_fix_fixed_names_keeps_line_breaks():
+    from src.normalize import fix_fixed_names, normalize_cell
+    assert fix_fixed_names("サラ、トリニチー／スクエーア") == "サラ、トリニチー／スクヱーア"
+    assert (fix_fixed_names("サラ、トリニチース／クエーア／内洋、藤花")
+            == "サラ、トリニチース／クヱーア／内洋、藤花")
+    assert fix_fixed_names("サラ、トリニチースクヱーア") == "サラ、トリニチースクヱーア"
+    # 字の欠けた読み（別の誤り）には当てない
+    assert fix_fixed_names("サラ、トリニチスク／エーア") == "サラ、トリニチスク／エーア"
+    assert normalize_cell("サラ、トリニチー／スクエーア", "chichi_uma") == "サラ、トリニチー／スクヱーア"
+
+
+def test_drop_name_middots():
+    from src.normalize import drop_name_middots as d
+    assert d("サラ、ゼ、ヴアイ／キング", "chichi_uma") == "サラ、ゼヴアイ／キング"
+    assert d("ピーター／ゼ、ハーミツト", "chichi_uma") == "ピーター／ゼハーミツト"          # 種類の省かれた名前
+    assert d("サラ、ダイヤモン／ド、ウエツ／デイング", "chichi_uma") == "サラ、ダイヤモン／ドウエツ／デイング"
+    assert d("サラ、ビリー、ゼ、／ヴエルガー", "chichi_uma") == "サラ、ビリーゼ／ヴエルガー"
+    assert (d("サラ、セオ、ボール／ド／サラ、リンダ", "haha_no_fubo")
+            == "サラ、セオボール／ド／サラ、リンダ")
+    # 種類の区切りは残す（品種の一覧外の「ノニ」・読み違えた種類「ナラ」・漢字の種類「濃洋」）
+    assert d("ノニ、ノーニウス／三八ノ四", "chichi_uma") == "ノニ、ノーニウス／三八ノ四"
+    assert d("ナラ、ガロン／内サラ、第六ウエツ／トセール", "haha_no_fubo") == "ナラ、ガロン／内サラ、第六ウエツ／トセール"
+    assert d("サラ、トリニチー／スクヱーア／濃洋、ベツセ", "haha_no_fubo") == "サラ、トリニチー／スクヱーア／濃洋、ベツセ"
+    # 馬名は対象外
+    assert d("イ、ワイキキー", "uma_mei") == "イ、ワイキキー"
+
+
+def test_fixed_names_only_at_name_head():
+    from src.normalize import fix_fixed_names as f
+    assert f("内洋、チエリー") == "内洋、チヱリー"
+    assert f("内洋、アアストチ／エリー") == "内洋、アアストチ／エリー"      # 名前の途中
+    assert f("内洋、チエリーブロツサム") == "内洋、チエリーブロツサム"      # 後ろにカナが続く別名
+    assert f("内サラ、第八ーブラマンテー") == "内サラ、第八一ブラマンテー"
+    assert f("サラ、カシユパルテレツク第一") == "サラ、カシユバルテレツク第一"
+    # 字数が変わる置換でも折り返しの位置を保つ
+    assert f("内サラ、第二スプネ／ー／内洋、パンシー") == "内サラ、第二スプーネ／ー／内洋、パンシー"
+    assert f("サラ、セントフオス／チノ／濠洋、富士川") == "サラ、セントフヲス／チノ／濠洋、富士川"
+
+
+def test_breed_vocab_is_generated_from_grammar():
+    from src.normalize import _BREED_VOCAB, snap_breed_prefix
+    from src.entity.crossvol import breed_token_fix
+    for t in ("濠アラ", "佛サラ", "内ノニ", "サラ雑", "雑", "濠", "サラ系", "アラ系"):
+        assert t in _BREED_VOCAB
+    for t in ("ナラ", "※洋", "豫洋", "内ア", "系", "臺サラ"):
+        assert t not in _BREED_VOCAB
+    # 品種としてあり得るトークンは直さない
+    assert snap_breed_prefix("濠アラ、オーバーヤ", "haha_no_fubo") == "濠アラ、オーバーヤ"
+    assert breed_token_fix("濠アラ、オーバーヤ", "洪アラ、オーバーヤ", "haha_no_fubo") is None

@@ -1,0 +1,1 @@
+model=claude-opus-5-5 effort=low upscale=default fields=haha_no_fubo cost_usd=0.5377

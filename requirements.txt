@@ -3,3 +3,5 @@ python-dotenv>=1.0.0
 opencv-python>=4.10.0
 numpy>=1.26.0
 PyYAML>=6.0
+qrcode>=7.4  # 任意: review_server がスマホ用URLのQRコードを出す
+pypdf>=4.0  # 任意: 個人送信資料のPDFから画像を取り出す（tools.pilot import-pdf）

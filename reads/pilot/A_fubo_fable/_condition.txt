@@ -1,0 +1,1 @@
+model=claude-fable-5-2 effort=low upscale=default fields=haha_no_fubo cost_usd=1.0615

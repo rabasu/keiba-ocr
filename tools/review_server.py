@@ -95,10 +95,38 @@ def route(path: str, token: str) -> tuple[str, str | None] | None:
     # 血統名の類似監査（コーパス掃除。tools/name_audit.py）。通常レビューと違い
     # output を触らず、血統3欄の1セル（さらにセル内の1エントリ）だけを外科的に
     # upsert する（2026-07-24）。
+    # 3巻実証の正解データ作り（7春・7秋。tools/pilot_gt.py）。保存先は samples/pilot/。
+    if rest == "/pgt":
+        return ("pgt", None)
+    m3 = re.match(r"^/pgt/(review|save)/([^/]+)$", rest)
+    if m3 is not None:
+        from tools.pilot_gt import PID_RE
+        if not PID_RE.fullmatch(m3.group(2)):
+            return None
+        return ("pgt_" + m3.group(1), m3.group(2))
+    # 3巻実証の本番の確認画面（スマホでセルを1枚ずつ。tools/pilot_review.py）。
+    # 保存先は samples/pilot/review/decisions.csv。
+    if rest == "/pr":
+        return ("pr", None)
+    if rest in ("/pr/queue", "/pr/save", "/pr/undo", "/pr/rebuild"):
+        return ("pr_" + rest[4:], None)
+    m4 = re.match(r"^/pr/img/([^/]+)/([a-z_]+)$", rest)
+    if m4 is not None:
+        from urllib.parse import unquote
+        from tools.pilot_review import ROW_ID_RE
+        rid = unquote(m4.group(1))
+        if not ROW_ID_RE.fullmatch(rid):
+            return None
+        return ("pr_img", f"{rid}|{m4.group(2)}")
     if rest == "/nameaudit":
         return ("nameaudit", None)
     if rest == "/nameaudit/save":
         return ("nameaudit_save", None)
+    # HackGen フォント（レビューUIの仮名判別用。webフォントとして配信し、
+    # ブラウザに長期キャッシュさせる。assets/fonts/ が無ければ 404＝CSSは既定
+    # フォントにフォールバック）。
+    if rest == "/font/hackgen.woff2":
+        return ("font", None)
     m2 = re.match(r"^/(review|save)/([^/]+)$", rest)
     if m2 is None or not PAGE_ID_RE.fullmatch(m2.group(2)):
         return None
@@ -355,6 +383,14 @@ def render_index(entries: list[dict], token: str) -> str:
                  f'<li><a href="/t/{token}/nameaudit">'
                  "<span>馬名の類似監査（コーパス掃除）</span>"
                  '<span class="meta">似た血統名の入力ミスを採用/却下</span>'
+                 "</a></li>"
+                 f'<li><a href="/t/{token}/pr">'
+                 "<span>3巻実証の確認（スマホでセルごとにスワイプ）</span>"
+                 '<span class="meta">人が見るセルだけ・判断は samples/pilot/review/</span>'
+                 "</a></li>"
+                 f'<li><a href="/t/{token}/pgt">'
+                 "<span>3巻実証の正解データ作り（7春・7秋・8秋・12春）</span>"
+                 '<span class="meta">全項目・ページ単位</span>'
                  "</a></li></ul>")
     body = "\n".join(parts)
     return _INDEX_TEMPLATE.replace("__BODY__", body).replace("__TOKEN__", token)
@@ -493,6 +529,33 @@ class ReviewHandler(BaseHTTPRequestHandler):
                                  f"{type(e).__name__}: {e}</p>").encode("utf-8"))
                 return
             self._send(200, body)
+        elif action in ("pgt", "pgt_review"):
+            from tools import pilot_gt as pg
+            try:
+                if action == "pgt":
+                    body = pg.render_index(self.server.root, self.server.token)
+                else:
+                    body = pg.build_html(self.server.root, page_id)
+            except Exception as e:  # noqa: BLE001 — 画像欠落等。止めない
+                self._send(500, (f"<p>正解データ作りページの生成に失敗: "
+                                 f"{type(e).__name__}: {e}</p>").encode("utf-8"))
+                return
+            self._send(200, body.encode("utf-8"))
+        elif action in ("pr", "pr_queue", "pr_img", "pr_rebuild"):
+            self._get_pilot_review(action, page_id)
+        elif action == "font":
+            # HackGen woff2 を長期キャッシュ付きで配信（静的・不変）。
+            fp = self.server.root / "assets" / "fonts" / "HackGen-Regular.woff2"
+            if not fp.exists():
+                self._send(404, _NOT_FOUND)
+                return
+            data = fp.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "font/woff2")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.end_headers()
+            self.wfile.write(data)
         elif action == "nameaudit":
             from tools import name_audit as na
             q = parse_qs(urlparse(self.path).query)
@@ -513,6 +576,31 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self._get_review(page_id, flagged_only=not show_all)
         else:  # save への GET は無効（POSTのみ）
             self._send(404, _NOT_FOUND)
+
+    def _get_pilot_review(self, action: str, arg: str | None) -> None:
+        from tools import pilot_review as pr
+        try:
+            if action == "pr":
+                self._send(200, pr.render(self.server.token).encode("utf-8"))
+            elif action == "pr_queue":
+                self._send_json(200, pr.queue(self.server.root))
+            elif action == "pr_rebuild":
+                self._send_json(200, pr.rebuild_status())
+            else:
+                rid, field = arg.split("|")
+                ctx = parse_qs(urlparse(self.path).query).get("ctx", [""])[0]
+                if ctx == "pos":
+                    self._send_json(200, pr.cell_pos(rid, field))
+                    return
+                body = pr.cell_jpeg(rid, field, ctx)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                self.wfile.write(body)
+        except Exception as e:  # noqa: BLE001 — 画像欠落等。止めない
+            self._send_json(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
 
     def _get_review(self, page_id: str, flagged_only: bool = True) -> None:
         entries = self.server.manifest_loader()
@@ -549,6 +637,44 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 return
             print(f"[save] 登録区分 {result['updated']}セル -> {result['pages']}")
             self._send_json(200, result)
+            return
+        if r is not None and r[0] == "pgt_save":
+            from tools import pilot_gt as pg
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                manual, diff, _errata = parse_save_payload(self.rfile.read(length))
+                result = pg.save(self.server.root, r[1], manual, diff)
+            except ValueError as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+                return
+            print(f"[save] 正解データ {result['path']}")
+            self._send_json(200, result)
+            return
+        if r is not None and r[0] in ("pr_save", "pr_undo", "pr_rebuild"):
+            from tools import pilot_review as pr
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON がオブジェクトではありません")
+                if r[0] == "pr_save":
+                    result = pr.save(self.server.root, payload)
+                    print(f"[save] 確認 {result['row_id']} {result['field']} "
+                          f"{result['action']} {result['value']}")
+                elif r[0] == "pr_undo":
+                    result = pr.undo(self.server.root, payload)
+                else:
+                    result = pr.start_rebuild(self.server.root)
+            except (ValueError, json.JSONDecodeError) as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self._send_json(500, {"ok": False, "error": f"書き込み失敗: {e}"})
+                return
+            self._send_json(200, {"ok": True, **result})
             return
         if r is not None and r[0] == "nameaudit_save":
             from tools import name_audit as na
@@ -612,6 +738,45 @@ def lan_ip() -> str | None:
             s.close()
     except OSError:
         return None
+
+
+def tailscale_ip() -> str | None:
+    """Tailscale の IPv4（tailscale コマンドが無い・未接続なら None）。外出先からの接続用。"""
+    try:
+        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True,
+                             timeout=3).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out[0] if out else None
+
+
+def show_qr(url: str, open_browser: bool = False) -> None:
+    """スマホで読み取るための QR コードを出す（トークン入りの URL を打たずに済む）。
+    端末に表示し、output/review_qr.svg にも保存する（--qr でブラウザに開く）。
+    qrcode が無ければ入れ方だけ表示する（pip install qrcode）。"""
+    try:
+        import qrcode
+        import qrcode.image.svg
+    except ImportError:
+        print("[server] QRコードを出すには: pip install qrcode", flush=True)
+        return
+    qr = qrcode.QRCode(border=2)
+    qr.add_data(url)
+    qr.make(fit=True)
+    svg = Path(__file__).resolve().parents[1] / "output" / "review_qr.svg"
+    svg.parent.mkdir(parents=True, exist_ok=True)
+    qr.make_image(image_factory=qrcode.image.svg.SvgPathImage).save(str(svg))
+    # 端末の背景は暗い前提: 暗いモジュール＝空白、明るいモジュール＝塗り（2文字で正方形）
+    rows = ["".join("  " if m else "██" for m in row) for row in qr.get_matrix()]
+    print(f"[server] スマホのカメラで読み取り（{url}）:")
+    try:
+        print("\n".join(rows), flush=True)
+    except UnicodeEncodeError:      # cp932 などで塗りの字が出せない端末
+        print(f"[server] この端末では表示できないので画像を開いてください: {svg}", flush=True)
+        open_browser = True
+    if open_browser:
+        import webbrowser
+        webbrowser.open(svg.as_uri())
 
 
 TOKEN_FILE = ".review_token"
@@ -680,6 +845,10 @@ def main():
     parser.add_argument("--token", default=None,
                         help="URLパスに埋めるトークン"
                              "（省略時は .review_token を再利用/生成）")
+    parser.add_argument("--qr", action="store_true",
+                        help="スマホ用URLのQRコードを画像（output/review_qr.svg）でブラウザに開く")
+    parser.add_argument("--qr-host", default=None,
+                        help="QRコードに入れるホスト（既定: Tailscale のIP、無ければLANのIP）")
     args = parser.parse_args()
 
     token = args.token or persistent_token()
@@ -690,10 +859,15 @@ def main():
     print("[server] レビューサーバを起動しました（Ctrl+C で停止）")
     print("[server] 接続URL:")
     print(f"  http://localhost:{port}/t/{token}/")
-    ip = lan_ip()
+    ip, ts = lan_ip(), tailscale_ip()
     if ip:
-        print(f"  http://{ip}:{port}/t/{token}/  （LAN / Tailscale から）")
+        print(f"  http://{ip}:{port}/t/{token}/  （LAN から）")
+    if ts and ts != ip:
+        print(f"  http://{ts}:{port}/t/{token}/  （Tailscale から。外出先でも使える）")
     sys.stdout.flush()  # バックグラウンド起動でも URL を即表示する
+    host = args.qr_host or ts or ip
+    if host:
+        show_qr(f"http://{host}:{port}/t/{token}/", open_browser=args.qr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

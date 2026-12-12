@@ -1,0 +1,162 @@
+# 巻（版）ごとの設定。3巻実証（docs/pilot_3vol_design.md）用。
+#
+# 巻によって表の欄の構成が違う（凡例・実画像で確認、2026-12-05）:
+# - 昭和6秋（layout L6）: 14欄。fields.yaml の並びどおり。
+# - 昭和7春・7秋（layout L7）: 13欄。
+#   - 勝利度数が2小欄（凡例で確認: 上＝「六秋以前」、下＝7春は「七春」・7秋は
+#     「七春以後」）。上を shori_izen、下を shori_dosuu に入れる。
+#   - 凡例列（コマ先頭ページの右端）は見出し帯に馬名が無いので列として検出されない
+#     （7春 koma121右・7秋 koma120右で確認。11列＝馬11頭）。
+#   - 毛色・性・年齢が1つの欄（縦1行に「栗牝七」のように続けて組まれる）。
+#     読み取り後に split: keiro_sei_nenrei で3項目に分ける。
+# - 昭和8秋・12春（layout L8、2026-12-09 凡例で確認）: 14欄。L7 の勝利度数の次に
+#   「七春以後 本賞額」の欄（漢数字の額。例「一、二〇〇」）が入る。12春は登録区分の欄の見出しが
+#   「種別」だが、中身は「十二春／日抽」で登録区分と同じ形なので kubun_touroku に入れる。
+#   12春は馬名の下に「（三六・〇）」のような括弧書きの注記が付く馬がある＝アラブ血量（ユーザー確認）。
+#   馬名の欄に印字どおり書く。紐付けでは外して照合し、血量どうしを裏付けに使う（src/entity/textutil.py）。
+#   馬名の上の「△」＝地方競馬に出馬登録した古馬（昭和10.1.1〜12.7.31 に判明）の印。馬名の先頭に「△」と書く。
+#   馬名の上の「※」＝昭和4年秋季以降のアラブ系抽籤馬の印（8秋・12春・9年にもある）。研究に要らないので書かない。
+# - 左ページの余白に節見出し（「イ 駈歩、障碍」）が縦書きで入る巻があり、列として
+#   誤検出される → segment.select_table_columns で落とす。
+#
+# koma: その巻の登録馬名簿のうち実証に使うコマ範囲（両端を含む）。
+# season_year: 昭和の年（生年 = season_year − 年齢 の換算に使う。年齢は数え年）。
+# season_order: 季の通し番号（春=0, 秋=1 を年と合わせた比較用。6秋 < 7春 < 7秋）。
+
+volumes:
+  s06a:
+    title: 競馬成績書 昭和6年秋季
+    pid: "1031742"
+    season_year: 6
+    season: 秋
+    season_order: 13
+    koma: [111, 115]
+    header_band: [0.14, 0.22]
+    layout: L6
+    readers: {B: B_ft8u}
+    row_heights: [524, 65, 65, 65, 54, 54, 66, 125, 263, 95, 244, 245, 203, 345]
+    legend_column: {koma: 111, side: right, index: 0}
+    ground_truth: true
+  s07s:
+    title: 競馬成績書 昭和7年春季
+    pid: "1036107"
+    season_year: 7
+    season: 春
+    season_order: 14
+    koma: [121, 125]
+    header_band: [0.14, 0.22]
+    layout: L7
+    readers: {B: B_ft8u}
+    row_heights: [498, 62, 60, 62, 118, 61, 118, 248, 62, 230, 230, 192, 330]
+  s07a:
+    title: 競馬成績書 昭和7年秋季
+    pid: "1026115"
+    season_year: 7
+    season: 秋
+    season_order: 15
+    koma: [120, 125]
+    header_band: [0.14, 0.22]
+    layout: L7
+    readers: {B: B_ft8u}
+    row_heights: [488, 65, 65, 66, 126, 65, 126, 265, 66, 246, 247, 204, 380]
+  s08a:
+    title: 競馬成績書 昭和8年秋季
+    pid: "1036445"
+    season_year: 8
+    season: 秋
+    season_order: 17
+    koma: [130, 135]
+    header_band: [0.10, 0.19]
+    layout: L8
+    readers: {B: B_ft9}
+    # 表に下枠の線が無い（出馬登録倶楽部名の欄が下に開いている）ので pilot layout では
+    # 測れない。上の13欄は全12ページの罫線の中央値（ページ間の差は数px）、最後の欄は
+    # 文字の下端とページ下の余白から決めた（2026-12-09）。
+    row_heights: [418, 60, 61, 88, 60, 116, 60, 117, 245, 61, 229, 230, 189, 280]
+  s12s:
+    title: 競馬成績書 昭和12年春季
+    pid: "1027227"
+    season_year: 12
+    season: 春
+    season_order: 24
+    koma: [151, 155]
+    # 馬名の下半分に「（三六・〇）」の注記が添えられ、見出し帯に入ると隣の列と紛れて列を
+    # 数え違える（152右・155左で13列）。帯を馬名の上半分に絞る（2026-12-09）。
+    header_band: [0.145, 0.18]
+    layout: L8
+    readers: {B: B_ft9}
+    row_heights: [500, 61, 63, 91, 63, 119, 62, 120, 281, 63, 234, 234, 197, 286]
+
+  # 12春の別の所蔵（個人送信資料。2026-12-11 実験）。同じ版の別の本なので 12春の正解データで採点できる
+  # （python -m tools.pilot copy-eval --vol s12k）。登録馬名簿は裏表紙側から始まり、コマが逆順に並ぶ
+  # （コマ324＝10〜11頁＝12春のコマ155、コマ328＝2〜3頁＝12春のコマ151）。
+  # 画像はPCで個人送信のPDFから取り出した元のJPEG（3308×2269、カラー）を samples/1904998_0324.jpg 等に
+  # 置く（git に入れない）。背景・表紙まで写っているので紙の範囲に切り、綴じ目で左右に分ける。
+  # 表の上下に枠の罫線が無く罫線の自動検出は通らないが、内側のセルの高さは 12春の型の 0.857 倍で
+  # そろうので、型を 0.857 倍して当てはめる。字も同じだけ小さく、1字だけの「ー」の行がインク量の
+  # 閾値（画素の面積で決めてある）を割って落ちたので、glyph_scale で閾値を 0.857² 倍にする
+  # （画像を 1.167 倍に拡大して 12春の大きさに揃える案は、行の隙間が変わって別のセルが崩れた）。
+  s12k:
+    title: 競馬成績書 昭和12年春季（個人送信 PID 1904998）
+    pid: "1904998"
+    copy_of: s12s
+    copy_koma: [155, 151]
+    personal: true
+    season_year: 12
+    season: 春
+    season_order: 24
+    koma: [324, 328]
+    crop: [143, 2139, 194, 3061]
+    split: gutter
+    glyph_scale: 0.857
+    header_band: [0.11, 0.14]
+    layout: L8
+    row_heights: [428, 52, 54, 78, 54, 102, 53, 103, 241, 54, 201, 201, 169, 245]
+
+# 欄（物理セル）の並び。keys はそのセルから出る項目。split があるセルは
+# 読み取った文字列を src/volumes.py の分割関数で複数項目に分ける。
+layouts:
+  L6:
+    - {keys: [uma_mei], max_lines: 1}
+    - {keys: [shori_dosuu]}
+    - {keys: [shurui]}
+    - {keys: [keiro], max_lines: 1}
+    - {keys: [sei], max_lines: 1}
+    - {keys: [nenrei], max_lines: 1}
+    - {keys: [taikou], max_lines: 1}
+    - {keys: [sanchi]}
+    - {keys: [tokuchou]}
+    - {keys: [kubun_touroku]}
+    - {keys: [chichi_uma]}
+    - {keys: [haha_uma]}
+    - {keys: [haha_no_fubo], whole_cell: true}
+    - {keys: [shutsuba_club_mei]}
+  L7:
+    - {keys: [uma_mei], max_lines: 1}
+    - {keys: [shori_izen]}
+    - {keys: [shori_dosuu]}
+    - {keys: [shurui]}
+    - {keys: [keiro, sei, nenrei], split: keiro_sei_nenrei, max_lines: 1}
+    - {keys: [taikou], max_lines: 1}
+    - {keys: [sanchi]}
+    - {keys: [tokuchou]}
+    - {keys: [kubun_touroku]}
+    - {keys: [chichi_uma]}
+    - {keys: [haha_uma]}
+    - {keys: [haha_no_fubo], whole_cell: true}
+    - {keys: [shutsuba_club_mei]}
+  L8:
+    - {keys: [uma_mei], max_lines: 1}
+    - {keys: [shori_izen]}
+    - {keys: [shori_dosuu]}
+    - {keys: [honshougaku]}
+    - {keys: [shurui]}
+    - {keys: [keiro, sei, nenrei], split: keiro_sei_nenrei, max_lines: 1}
+    - {keys: [taikou], max_lines: 1}
+    - {keys: [sanchi]}
+    - {keys: [tokuchou]}
+    - {keys: [kubun_touroku]}
+    - {keys: [chichi_uma]}
+    - {keys: [haha_uma]}
+    - {keys: [haha_no_fubo], whole_cell: true}
+    - {keys: [shutsuba_club_mei]}
